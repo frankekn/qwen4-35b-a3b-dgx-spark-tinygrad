@@ -1759,7 +1759,7 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
   assert not xn_is_bf16, "小批次 bf16x_hc_up_mix 僅支援 float32 xn"
   if M <= 16:
     MT, warps, NT = 1, 4, 1
-    TC = 4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1)
+    TC = 8 if KT == 8 else (4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1))
   elif M <= 32:
     MT, warps, NT = 2, 4, 1
     TC = 4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1)

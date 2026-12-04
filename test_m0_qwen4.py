@@ -25,12 +25,14 @@ from cuda_kernels_qwen4 import (
   cuda_gdn_recurrence_fused_inplace,
   cuda_grouped_rmsnorm,
   cuda_hc_inject_add,
+  cuda_hc_inject_and_grouped_rmsnorm,
   cuda_moe_group_sort_tiles,
   cuda_moe_init_shared_out,
   cuda_moe_weighted_sum_add,
   cuda_mxfp8_dense_gemm,
   cuda_mxfp8_gate_up_silu,
   cuda_mxfp8_ple_decode,
+  cuda_nvfp4_moe_down_wsum_t1,
   cuda_nvfp4_moe_gate_up_silu,
   cuda_nvfp4_moe_grouped_fp4tc_down_add,
   cuda_nvfp4_moe_grouped_fp4tc_gu,
@@ -368,6 +370,12 @@ class TestM0Qwen4(unittest.TestCase):
 
     self.assertLess(float(np.max(np.abs(out.numpy()[0] - ref))), 2e-3)
 
+    # Tier 1 fused B=1 routed down + weighted sum must be bit-exact vs sep_gemv + moe_weighted_sum_add
+    out_fused = cuda_nvfp4_moe_down_wsum_t1(
+      wd_t, sd_t, s2d_t, mid, sel_t, w_t, sh_out, r_logits, sh_gate_off=E,
+    ).realize()
+    self.assertEqual(float(np.max(np.abs(out_fused.numpy() - out.numpy()))), 0.0)
+
     # Also smoke-test M=128 FP4-TC grouped prefill path at E=256, K=8, D=2048, INTER=512
     M = 128
     x128 = (rng.standard_normal((M, D)) * 0.25).astype(np.float32)
@@ -406,7 +414,7 @@ class TestM0Qwen4(unittest.TestCase):
     up64 = _bf16_round_f64(up_w)
     inj64 = _bf16_round_f64(inj_w)
 
-    for M in (1, 64):
+    for M in (1, 4, 64):
       hx = (rng.standard_normal((1, M, I_HC)) * 0.3).astype(np.float32)
       sub = (rng.standard_normal((1, M, D)) * 0.2).astype(np.float32)
       hx_t = Tensor(hx, device="CUDA").realize()
@@ -418,6 +426,14 @@ class TestM0Qwen4(unittest.TestCase):
       mixed = cuda_bf16x_hc_up_mix(*up_pk[:4], mix_mid, xn.reshape(M, I_HC), M=M, D=D, LR=LR, hc_count=HC, pos_buf=pb)
       hx_after = cuda_hc_inject_add(hx_t, sub_t, inj_out, hc_count=HC, pos_buf=pb)
       Tensor.realize(mixed, inj_out, hx_after)
+
+      # Tier 1 fused HC inject + next grouped RMSNorm must be bit-exact vs separate kernels
+      if M in (1, 4):
+        hx_f, xn_f = cuda_hc_inject_and_grouped_rmsnorm(hx_t, sub_t, inj_out, hc_nw_t, hc_count=HC, eps=1e-6)
+        xn_next_ref = cuda_grouped_rmsnorm(hx_after, hc_nw_t, HC, D, 1e-6, pos_buf=None)
+        Tensor.realize(hx_f, xn_f, xn_next_ref)
+        self.assertEqual(float(np.max(np.abs(hx_f.numpy() - hx_after.numpy()))), 0.0, f"HC fused hx M={M}")
+        self.assertEqual(float(np.max(np.abs(xn_f.numpy() - xn_next_ref.numpy()))), 0.0, f"HC fused xn M={M}")
 
       # Exact modeling_qwen4_moe.py lines 1509-1519 reference
       hx64 = hx[0].astype(np.float64)

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import time
+from typing import Callable
 
 import numpy as np
 from tinygrad import Device, Tensor, TinyJit, dtypes
@@ -100,6 +101,104 @@ def read_meminfo_gib() -> dict[str, float]:
       if k in ("MemTotal", "MemFree", "MemAvailable", "Cached", "SwapTotal", "SwapFree"):
         out[k] = int(rest.strip().split()[0]) / (1024.0 * 1024.0)
   return out
+
+
+class PrefillCancelledError(RuntimeError):
+  """Raised when a chunked prefill is cancelled via cancel_check."""
+
+
+def _apply_penalties(
+  logits: np.ndarray,
+  repetition_penalty: float = 1.0,
+  presence_penalty: float = 0.0,
+  seen_tokens: set[int] | None = None,
+) -> np.ndarray:
+  if not seen_tokens or (repetition_penalty == 1.0 and presence_penalty == 0.0):
+    return logits
+  out = np.array(logits, dtype=np.float32, copy=True)
+  v = out.size
+  for tid in seen_tokens:
+    if 0 <= tid < v:
+      val = float(out[tid])
+      if repetition_penalty != 1.0:
+        val = (val * repetition_penalty) if val < 0.0 else (val / repetition_penalty)
+      if presence_penalty != 0.0:
+        val -= presence_penalty
+      out[tid] = val
+  return out
+
+
+def _filtered_distribution(
+  logits: np.ndarray,
+  temperature: float = 0.0,
+  top_p: float = 1.0,
+  top_k: int = 0,
+  min_p: float = 0.0,
+  repetition_penalty: float = 1.0,
+  presence_penalty: float = 0.0,
+  seen_tokens: set[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Return (token_indices, normalized_probs_f64) for exact sampling or speculative rejection."""
+  x = _apply_penalties(logits, repetition_penalty, presence_penalty, seen_tokens)
+  if temperature <= 0.0:
+    return np.array([int(np.argmax(x))], dtype=np.int64), np.array([1.0], dtype=np.float64)
+
+  v = x.size
+  inv_t = 1.0 / float(temperature)
+  if top_k > 0 and top_k < v:
+    idx = np.argpartition(x, -top_k)[-top_k:].astype(np.int64)
+    sub = x[idx].astype(np.float64) * inv_t
+  else:
+    idx = np.arange(v, dtype=np.int64)
+    sub = x.astype(np.float64) * inv_t
+  sub -= float(np.max(sub))
+  probs = np.exp(sub)
+  s = float(np.sum(probs))
+  if not np.isfinite(s) or s <= 0.0:
+    return np.array([int(np.argmax(x))], dtype=np.int64), np.array([1.0], dtype=np.float64)
+  probs /= s
+
+  if 0.0 < min_p < 1.0:
+    p_max = float(np.max(probs))
+    mask = probs >= (float(min_p) * p_max)
+    if np.any(mask):
+      idx = idx[mask]
+      probs = probs[mask]
+      probs /= float(np.sum(probs))
+
+  if 0.0 < top_p < 1.0 and probs.size > 1:
+    order = np.argsort(probs)[::-1]
+    cs = np.cumsum(probs[order])
+    cut = int(np.searchsorted(cs, float(top_p))) + 1
+    keep = order[:max(1, min(cut, order.size))]
+    idx = idx[keep]
+    probs = probs[keep]
+    probs /= float(np.sum(probs))
+
+  return idx, probs
+
+
+def sample_logits(
+  logits: np.ndarray,
+  temperature: float = 0.0,
+  top_p: float = 1.0,
+  top_k: int = 0,
+  min_p: float = 0.0,
+  repetition_penalty: float = 1.0,
+  presence_penalty: float = 0.0,
+  seen_tokens: set[int] | None = None,
+  rng: np.random.Generator | None = None,
+) -> int:
+  """Sample a single token ID from 1D float32 logits with exact top-k / min-p / top-p / penalties."""
+  idx, probs = _filtered_distribution(
+    logits, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+    repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, seen_tokens=seen_tokens,
+  )
+  if idx.size == 1:
+    return int(idx[0])
+  if rng is None:
+    rng = np.random.default_rng()
+  return int(idx[int(rng.choice(idx.size, p=probs))])
 
 
 @dataclass
@@ -512,7 +611,7 @@ class Qwen4TinygradModel:
     self._mtp_prev_emitted = []
     self._mtp_active = False
 
-    n_slots = self.t_v if (self.mtp is not None and batch_size == 1) else batch_size
+    n_slots = max(batch_size, self.t_v) if (self.mtp is not None) else batch_size
     conv_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim
     gdn_conv_len = cfg.linear_conv_kernel_dim - 1
     ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
@@ -600,6 +699,8 @@ class Qwen4TinygradModel:
     """Copy committed MTP slot into slot 0 before falling back to non-MTP paths without reset()."""
     if not self._mtp_active or self._mtp_slot == 0:
       self._mtp_active = False
+      if self.seq_positions:
+        self.seq_positions[0] = self.seq_pos
       return
     pb = Tensor([self.seq_pos, 1, self._mtp_slot, 0], dtype=dtypes.int32, device=self.device).realize()
     outs: list[Tensor] = []
@@ -613,6 +714,8 @@ class Qwen4TinygradModel:
       Tensor.realize(*outs)
     self._mtp_slot = 0
     self._mtp_active = False
+    if self.seq_positions:
+      self.seq_positions[0] = self.seq_pos
 
   def close(self) -> None:
     if self._decode_runner is not None:
@@ -764,13 +867,14 @@ class Qwen4TinygradModel:
     return _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, pos_buf=pb)
 
   def _qsa_forward(self, layer_idx: int, x: Tensor, w: QSAWeights, pos_buf: Tensor,
-                   is_prefill_graph: bool = False, per_slot_pos: bool = False) -> Tensor:
+                   is_prefill_graph: bool = False, per_slot_pos: bool = False,
+                   use_slot_id: bool | None = None) -> Tensor:
     assert w.qkvi_fused is not None and w.o_proj is not None
     assert w.q_norm is not None and w.k_norm is not None and w.idx_q_norm is not None and w.idx_k_norm is not None
     cfg = self.cfg
     B, T, _ = (int(d) for d in x.shape)
     assert (B == 1) or (per_slot_pos and T == 1 and not is_prefill_graph)
-    use_slot_id = (not per_slot_pos) and (B == 1) and (self.batch_size > 1)
+    use_slot_id_eff = ((not per_slot_pos) and (B == 1) and (self.batch_size > 1)) if use_slot_id is None else bool(use_slot_id)
 
     fused_qkvi = _mxfp8_linear(x, w.qkvi_fused.w, w.qkvi_fused.s, pos_buf=(pos_buf if is_prefill_graph else None))
     q, gate, iq, kv_k_after, kv_v_after, idx_k_ring_after = cuda_qsa_prep_and_cache_update_fused(
@@ -782,7 +886,7 @@ class Qwen4TinygradModel:
       head_dim=cfg.head_dim, rope_dim=cfg.rope_dim,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
       eps=cfg.rms_norm_eps,
-      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
+      use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos,
     )
     idx_k_blk_after = cuda_qsa_update_idx_blocks(
       idx_k_ring_after, self.idx_k_blk_caches[layer_idx],
@@ -790,13 +894,13 @@ class Qwen4TinygradModel:
       T=T, compress_ratio=cfg.indexer_compress_ratio,
       idx_head_dim=cfg.indexer_head_dim, rope_dim=cfg.rope_dim,
       eps=cfg.rms_norm_eps,
-      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
+      use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos,
     )
     sel_blocks_after, sel_meta_after = cuda_qsa_indexer_topk(
       iq, idx_k_blk_after, pos_buf,
       indexer_budget=cfg.indexer_budget, compress_ratio=cfg.indexer_compress_ratio,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
-      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
+      use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos,
     )
     attn_out = cuda_qsa_flash_attn(
       q, gate, kv_k_after, kv_v_after,
@@ -804,7 +908,7 @@ class Qwen4TinygradModel:
       h_q=cfg.num_attention_heads, h_kv=cfg.num_key_value_heads,
       head_dim=cfg.head_dim, compress_ratio=cfg.indexer_compress_ratio,
       block_topk=cfg.indexer_budget // cfg.indexer_compress_ratio,
-      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
+      use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos,
     )
     return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=(pos_buf if is_prefill_graph else None))
 
@@ -1191,7 +1295,7 @@ class Qwen4TinygradModel:
         extra_realize.extend((conv_a, rec_a))
       else:
         assert layer.qsa is not None
-        sub = self._qsa_forward(i, mixed, layer.qsa, pos_buf, is_prefill_graph=False)
+        sub = self._qsa_forward(i, mixed, layer.qsa, pos_buf, is_prefill_graph=False, use_slot_id=False)
       hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w)
 
       mixed_m, inj_m = self._gated_residual_pre(hyper_x, layer.mlp_hc, pos_buf=None, pre_normed_xn=mlp_xn)
@@ -1263,6 +1367,7 @@ class Qwen4TinygradModel:
     pos_buf: Tensor,
     v_hyper_x_buf: Tensor,
     v_toks_buf: Tensor,
+    v_logits_buf: Tensor,
   ) -> None:
     split_idx = self._ple_split_idx if self._ple_split_idx is not None else 1
     hyper_x, extra, final_xn = self._run_layers_verify(
@@ -1273,7 +1378,8 @@ class Qwen4TinygradModel:
     final_hidden, _ = self._gated_residual_pre(hyper_x, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
     logits = self._lm_head(final_hidden.reshape(self.t_v, self.cfg.hidden_size))
     vtoks_after = cuda_argmax_batch_f32(logits, v_toks_buf)
-    Tensor.realize(vhx_after, vtoks_after, *extra)
+    vlogits_after = v_logits_buf.assign(logits)
+    Tensor.realize(vhx_after, vtoks_after, vlogits_after, *extra)
 
   def _run_layers_static_fused(
     self,
@@ -1463,6 +1569,7 @@ class Qwen4TinygradModel:
       self._mtp_runner = Qwen4MTPGraphRunner(
         self.device, self.cfg.hidden_size, hc_count=self.cfg.hc_count,
         k_draft=self.mtp_k, num_ple_heads=self.num_ple_heads, ple_row_bytes=self.ple_row_bytes,
+        vocab_size=self.cfg.vocab_size,
       )
     if self._mtp_draft_jit is None:
       self._mtp_draft_jit = TinyJit(self._mtp_draft_body)
@@ -1523,49 +1630,131 @@ class Qwen4TinygradModel:
       self._head_jit = TinyJit(self._head_body)
     return self._prefill_runner, self._prefill_jit, self._head_jit
 
+  def decode_slot_step(
+    self,
+    slot: int,
+    token_id: int,
+    return_logits: bool = False,
+  ) -> tuple[int, np.ndarray | None]:
+    """Run one single-slot B=1 decode step on any cache slot `slot` (0..batch_size-1)."""
+    assert 0 <= slot < self.batch_size
+    if self._mtp_active:
+      self.sync_state_slot_to_zero()
+    assert self.seq_positions[slot] < self.cfg.max_context, (
+      f"Slot {slot} exceeded max_context={self.cfg.max_context}"
+    )
+    tok_i = int(token_id)
+    pos_i = int(self.seq_positions[slot])
+    emb_np = self._embed_np(np.asarray([[tok_i]], dtype=np.int64))
+    logits_np: np.ndarray | None = None
+
+    if self.use_cuda_graph:
+      runner = self._ensure_decode_runner()
+      if self._ple_split_idx is not None:
+        assert self._decode_jit_pre is not None and self._decode_jit_post is not None
+        next_tok, logits_np, ple_wall_s, post_ple_s = runner.step_overlapped(
+          self._decode_jit_pre, self._decode_jit_post, emb_np,
+          lambda: self._lookup_ple_raw([[tok_i]], slot=slot),
+          pos_i, return_logits=return_logits, slot_id=slot,
+        )
+        self._last_ple_wall_s = ple_wall_s
+        self._last_post_ple_s = post_ple_s
+      else:
+        assert self._decode_jit is not None
+        t0 = time.perf_counter()
+        ple_raw_np = self._lookup_ple_raw([[tok_i]], slot=slot)
+        t1 = time.perf_counter()
+        next_tok, logits_np = runner.step(
+          self._decode_jit, emb_np, ple_raw_np, pos_i, return_logits=return_logits, slot_id=slot,
+        )
+        t2 = time.perf_counter()
+        self._last_ple_wall_s = t1 - t0
+        self._last_post_ple_s = t2 - t1
+    else:
+      pos_arr = np.array([pos_i, 1, slot, 0], dtype=np.int32)
+      self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
+      emb_t = Tensor(emb_np, dtype=dtypes.float32, device=self.device)
+      ple_raw = self._lookup_ple_raw([[tok_i]], slot=slot)
+      ple_t = (
+        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+      )
+      hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
+      logits_arr = self._head_body(hx).numpy().reshape(-1)
+      next_tok = int(np.argmax(logits_arr))
+      if return_logits:
+        logits_np = logits_arr.copy()
+
+    self.seq_positions[slot] = pos_i + 1
+    if slot == 0:
+      self.seq_pos = self.seq_positions[0]
+    self.token_histories[slot].append(tok_i)
+    return next_tok, (logits_np.reshape(-1) if logits_np is not None else None)
+
   def decode_token_greedy(self, token_id: int) -> int:
     assert self.batch_size == 1
-    assert self.seq_pos < self.cfg.max_context, f"Exceeded max_context={self.cfg.max_context}"
-    runner = self._ensure_decode_runner()
-    emb_np = self._embed_np(np.asarray([[int(token_id)]], dtype=np.int64))
-    if self._ple_split_idx is not None:
-      assert self._decode_jit_pre is not None and self._decode_jit_post is not None
-      next_tok, _, ple_wall_s, post_ple_s = runner.step_overlapped(
-        self._decode_jit_pre, self._decode_jit_post, emb_np,
-        lambda: self._lookup_ple_raw([[int(token_id)]]),
-        self.seq_pos, return_logits=False,
-      )
-      self._last_ple_wall_s = ple_wall_s
-      self._last_post_ple_s = post_ple_s
-    else:
-      assert self._decode_jit is not None
-      t0 = time.perf_counter()
-      ple_raw_np = self._lookup_ple_raw([[int(token_id)]])
-      t1 = time.perf_counter()
-      next_tok, _ = runner.step(self._decode_jit, emb_np, ple_raw_np, self.seq_pos, return_logits=False)
-      t2 = time.perf_counter()
-      self._last_ple_wall_s = t1 - t0
-      self._last_post_ple_s = t2 - t1
-    self.seq_pos += 1
-    self.seq_positions[0] = self.seq_pos
-    self.token_histories[0].append(int(token_id))
+    next_tok, _ = self.decode_slot_step(0, token_id, return_logits=False)
     return next_tok
 
-  def prefill_slot(self, slot: int, tokens: list[int], reset_slot: bool = True) -> Tensor:
+  def prefill_slot(
+    self,
+    slot: int,
+    tokens: list[int],
+    reset_slot: bool = True,
+    sync_mtp: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+  ) -> Tensor:
     """Prefill a single prompt sequence directly into cache slot `slot` (0..batch_size-1)."""
-    assert 0 <= slot < self.batch_size and len(tokens) > 0
+    T = len(tokens)
+    assert 0 <= slot < self.batch_size and T > 0
+    base_pos = 0 if reset_slot else int(self.seq_positions[slot])
+    assert base_pos + T <= self.cfg.max_context, (
+      f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={base_pos}, T={T})"
+    )
+
+    if self._mtp_active and (slot != 0 or not reset_slot):
+      self.sync_state_slot_to_zero()
     if reset_slot:
       self.seq_positions[slot] = 0
       self.token_histories[slot] = []
       if slot == 0:
         self.seq_pos = 0
-    T = len(tokens)
-    assert self.seq_positions[slot] + T <= self.cfg.max_context, f"Slot {slot} exceeded max_context={self.cfg.max_context}"
+        self._mtp_active = False
+        self._mtp_slot = 0
+        self._mtp_base_pos = 0
+        self._mtp_prev_emitted = []
+        self._last_hyper_x = None
+
+    do_mtp_sync = bool(sync_mtp and slot == 0 and self.mtp is not None)
 
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
       chunk = self.prefill_chunk_size
       buf_slot = 0
+      launched = False
+
+      def _maybe_sync_mtp_chunk(off_i: int, end_i: int, n_val: int, start_pos_i: int) -> None:
+        if not do_mtp_sync:
+          return
+        assert pf_runner.chunk_hx_buf is not None
+        pf_runner.sync()
+        mtp_valid = (n_val - 1) if (end_i >= T) else n_val
+        if mtp_valid > 0:
+          next_pad = np.zeros((chunk,), dtype=np.int32)
+          next_pad[:mtp_valid] = tokens[off_i + 1:off_i + 1 + mtp_valid]
+          self._mtp_prefill_kv(next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid)
+
+      def _abort_if_cancelled() -> None:
+        if cancel_check is not None and cancel_check():
+          if launched:
+            pf_runner.sync()
+          self.seq_positions[slot] = 0
+          self.token_histories[slot] = []
+          if slot == 0:
+            self.seq_pos = 0
+            self._last_hyper_x = None
+          raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
+
       if self.ple_storage is not None and self.ple_meta is not None and T > chunk:
         n_prev = len(self.ple_meta["multipliers"]) - 1
         hist_cur = list(self.token_histories[slot][-n_prev:]) if n_prev > 0 else []
@@ -1582,6 +1771,7 @@ class Qwen4TinygradModel:
             hist_cur = (hist_cur + sub)[-n_prev:]
         with PLEPrefetcher(self.ple_storage, chunk_rids, max_ahead=2) as prefetcher:
           for off in range(0, T, chunk):
+            _abort_if_cancelled()
             end = min(T, off + chunk)
             sub_toks = tokens[off:end]
             n_valid = len(sub_toks)
@@ -1590,11 +1780,14 @@ class Qwen4TinygradModel:
             ple_raw_np = prefetcher.next()
             pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
             pf_runner.launch_slot(pf_jit, buf_slot)
+            launched = True
+            _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i)
             self.seq_positions[slot] += n_valid
             self.token_histories[slot].extend(sub_toks)
             buf_slot ^= 1
       else:
         for off in range(0, T, chunk):
+          _abort_if_cancelled()
           end = min(T, off + chunk)
           sub_toks = tokens[off:end]
           n_valid = len(sub_toks)
@@ -1603,16 +1796,28 @@ class Qwen4TinygradModel:
           ple_raw_np = self._lookup_ple_raw([sub_toks], slot=slot)
           pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
           pf_runner.launch_slot(pf_jit, buf_slot)
+          launched = True
+          _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i)
           self.seq_positions[slot] += n_valid
           self.token_histories[slot].extend(sub_toks)
           buf_slot ^= 1
       if slot == 0:
         self.seq_pos = self.seq_positions[0]
       last_hx = pf_runner.sync()
+      if do_mtp_sync:
+        self._last_hyper_x = last_hx.numpy().reshape(-1).copy()
       return head_jit(last_hx)
 
     logits: Tensor | None = None
-    for tok in tokens:
+    last_hx_eager: Tensor | None = None
+    for idx_t, tok in enumerate(tokens):
+      if cancel_check is not None and cancel_check():
+        self.seq_positions[slot] = 0
+        self.token_histories[slot] = []
+        if slot == 0:
+          self.seq_pos = 0
+          self._last_hyper_x = None
+        raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
       pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
       emb_t = Tensor(self._embed_np(np.asarray([[tok]], dtype=np.int64)), dtype=dtypes.float32, device=self.device)
@@ -1622,11 +1827,17 @@ class Qwen4TinygradModel:
         if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
       )
       hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
+      last_hx_eager = hx
+      if do_mtp_sync and idx_t + 1 < T:
+        next_pad = np.array([tokens[idx_t + 1]], dtype=np.int32)
+        self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1)
       self.seq_positions[slot] += 1
       self.token_histories[slot].append(int(tok))
       logits = self._head_body(hx)
     if slot == 0:
       self.seq_pos = self.seq_positions[0]
+      if do_mtp_sync and last_hx_eager is not None:
+        self._last_hyper_x = last_hx_eager.numpy().reshape(-1).copy()
     assert logits is not None
     return logits
 
@@ -1792,13 +2003,16 @@ class Qwen4TinygradModel:
 
   def forward_tokens(self, batch_tokens: list[list[int]], reset: bool = False) -> Tensor:
     B = len(batch_tokens)
+    assert B == 1 and len(batch_tokens[0]) > 0
     T = len(batch_tokens[0])
-    assert B == self.batch_size and B == 1 and all(len(r) == T for r in batch_tokens)
+    assert all(len(r) == T for r in batch_tokens)
+    assert reset or B == self.batch_size
+    base_pos = 0 if reset else self.seq_pos
+    assert base_pos + T <= self.cfg.max_context, f"Exceeded max_context={self.cfg.max_context} (pos={base_pos}, T={T})"
     if reset:
       self.reset(B)
     else:
       self.sync_state_slot_to_zero()
-    assert self.seq_pos + T <= self.cfg.max_context
 
     if T == 1 and self.use_cuda_graph and self.mtp is None:
       runner = self._ensure_decode_runner()
@@ -1816,6 +2030,7 @@ class Qwen4TinygradModel:
         ple_raw_np = self._lookup_ple_raw([[tok]])
         runner.step(self._decode_jit, emb_np, ple_raw_np, self.seq_pos, return_logits=False)
       self.seq_pos += 1
+      self.seq_positions[0] = self.seq_pos
       self.token_histories[0].append(tok)
       return runner.logits_buf
 
@@ -1876,6 +2091,7 @@ class Qwen4TinygradModel:
           self.seq_pos += n_valid
           self.token_histories[0].extend(sub_toks)
           slot ^= 1
+      self.seq_positions[0] = self.seq_pos
       last_hx = pf_runner.sync()
       if self.mtp is not None:
         self._last_hyper_x = last_hx.numpy().reshape(-1).copy()
@@ -1898,6 +2114,7 @@ class Qwen4TinygradModel:
         next_pad = np.array([batch_tokens[0][idx_t + 1]], dtype=np.int32)
         self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_pos, mtp_valid=1)
       self.seq_pos += 1
+      self.seq_positions[0] = self.seq_pos
       self.token_histories[0].append(int(tok))
       logits = self._head_body(hx)
     if self.mtp is not None and last_hx_eager is not None:
@@ -1978,8 +2195,18 @@ class Qwen4TinygradModel:
     self._mtp_prev_emitted = [int(first_tok)]
     self._mtp_active = True
 
-  def mtp_decode_step(self) -> tuple[list[int], int, dict[str, float]]:
-    """Run one 3-graph overlapped K-draft + T_v-verify greedy lossless MTP step."""
+  def mtp_decode_step(
+    self,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    seen_tokens: set[int] | None = None,
+    rng: np.random.Generator | None = None,
+  ) -> tuple[list[int], int, dict[str, float]]:
+    """Run one 3-graph overlapped K-draft + T_v-verify lossless MTP step (greedy or speculative sampling)."""
     assert self.mtp is not None and self._mtp_active
     assert self.seq_pos + self.t_v <= self.cfg.max_context, f"Exceeded max_context={self.cfg.max_context}"
     runner, draft_jit, vpre_jit, vpost_jit = self._ensure_mtp_runner()
@@ -1990,19 +2217,63 @@ class Qwen4TinygradModel:
       prev_slot=self._mtp_slot,
       mtp_base_pos=self._mtp_base_pos,
       prev_emitted=self._mtp_prev_emitted,
-      ple_lookup_fn=lambda c_list: self._lookup_ple_raw([c_list]),
+      ple_lookup_fn=lambda c_list: self._lookup_ple_raw([c_list], slot=0),
     )
 
-    n_acc = 0
-    for k in range(self.mtp_k):
-      if int(cand[k + 1]) == int(vtoks[k]):
-        n_acc += 1
-      else:
-        break
-    emitted = [int(vtoks[j]) for j in range(n_acc + 1)]
+    use_logits = (temperature > 0.0) or (repetition_penalty != 1.0) or (presence_penalty != 0.0)
+    if not use_logits:
+      n_acc = 0
+      for k in range(self.mtp_k):
+        if int(cand[k + 1]) == int(vtoks[k]):
+          n_acc += 1
+        else:
+          break
+      emitted = [int(vtoks[j]) for j in range(n_acc + 1)]
+    else:
+      v_logits = runner.read_vlogits()
+      if rng is None:
+        rng = np.random.default_rng()
+      local_seen = set(seen_tokens) if seen_tokens is not None else None
+      n_acc = 0
+      emitted = []
+      rejected = False
+      for k in range(self.mtp_k):
+        d_id = int(cand[k + 1])
+        idx_k, probs_k = _filtered_distribution(
+          v_logits[k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+          repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, seen_tokens=local_seen,
+        )
+        pos_arr = np.flatnonzero(idx_k == d_id)
+        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+        if float(rng.random()) < p_d:
+          emitted.append(d_id)
+          n_acc += 1
+          if local_seen is not None:
+            local_seen.add(d_id)
+        else:
+          if pos_arr.size > 0:
+            probs_k = probs_k.copy()
+            probs_k[pos_arr[0]] = 0.0
+            s_rem = float(np.sum(probs_k))
+            if s_rem > 1e-12:
+              probs_k /= s_rem
+            else:
+              probs_k[pos_arr[0]] = 1.0
+          corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
+          emitted.append(corr)
+          rejected = True
+          break
+      if not rejected:
+        bonus = sample_logits(
+          v_logits[self.mtp_k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+          repetition_penalty=repetition_penalty, presence_penalty=presence_penalty, seen_tokens=local_seen, rng=rng,
+        )
+        emitted.append(bonus)
+
     prev_seq_pos = self.seq_pos
     self.token_histories[0].extend(int(cand[j]) for j in range(n_acc + 1))
     self.seq_pos += n_acc + 1
+    self.seq_positions[0] = self.seq_pos
     self._mtp_slot = n_acc
     self._mtp_base_pos = prev_seq_pos
     self._mtp_prev_emitted = emitted

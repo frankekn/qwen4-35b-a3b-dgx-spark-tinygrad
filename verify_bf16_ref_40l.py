@@ -675,6 +675,9 @@ def main() -> None:
   ap.add_argument("--cache-npz", type=Path, default=DEFAULT_CACHE_NPZ)
   ap.add_argument("--reuse-cache", action="store_true", default=False, help="Reuse existing cached 40L BF16 reference NPZ")
   ap.add_argument("--workers", type=int, default=16)
+  ap.add_argument("--min-last-cos", type=float, default=0.985)
+  ap.add_argument("--min-mean-cos", type=float, default=0.97)
+  ap.add_argument("--max-last-kl", type=float, default=0.05)
   args = ap.parse_args()
 
   tok = load_qwen4_tokenizer(PACKED_DIR)
@@ -685,7 +688,15 @@ def main() -> None:
 
   if args.reuse_cache and args.cache_npz.is_file():
     data = dict(np.load(args.cache_npz, allow_pickle=False))
-    data["prompt"] = str(data["prompt"].item())
+    cached_prompt = str(data["prompt"].item())
+    cached_tokens = np.asarray(data["tokens"], dtype=np.int64)
+    if cached_prompt != args.prompt or not np.array_equal(cached_tokens, np.asarray(toks, dtype=np.int64)):
+      raise SystemExit(
+        f"[FAIL] Cached BF16 reference {args.cache_npz} prompt/tokens mismatch requested --prompt "
+        f"(cached={cached_prompt!r} [{cached_tokens.size} tok], requested={args.prompt!r} [{len(toks)} tok]). "
+        f"Re-run without --reuse-cache or pass matching --prompt/--cache-npz."
+      )
+    data["prompt"] = cached_prompt
     print(f"[BF16-Ref] Reusing cached 40L BF16 reference from {args.cache_npz}", flush=True)
   else:
     data = run_bf16_ref_40l(args.prompt, toks, cfg, ple_meta, workers=args.workers)
@@ -703,7 +714,28 @@ def main() -> None:
     )
     print(f"[BF16-Ref] Cached golden reference ({args.cache_npz.stat().st_size/1024**2:.1f} MiB) -> {args.cache_npz}", flush=True)
 
-  compare_packed_vs_bf16(data, PACKED_DIR, tok)
+  res = compare_packed_vs_bf16(data, PACKED_DIR, tok)
+  failures: list[str] = []
+  if res["b1_last"]["cos"] < args.min_last_cos:
+    failures.append(f"b1_last.cos={res['b1_last']['cos']:.6f} < {args.min_last_cos}")
+  if res["pf_last"]["cos"] < args.min_last_cos:
+    failures.append(f"pf_last.cos={res['pf_last']['cos']:.6f} < {args.min_last_cos}")
+  if res["b1_last"]["kl"] > args.max_last_kl:
+    failures.append(f"b1_last.kl={res['b1_last']['kl']:.4f} > {args.max_last_kl}")
+  if res["pf_last"]["kl"] > args.max_last_kl:
+    failures.append(f"pf_last.kl={res['pf_last']['kl']:.4f} > {args.max_last_kl}")
+  if not res["b1_last"]["top1"]:
+    failures.append("b1_last.top1 mismatch")
+  if not res["pf_last"]["top1"]:
+    failures.append("pf_last.top1 mismatch")
+  if res["mean_cos"] < args.min_mean_cos:
+    failures.append(f"mean_cos={res['mean_cos']:.6f} < {args.min_mean_cos}")
+  if res["ple_pages"] != 0:
+    failures.append(f"ple_pages={res['ple_pages']} != 0")
+  if failures:
+    print(f"\n[FAIL] 40L HF BF16 gate failed: {'; '.join(failures)}", flush=True)
+    raise SystemExit(1)
+  print("\n[PASS] 40L HF BF16 gate passed.", flush=True)
 
 
 if __name__ == "__main__":

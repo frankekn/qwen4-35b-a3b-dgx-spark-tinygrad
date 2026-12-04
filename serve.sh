@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_DIR="${LOG_DIR:-$ROOT_DIR/logs}"
+LOG_FILE="${LOG_FILE:-$LOG_DIR/server.log}"
+PGID_FILE="${PGID_FILE:-$LOG_DIR/server.pgid}"
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8892}"
+MODEL="${MODEL:-/mnt/x10/qwen4-35b-a3b/packed}"
+MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
+MAX_CONTEXT="${MAX_CONTEXT:-262144}"
+MAX_BATCH="${MAX_BATCH:-4}"
+MTP="${MTP:-1}"
+MTP_K="${MTP_K:-2}"
+DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
+PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
+DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
+DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
+DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
+WARMUP="${WARMUP:-1}"
+TINYGRAD_DIR="${TINYGRAD_DIR:-/home/termtek/repos/tinygrad}"
+PYTHON_BIN="${PYTHON_BIN:-/home/termtek/repos/tinygrad/.venv/bin/python}"
+CUDA_BIN="${CUDA_BIN:-/usr/local/cuda/bin}"
+WAIT_SECONDS="${WAIT_SECONDS:-240}"
+
+if [[ -d "$CUDA_BIN" && ":$PATH:" != *":$CUDA_BIN:"* ]]; then
+  export PATH="$CUDA_BIN:$PATH"
+fi
+export PYTHONPATH="$ROOT_DIR:$TINYGRAD_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+build_cmd() {
+  if [[ ! -d "$MODEL" ]]; then
+    echo "error: model dir not found: $MODEL" >&2
+    exit 1
+  fi
+  local mtp_flag="--mtp"
+  [[ "$MTP" == "0" ]] && mtp_flag="--no-mtp"
+  local warmup_flag="--warmup"
+  [[ "$WARMUP" == "0" ]] && warmup_flag="--no-warmup"
+  SERVER_CMD=(
+    env DEV=CUDA HCQ_RUNTIME_DEV=CPU:CLANG
+    "$PYTHON_BIN" -u "$ROOT_DIR/server_qwen4.py"
+    --host "$HOST"
+    --port "$PORT"
+    --model "$MODEL"
+    --model-alias "$MODEL_ALIAS"
+    --max-context "$MAX_CONTEXT"
+    --max-batch "$MAX_BATCH"
+    --mtp-k "$MTP_K"
+    "$mtp_flag"
+    --draft-lm-head "$DRAFT_LM_HEAD"
+    --ple-cache-mb "$PLE_CACHE_MB"
+    --default-reasoning-effort "$DEFAULT_REASONING_EFFORT"
+    --default-max-tokens "$DEFAULT_MAX_TOKENS"
+    --default-temperature "$DEFAULT_TEMPERATURE"
+    "$warmup_flag"
+  )
+}
+
+stop_server() {
+  if [[ ! -f "$PGID_FILE" ]]; then
+    echo "server is not running (no pgid file at $PGID_FILE)"
+    return 0
+  fi
+  local pgid
+  pgid="$(cat "$PGID_FILE")"
+  if [[ -n "$pgid" ]]; then
+    kill -- "-$pgid" 2>/dev/null || true
+    for _ in $(seq 30); do
+      kill -0 -- "-$pgid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -9 -- "-$pgid" 2>/dev/null || true
+  fi
+  rm -f "$PGID_FILE"
+  echo "server stopped"
+}
+
+status_server() {
+  local probe_host="$HOST"
+  [[ "$probe_host" == "0.0.0.0" || -z "$probe_host" ]] && probe_host="127.0.0.1"
+  if curl -sf -m 2 "http://${probe_host}:${PORT}/health"; then
+    echo
+  else
+    echo "health: unreachable at http://${probe_host}:${PORT}/health"
+    return 1
+  fi
+}
+
+start_background() {
+  shift || true
+  build_cmd
+  mkdir -p "$LOG_DIR"
+  stop_server >/dev/null 2>&1 || true
+
+  local probe_host="$HOST"
+  [[ "$probe_host" == "0.0.0.0" || -z "$probe_host" ]] && probe_host="127.0.0.1"
+
+  set -m
+  "${SERVER_CMD[@]}" "$@" > "$LOG_FILE" 2>&1 < /dev/null &
+  local pid=$!
+  set +m
+  echo "$pid" > "$PGID_FILE"
+
+  for i in $(seq "$WAIT_SECONDS"); do
+    if curl -sf -m 2 "http://${probe_host}:${PORT}/health" >/dev/null 2>&1; then
+      echo "server ready in ${i}s (pgid=$pid, http://${probe_host}:${PORT}, model=$MODEL_ALIAS, max_ctx=$MAX_CONTEXT, max_batch=$MAX_BATCH, mtp=$MTP)"
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "error: server exited early; tail of $LOG_FILE:" >&2
+      tail -n 60 "$LOG_FILE" >&2
+      rm -f "$PGID_FILE"
+      return 1
+    fi
+    sleep 1
+  done
+  echo "error: timed out after ${WAIT_SECONDS}s waiting for /health; tail of $LOG_FILE:" >&2
+  tail -n 60 "$LOG_FILE" >&2
+  return 1
+}
+
+cmd="${1:-run}"
+case "$cmd" in
+  run)
+    shift || true
+    build_cmd
+    exec "${SERVER_CMD[@]}" "$@"
+    ;;
+  start)
+    start_background "$@"
+    ;;
+  stop)
+    stop_server
+    ;;
+  status)
+    status_server
+    ;;
+  *)
+    echo "usage: $0 {run|start|stop|status} [extra server_qwen4.py args...]" >&2
+    exit 2
+    ;;
+esac

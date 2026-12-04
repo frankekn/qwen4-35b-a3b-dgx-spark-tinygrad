@@ -206,7 +206,7 @@ class Qwen4DecodeGraphRunner:
   def is_captured(self) -> bool:
     return (self.gexec is not None) or (self.gexec_pre is not None and self.gexec_post is not None)
 
-  def _upload_emb_pos(self, emb_f32_np: np.ndarray, seq_pos: int) -> None:
+  def _upload_emb_pos(self, emb_f32_np: np.ndarray, seq_pos: int, slot_id: int = 0) -> None:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
     check(cuda.cuCtxSetCurrent(self.dev.context))
@@ -214,7 +214,7 @@ class Qwen4DecodeGraphRunner:
     check(cuda.cuMemcpyHtoDAsync_v2(self.emb_buf.uop.buffer._buf, self._h_emb.ctypes.data, self._h_emb.nbytes, self.stream))
     self._h_pos[0] = int(seq_pos)
     self._h_pos[1] = 1
-    self._h_pos[2] = 0
+    self._h_pos[2] = int(slot_id)
     self._h_pos[3] = 0
     check(cuda.cuMemcpyHtoDAsync_v2(self.pos_buf.uop.buffer._buf, self._h_pos.ctypes.data, 16, self.stream))
 
@@ -227,11 +227,11 @@ class Qwen4DecodeGraphRunner:
     check(cuda.cuMemcpyHtoDAsync_v2(self.ple_raw_buf.uop.buffer._buf, self._h_ple.ctypes.data, self._h_ple.nbytes, self.stream))
 
   def step(self, jit_fn, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
-           seq_pos: int, return_logits: bool = False) -> tuple[int, np.ndarray | None]:
+           seq_pos: int, return_logits: bool = False, slot_id: int = 0) -> tuple[int, np.ndarray | None]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
-    self._upload_emb_pos(emb_f32_np, seq_pos)
+    self._upload_emb_pos(emb_f32_np, seq_pos, slot_id=slot_id)
     self._upload_ple(ple_raw_u8_np)
     if self.gexec is None:
       if self.warmup_calls < 2:
@@ -255,12 +255,12 @@ class Qwen4DecodeGraphRunner:
     return tok_id, None
 
   def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
-                      seq_pos: int, return_logits: bool = False) -> tuple[int, np.ndarray | None, float, float]:
+                      seq_pos: int, return_logits: bool = False, slot_id: int = 0) -> tuple[int, np.ndarray | None, float, float]:
     """雙段重疊解碼：先送出 Graph A (Layer 0) 並立即刷 doorbell，同時於 CPU 跑 io_uring NVMe PLE，再送 Graph B。"""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
-    self._upload_emb_pos(emb_f32_np, seq_pos)
+    self._upload_emb_pos(emb_f32_np, seq_pos, slot_id=slot_id)
     if self.gexec_pre is None or self.gexec_post is None:
       if self.warmup_calls < 2:
         jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf)
@@ -387,6 +387,10 @@ class Qwen4PrefillGraphRunner:
     self.warmup_calls = 0
     self.num_graph_nodes = 0
     self.num_stripped_nodes = 0
+
+  @property
+  def is_captured(self) -> bool:
+    return self.gexec is not None
 
   def stage_slot(self, slot: int, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
                  start_pos: int, n_valid: int, slot_id: int = 0) -> None:
@@ -515,7 +519,7 @@ class Qwen4MTPGraphRunner:
   """
 
   def __init__(self, device: str, hidden_size: int, hc_count: int = 4, k_draft: int = 3,
-               num_ple_heads: int = 16, ple_row_bytes: int = 132):
+               num_ple_heads: int = 16, ple_row_bytes: int = 132, vocab_size: int = 0):
     assert k_draft >= 1
     self.device = device
     self.hidden_size = int(hidden_size)
@@ -525,6 +529,7 @@ class Qwen4MTPGraphRunner:
     self.t_v = self.k_draft + 1
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
+    self.vocab_size = int(vocab_size)
     self.dev = Device[device]
     self.stream = self.dev.streams[0]
 
@@ -535,6 +540,10 @@ class Qwen4MTPGraphRunner:
     self.mid_hx_buf = Tensor.zeros((1, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
     self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
     self.v_toks_buf = Tensor.zeros((self.t_v,), dtype=dtypes.int32, device=device).realize()
+    self.v_logits_buf = (
+      Tensor.zeros((self.t_v, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+      if self.vocab_size > 0 else None
+    )
     self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
     self.mtp_sync_pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
     self.mtp_step_pos_bufs = [
@@ -546,6 +555,10 @@ class Qwen4MTPGraphRunner:
     self._h_mtp_in, self._p_mtp_in = _alloc_pinned_np(self.dev, (self.t_v,), np.int32)
     self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.t_v,), np.int32)
     self._h_vtoks, self._p_vtoks = _alloc_pinned_np(self.dev, (self.t_v,), np.int32)
+    self._h_vlogits: np.ndarray | None = None
+    self._p_vlogits: ctypes.c_void_p | None = None
+    if self.vocab_size > 0:
+      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.t_v, self.vocab_size), np.float32)
     self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
     self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (4,), np.int32)
     self._h_sync_pos, self._p_sync_pos = _alloc_pinned_np(self.dev, (4,), np.int32)
@@ -627,7 +640,10 @@ class Qwen4MTPGraphRunner:
 
     draft_args = (self.v_hyper_x_buf, self.mtp_in_toks_buf, self.cand_toks_buf, self.mtp_sync_pos_buf, *self.mtp_step_pos_bufs)
     vpre_args = (self.cand_toks_buf, self.pos_buf, self.mid_hx_buf)
-    vpost_args = (self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.v_hyper_x_buf, self.v_toks_buf)
+    if self.v_logits_buf is not None:
+      vpost_args = (self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.v_hyper_x_buf, self.v_toks_buf, self.v_logits_buf)
+    else:
+      vpost_args = (self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.v_hyper_x_buf, self.v_toks_buf)
 
     t0 = time.perf_counter()
     if self.gexec_draft is None:
@@ -698,6 +714,19 @@ class Qwen4MTPGraphRunner:
       "step_s": t3 - t0,
     }
 
+  def read_vlogits(self) -> np.ndarray:
+    """Copy target verify logits [T_v, vocab_size] from GPU for lossless speculative sampling."""
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    assert self.v_logits_buf is not None and self._h_vlogits is not None
+    check(cuda.cuCtxSetCurrent(self.dev.context))
+    check(cuda.cuMemcpyDtoHAsync_v2(
+      self._h_vlogits.ctypes.data, self.v_logits_buf.uop.buffer._buf, self._h_vlogits.nbytes, self.stream,
+    ))
+    check(cuda.cuStreamSynchronize(self.stream))
+    return self._h_vlogits.copy()
+
   def close(self) -> None:
     from tinygrad.runtime.autogen import cuda
     for attr in ("gexec_draft", "gexec_verify_pre", "gexec_verify_post"):
@@ -709,7 +738,7 @@ class Qwen4MTPGraphRunner:
         except Exception:
           pass
         setattr(self, attr, None)
-    for p_attr in ("_p_seed_hx", "_p_mtp_in", "_p_cand", "_p_vtoks", "_p_ple", "_p_pos", "_p_sync_pos"):
+    for p_attr in ("_p_seed_hx", "_p_mtp_in", "_p_cand", "_p_vtoks", "_p_vlogits", "_p_ple", "_p_pos", "_p_sync_pos"):
       _free_pinned_ptr(self.dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
     for _, p in self._h_step_pos:

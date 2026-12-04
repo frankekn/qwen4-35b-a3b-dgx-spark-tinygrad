@@ -96,7 +96,25 @@
 | **`B=4 × 256K`**（`fused_down_wsum`） | `1M` | **`131.75 tok/s`**（暖快取 `135.20`） | `32.94 tok/s` | `30.36 ms`（`1.55 / 28.73 ms`） | `20 / 708` | `37.30 GiB` | **`4/4` 40L 逐 token 100% 一致** |
 | **`B=8 × 256K`**（`compact_grouped`） | **`2M`** | **`192.08 tok/s`** | `24.01 tok/s` | `41.65 ms`（`2.67 / 38.90 ms`） | `22 / 786` | **`16.24 GiB`** | 逐 token 一致（`PLE mincore=0`） |
 
-> 經真實 40 層語料 A/B 實測，混合 MoE 派發於 `1 <= M <= 4` 採用逐位一致的單核融合 `cuda_nvfp4_moe_down_wsum_t1`（較 `compact_grouped` 純 GPU 快 `1.6 ms`、減少 `120` 個圖節點），於 `5 <= M <= 16` 採用 `compact_grouped`（利用真實語料多路專家共享率，`B=8` 純 GPU 快 `3.02 ms`，`168.95 → 192.08 tok/s`）；搭配零 smem 融合 `cuda_mxfp8_gate_up_silu_smallm_fp32`（再省 `40` 次 Shared Expert `silu_mul` 啟動）與 `compute-sanitizer`（`memcheck` / `racecheck` / `synccheck` 全數 0 error / 0 hazard）。
+> **說明**：表 B 每路皆已預先配置完整 `256K` 無損 FP16 KV（`B=8` 總 KV `2M`），並以短 prompt 連發 `128 tok` 量測解碼吞吐；填滿高位置長上下文之實測見上表 A（`256K` 滿窗 `45.12 tok/s`、`B=4` 異質 `[16K, 32K, 64K, 128K]` 總 `240K` KV `122.24 tok/s`），8 路皆填滿 `256K` 之極限情境另待實測。經真實 40 層語料 A/B 實測，混合 MoE 派發於 `1 <= M <= 4` 採用逐位一致的單核融合 `cuda_nvfp4_moe_down_wsum_t1`（較 `compact_grouped` 純 GPU 快 `1.6 ms`、減少 `120` 個圖節點），於 `5 <= M <= 16` 採用 `compact_grouped`（利用真實語料多路專家共享率，`B=8` 純 GPU 快 `3.02 ms`，`168.95 → 192.08 tok/s`）；搭配零 smem 融合 `cuda_mxfp8_gate_up_silu_smallm_fp32`（再省 `40` 次 Shared Expert `silu_mul` 啟動）與 `compute-sanitizer`（`memcheck` / `racecheck` / `synccheck` 全數 0 error / 0 hazard）。
+
+## OpenAI 相容 HTTP 服務（`server_qwen4.py` / `serve.sh`）
+
+內建混合動態調度 OpenAI 相容 HTTP Server（預設埠 `8892`，與 `:8891` 共存）：
+
+- **動態模式切換**：閒置單請求自動以 **`B=1 + MTP(K=2)`**（`nvfp4` 草稿頭、無損 `bf16x` 目標頭，支援貪婪與無損拒絕取樣 `temperature > 0`）執行；多請求併發時自動零拷貝同步出 MTP 並切換至 **`B=max_batch`（預設 `4`）異質 CUDA Graph**；剩餘單請求在非 0 槽位時退回 `B=1` 單槽 CUDA Graph。
+- **端點與協定**：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（支援非串流、SSE 串流、keepalive、`stream_options.include_usage`、控制 token ID 驅動的 `reasoning_content` / `content` / `tool_calls` 解析、斷線中斷預填充與解碼）、`POST /v1/completions`。
+- **預設配置（對應 Needlefish 與一般 OpenAI 客戶端）**：`max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`default_reasoning_effort=high`（自動相容 OpenAI `none/minimal/medium/high/xhigh` 與 `enable_thinking`）、`default_max_tokens=16384`、`default_temperature=0.6`。
+
+### 40 層實機 HTTP Smoke 實測（`:8892`，`:8891` 共存）
+
+| 項目 | 實測結果 |
+|---|---|
+| 冷啟動 + 4 組 CUDA Graph 暖機（`prefill` / `decode_b1` / `decode_batch` / `mtp`） | **`51s` ready**，`MemAvail = 31.3–31.4 GiB`，`PLE mincore = 0` |
+| Needlefish 格式非串流請求（預設 `effort=high, temp=0.6`） | `200 OK`，`0.44s`，`content='391'`，無損 MTP 取樣 **`78.25 tok/s`**（`avg_acc = 1.83/2.0`） |
+| 單路 greedy MTP（`effort=off, temp=0.0, 128 tok`） | `200 OK`，**`85.80 tok/s`**（`avg_acc = 1.56/2.0`） |
+| SSE 串流（`effort=low, include_usage=True`） | `200 OK`，`21 chunks`，正確分離 `reasoning_content` / `content` 與最終 `usage` + `[DONE]` |
+| 4 路併發 HTTP（`ThreadPoolExecutor(4)` 異質 7–63 tok） | 4/4 `200 OK`，總耗時 `2.21s`（含 4 次預填充，聚合 `70.25 tok/s`），槽位 0 與單路 `B=1 MTP` **逐字完全一致** |
 
 ## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py`）
 
@@ -137,8 +155,13 @@ export DEV=CUDA HCQ_RUNTIME_DEV=CPU:CLANG PATH=/usr/local/cuda/bin:$PATH
 export PYTHONPATH=/home/termtek/repos/tinygrad   # pinned commit 166777c
 PY=/home/termtek/repos/tinygrad/.venv/bin/python
 
-# 1. 離線單元測試 + 97 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含多路 B=2/4/8 與 1M QSA u64 召回）
-$PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py test_batch_multiway_qwen4.py
+# 1. 離線單元測試 + 97 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含多路、混合 MTP→Batch 與 HTTP server）
+$PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py test_batch_multiway_qwen4.py test_server_qwen4.py
+
+# 2. 啟動 / 查詢 / 停止 OpenAI 相容 HTTP 服務（預設 http://127.0.0.1:8892）
+./serve.sh start
+./serve.sh status
+./serve.sh stop
 
 # 2. 真實 checkpoint parity gate（需 /mnt/x10/qwen4-35b-a3b/packed 與網路連線 HF HTTP Range）
 $PY -m unittest -v test_parity_real_qwen4.py
@@ -165,6 +188,7 @@ $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --bench-batch 1,2,4,8 
 - `test_m0_qwen4.py`（8 項）：NVFP4/MXFP8 量化、**97/97 `sm_121a` PTXAS `0B/0B` spills 稽核**、GDN `GROUP=2`、QSA、256E MoE（含 `nvfp4_moe_down_wsum_t1`、`mxfp8_gusilu_smallm` 與 Prefill `nvfp4_moe_t64_bf16tc_gu/dn` 逐位一致斷言）、4-stream HC `bf16x`（含 `hc_inject_and_grouped_rmsnorm` FP32/BF16 與 `M=256/640` 逐位一致斷言）、PLE 雜湊與 `O_DIRECT` `mincore=0`、Qwen4 `tiktoken` 黃金集。
 - `test_model_qwen4.py`（1 項）：4 層完整模型 Prefill vs Decode vs `TC-64` parity 與 CUDA Graph 決定性驗證。
 - `test_mtp_qwen4.py`（3 項）：M2 / M2.5 kernel FP64 驗證、4 層 MTP vs `B=1` 逐 token 一致性與狀態回滾、QSA `T=640 > 512` 子分塊 parity。
-- `test_batch_multiway_qwen4.py`（3 項）：4 層異質長度 `B=4` 單槽預填充＋多路重疊 CUDA Graph 解碼＋非活躍槽隔離 vs `B=1` parity、`B=2/8` `generate_batch_greedy` 逐 token 一致性、以及 `B=2 × 1M`（`1,048,576`）`u64` QSA 召回驗證。
+- `test_batch_multiway_qwen4.py`（5 項）：4 層異質長度 `B=4` 單槽預填充＋多路重疊 CUDA Graph 解碼＋非活躍槽隔離 vs `B=1` parity、`B=2/8` `generate_batch_greedy` 逐 token 一致性、`B=2 × 1M`（`1,048,576`）`u64` QSA 召回驗證、超長 prompt 不破壞活躍槽與 `B=2→B=1` 切換回歸，以及混合 `B=4 + MTP(K=2)` 動態切換、無損取樣與預填充取消驗證。
+- `test_server_qwen4.py`（3 項）：`reasoning_effort` 正規化、控制 token ID 驅動的 `<think>` / `<tool_call>` / `stop` 串流解析器，以及 4 層合成實機 HTTP `/health`、`/v1/models`、非串流 MTP、SSE `include_usage`、`/v1/completions` 與 4 路併發 HTTP 逐字一致驗證。
 - `test_parity_real_qwen4.py`（2 項）：真實 40 層 checkpoint Gate 1（HF BF16 HTTP Range 單層對照）與 Gate 2（40 層 248,320 詞表全路徑 logits / token 對照）。
-- `verify_bf16_ref_40l.py`：獨立 40 層串流未量化 HF BF16 參考 logits gate（Gate 3）。
+- `verify_bf16_ref_40l.py`：獨立 40 層串流未量化 HF BF16 參考 logits gate（Gate 3，內建 `--reuse-cache` prompt 校驗與門檻非零退出碼）。

@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .test_scratch/
+logs/
 *.safetensors
 *.bin
 *.pt

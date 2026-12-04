@@ -15,13 +15,16 @@ from model_qwen4 import (
   DecoderLayerWeights,
   GDNWeights,
   GatedResidualWeights,
+  MTPWeights,
   MXFP8Weight,
   MoEWeights,
   NVFP4ExpertStack,
   PLEWeights,
+  PrefillCancelledError,
   QSAWeights,
   Qwen4Config,
   Qwen4TinygradModel,
+  sample_logits,
 )
 from ple_nvme import PLEStorage, count_resident_pages
 from quant_sm121 import quantize_mxfp8_np, quantize_nvfp4_np
@@ -70,7 +73,8 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
   return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
 
 
-def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk: int = 64) -> tuple[Qwen4TinygradModel, Path]:
+def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk: int = 64,
+                        with_mtp: bool = False, mtp_k: int = 2) -> tuple[Qwen4TinygradModel, Path]:
   rng = np.random.default_rng(seed)
   cfg = Qwen4Config(
     hidden_size=2048,
@@ -202,6 +206,44 @@ def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk:
       layer_type=ltype, attn_hc=attn_hc, mlp_hc=mlp_hc, moe=moe_w, gdn=gdn_w, qsa=qsa_w, ple=ple_w,
     ))
 
+  mtp_w: MTPWeights | None = None
+  if with_mtp:
+    mtp_qsa = QSAWeights(
+      q_proj=_mxfp8_w(rng, cfg.num_attention_heads * 2 * cfg.head_dim, D),
+      k_proj=_mxfp8_w(rng, cfg.num_key_value_heads * cfg.head_dim, D),
+      v_proj=_mxfp8_w(rng, cfg.num_key_value_heads * cfg.head_dim, D),
+      idx_qk_proj=_mxfp8_w(rng, (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim, D),
+      o_proj=_mxfp8_w(rng, D, cfg.num_attention_heads * cfg.head_dim),
+      q_norm=Tensor((rng.standard_normal((cfg.head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      k_norm=Tensor((rng.standard_normal((cfg.head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      idx_q_norm=Tensor((rng.standard_normal((cfg.indexer_head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      idx_k_norm=Tensor((rng.standard_normal((cfg.indexer_head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+    )
+    mtp_moe = MoEWeights(
+      router_w=_bf16_t(rng.standard_normal((cfg.num_experts, D)) * 0.05),
+      sh_gate_inp=_bf16_t(rng.standard_normal((1, D)) * 0.05),
+      gate_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, D),
+      up_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, D),
+      down_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, D, cfg.moe_intermediate_size),
+      sh_gate=_mxfp8_w(rng, cfg.shared_expert_intermediate_size, D),
+      sh_up=_mxfp8_w(rng, cfg.shared_expert_intermediate_size, D),
+      sh_down=_mxfp8_w(rng, D, cfg.shared_expert_intermediate_size),
+    )
+    mtp_w = MTPWeights(
+      pre_fc_norm_embedding=Tensor((rng.standard_normal((D,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      pre_fc_norm_hidden=Tensor((rng.standard_normal((cfg.hc_count * D,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      fc_embedding=_bf16_t(rng.standard_normal((D, D)) * 0.03),
+      fc_hidden=_bf16_t(rng.standard_normal((D, D)) * 0.03),
+      layer=DecoderLayerWeights(
+        "full_attention",
+        _hc_w(rng, cfg.hc_count, D, cfg.hc_lowrank, True),
+        _hc_w(rng, cfg.hc_count, D, cfg.hc_lowrank, True),
+        mtp_moe,
+        qsa=mtp_qsa,
+      ),
+      final_hc=_hc_w(rng, cfg.hc_count, D, cfg.hc_lowrank, has_inject=False),
+    )
+
   model = Qwen4TinygradModel(
     cfg=cfg,
     embed_tokens_bf16=embed_u16,
@@ -214,6 +256,8 @@ def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk:
     device="CUDA",
     use_cuda_graph=True,
     prefill_chunk_size=prefill_chunk,
+    mtp=mtp_w,
+    mtp_k=mtp_k,
   )
   return model, ple_bin
 
@@ -385,6 +429,103 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
     out2_np = out2.numpy().reshape(B, H_Q, HD)
     self.assertGreater(_cos(out2_np[0, 0], v_sigs[0] * 0.5), 0.9999)
     self.assertEqual(float(np.max(np.abs(out2_np[1]))), 0.0)
+
+  def test_04_prefill_slot_overlong_preserves_state_and_b2_to_b1_switch(self):
+    """Regression for review findings: overlong prompt must not wipe active slot; B=2 -> generate_greedy works."""
+    model, ple_bin = _build_synthetic_4l(seed=2029, max_context=32, prefill_chunk=16)
+    try:
+      model.reset(batch_size=2)
+      model.prefill_slot(0, [8], reset_slot=True)
+      self.assertEqual(model.seq_positions[0], 1)
+      self.assertEqual(model.token_histories[0], [8])
+      with self.assertRaises(AssertionError):
+        model.prefill_slot(0, list(range(1, 35)), reset_slot=True)
+      self.assertEqual(model.seq_positions[0], 1)
+      self.assertEqual(model.token_histories[0], [8])
+      self.assertEqual(model.seq_pos, 1)
+
+      p0 = [11, 22, 33, 44, 55]
+      p1 = [9, 18, 27, 36, 45, 54]
+      res_b2 = model.generate_batch_greedy([p0, p1], max_new_tokens=6, ignore_eos=True)
+      self.assertEqual(model.batch_size, 2)
+      res_b1 = model.generate_greedy(p0, max_new_tokens=6, stop_ids=set())
+      self.assertEqual(model.batch_size, 1)
+      self.assertEqual(res_b1["tokens"], res_b2["tokens"][0])
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+  def test_05_hybrid_b4_mtp_to_batch_to_single_slot_exact_parity(self):
+    """Verify batch_size=4 + enable_mtp=True: B=1 MTP -> B=2..4 batch -> B=1 slot>0 + sampling + cancel."""
+    model, ple_bin = _build_synthetic_4l(seed=2030, max_context=128, prefill_chunk=32, with_mtp=True, mtp_k=2)
+    try:
+      p0 = [11, 22, 33, 44, 55, 66, 77, 88, 99]
+      p1 = [7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77]
+
+      ref0 = model.generate_greedy(p0, max_new_tokens=16, stop_ids=set())["tokens"]
+      ref1 = model.generate_greedy(p1, max_new_tokens=12, stop_ids=set())["tokens"]
+
+      model.reset(batch_size=4)
+      self.assertEqual(model.batch_size, 4)
+
+      # Phase A: Single active request on slot 0 using B=1 + MTP(K=2)
+      lg0 = model.prefill_slot(0, p0, reset_slot=True, sync_mtp=True).numpy()[0]
+      tok0 = int(np.argmax(lg0))
+      seq0 = [tok0]
+      model.seed_mtp(tok0)
+      for _ in range(3):
+        emitted, _n_acc, _timing = model.mtp_decode_step()
+        seq0.extend(emitted)
+        if len(seq0) >= 8:
+          break
+      self.assertEqual(seq0, ref0[:len(seq0)], "Phase A (B=1 MTP inside batch_size=4) mismatch")
+
+      # Phase B: Second request arrives -> prefill_slot(1) auto-syncs slot 0 out of MTP, then B=4 batch decode
+      lg1 = model.prefill_slot(1, p1, reset_slot=True).numpy()[0]
+      tok1 = int(np.argmax(lg1))
+      seq1 = [tok1]
+      self.assertFalse(model._mtp_active)
+      self.assertEqual(model.seq_positions[0], len(p0) + len(seq0) - 1)
+      self.assertEqual(model.seq_positions[1], len(p1))
+
+      cur_toks = [seq0[-1], seq1[-1], 0, 0]
+      for _ in range(4):
+        nxt, _ = model.decode_batch_greedy(cur_toks, active_mask=[True, True, False, False], return_logits=False)
+        seq0.append(nxt[0])
+        seq1.append(nxt[1])
+        cur_toks[0] = nxt[0]
+        cur_toks[1] = nxt[1]
+      self.assertEqual(seq0, ref0[:len(seq0)], "Phase B (slot 0 after MTP->batch transition) mismatch")
+      self.assertEqual(seq1, ref1[:len(seq1)], "Phase B (slot 1 during batch) mismatch")
+
+      # Phase C: Slot 0 finishes, only slot 1 remains -> single-slot B=1 decode_slot_step(1, ...)
+      while len(seq1) < len(ref1):
+        nxt1, _ = model.decode_slot_step(1, cur_toks[1], return_logits=False)
+        seq1.append(nxt1)
+        cur_toks[1] = nxt1
+      self.assertEqual(seq1, ref1, "Phase C (slot 1 after batch->single-slot transition) mismatch")
+
+      # Phase D: Lossless speculative sampling (temperature > 0) + PrefillCancelledError check
+      lg0s = model.prefill_slot(0, p0, reset_slot=True, sync_mtp=True).numpy()[0]
+      rng_s = np.random.default_rng(1234)
+      t0s = sample_logits(lg0s, temperature=0.8, top_p=0.95, top_k=20, rng=rng_s)
+      model.seed_mtp(t0s)
+      em_s, n_acc_s, _ = model.mtp_decode_step(temperature=0.8, top_p=0.95, top_k=20, rng=rng_s)
+      self.assertEqual(len(em_s), n_acc_s + 1)
+      self.assertTrue(all(0 <= t < model.cfg.vocab_size for t in em_s))
+
+      checks = {"n": 0}
+      def _cancel_second_chunk() -> bool:
+        checks["n"] += 1
+        return checks["n"] >= 2
+      with self.assertRaises(PrefillCancelledError):
+        model.prefill_slot(2, list(range(1, 70)), reset_slot=True, cancel_check=_cancel_second_chunk)
+      self.assertEqual(model.seq_positions[2], 0)
+      self.assertEqual(model.token_histories[2], [])
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

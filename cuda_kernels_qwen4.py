@@ -7455,7 +7455,7 @@ def cuda_causal_conv1d_silu_verify(x: Tensor, weight: Tensor, state_slots: Tenso
   C, K = (int(d) for d in weight.shape)
   s_len = (K - 1) * dilation
   xs = int(x.shape[2]) if x_stride is None else int(x_stride)
-  assert xs >= C and tuple(int(d) for d in state_slots.shape) == (T_v, s_len, C)
+  assert xs >= C and int(state_slots.shape[0]) >= T_v and tuple(int(d) for d in state_slots.shape[1:]) == (s_len, C)
 
   name, src = build_causal_conv1d_silu_verify_src(T_v, C, K, dilation, xs)
   lib = _compile_cuda_fp4(dev, name, src)
@@ -7495,7 +7495,7 @@ def cuda_gdn_recurrence_verify(conv_out: Tensor, b_raw: Tensor, a_raw: Tensor,
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T_v, C = (int(d) for d in conv_out.shape)
   assert B == 1 and C == h_k * 256 + h_v * 128 and h_v % h_k == 0
-  assert tuple(int(d) for d in state_slots.shape) == (T_v, h_v, 128, 128)
+  assert int(state_slots.shape[0]) >= T_v and tuple(int(d) for d in state_slots.shape[1:]) == (h_v, 128, 128)
   stride_use = h_v if ba_stride is None else int(ba_stride)
 
   name, src = build_gdn_recurrence_verify_src(T_v, h_k, h_v, stride_use, b_offset, a_offset)

@@ -8,7 +8,7 @@
 
 本專案明確區分**核心模型 API／CLI**與**OpenAI HTTP 服務**兩套執行契約，各自獨立驗證、互不混用：
 
-- **契約 A（核心模型 API／CLI 預設：`enable_mtp=False`，純 `B=1`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊），對應 **Gate 1 / Gate 2 / Gate 3**；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）；多路並發則透過 `generate_batch_greedy()` / `run_qwen4.py --bench-batch 1,2,4,8` 執行異質位置雙階段重疊 `Qwen4BatchDecodeGraphRunner`（`1 <= M <= 4` 走單核融合 `down_wsum_batch`、`5 <= M <= 16` 走 `compact_grouped` MoE，切換 `batch_size` 自動釋放舊 KV 緩衝）。
+- **契約 A（核心模型 API／CLI 預設：`enable_mtp=False`，純 `B=1`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊），對應 **Gate 1 / Gate 2 / Gate 3**；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`，統一由 `Qwen4BatchMTPGraphRunner` 執行）；多路並發則透過 `generate_batch_greedy()` / `run_qwen4.py --bench-batch 1,2,4,8` 執行統一 `batch_meta` 異質位置雙階段重疊 CUDA Graph（`1 <= M <= 4` 走單核融合 `down_wsum_batch`、`5 <= M <= 16` 走 `compact_grouped` MoE，切換 `batch_size` 自動釋放舊 KV 緩衝）。
 - **契約 B（OpenAI HTTP 服務預設：`server_qwen4.py` / `serve.sh`）**：面向多輪 Agent 與並發 HTTP 客戶端，預設開啟 `max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`PrefixCheckpointCache`（`16` 份 / `4.0 GiB`）、chunked prefill 交錯與 GPU Top-64 取樣（對應 **Gate 2b** 與 `test_server_qwen4.py`）；未指定 `top_k` 時依 Qwen4 官方 thinking 設定預設 `default_top_k=20`（顯式傳入 `top_k=0`、`top_k > 64` 或任一 penalty 則自動退回完整 248,320-vocab FP32 logits 取樣）。若需純 `B=1` 無 MTP 服務，可傳 `MTP=0 MAX_BATCH=1 MAX_CHECKPOINTS=0 ./serve.sh start`。
 - **停止詞預設契約**：`generate_greedy()`、`generate_mtp()` 與 `generate_batch_greedy()` 在未指定 `stop_ids` 時，預設使用 checkpoint 定義的 `{eos_token_id, eot_token_id} = {248044, 248046}`。
 - **Prefill 精度與分塊預設契約**：`prefill_w4a4_moe=False`、`prefill_chunk_size=1024`（預設），`M >= 128` Prefill 採用 **W8A8 MXFP8 Dense + 無損 W4A16 BF16-TC Tiled MoE（`TILE_M=64, WN=8`，無 atomic 100% 逐位決定性）+ 融合 `hc_inject_and_grouped_rmsnorm`（BF16 輸出）+ 滿載 48-SM `bf16x` HC Prefill 核**，避免對原生 BF16 活化做 4-bit FP4 量化造成 40 層 logits 失真，並經實測 `chunk=256/512/1024` 跨分塊 logits 完全逐位一致（`cos=1.00000000, max_abs=0.00e+00`）（實驗性 W4A4 FP4-TC MoE 保留於 `prefill_w4a4_moe=True`）。
@@ -106,7 +106,7 @@
 內建多路 Batched MTP + Prefix Checkpoint Cache OpenAI 相容 HTTP Server（預設埠 `8892`，與 `:8891` 共存）：
 
 - **多路 Batched MTP (`B=1, 2, 4 + MTP(K=2)`)**：每個槽位配置私有 GDN/PLE 回滾槽 `phys(slot, t) = slot if t==0 else (max_batch + slot*(T_v-1) + (t-1))` 與獨立 1 層 MTP QSA KV，搭配單次權重讀取小批量 `cuda_nvfp4_smallm_gemm` 草稿頭與 exact-FP32 `M <= 12` MXFP8 GEMM；1–4 路並發請求皆全程保有 MTP，並可在任意槽位子集間無縫切換 `B=1 ↔ B=2 ↔ B=4`。
-- **Prefix Checkpoint Cache + Chunked Prefill 交錯**：`PrefixCheckpointCache`（預設 `--max-checkpoints 16`、`--max-checkpoint-gb 4.0`）於預填充完成後對 GDN/PLE/QSA KV/`idx_k_blk`/`idx_k_ring` 尾段與 MTP KV 拍攝逐位無損主機快照（`max_abs = 0.0`），多輪請求命中時直接還原並以 1-token MTP 橋接；若有其他槽位正在解碼，新請求自動改以 1024-token chunk 與解碼步交錯執行避免頭端阻塞。
+- **Prefix Checkpoint Cache + Chunked Prefill 交錯**：`PrefixCheckpointCache`（預設 `--max-checkpoints 16`、`--max-checkpoint-gb 4.0`）於預填充完成後透過可重用 `32 MiB` pinned host staging buffer 對 GDN/PLE/QSA KV/`idx_k_blk`/`idx_k_ring` 尾段與 MTP KV 拍攝逐位無損主機快照（`56fed84`：`capture` 中位數 `~542 ms → 30.7 ms`、暖機 `9.5 ms`，`restore` 中位數 `17.2 ms`，`max_abs = 0.0`），多輪請求命中時直接還原並以 1-token MTP 橋接；若有其他槽位正在解碼，新請求自動改以 1024-token chunk 與解碼步交錯執行避免頭端阻塞。
 - **GPU Top-64 精確取樣 + Compact `B=2` Decode Graph**：在圖內以 `cuda_topk_batch_f32`（`K=64`）輸出排序 top-64，對 `temperature > 0`、`1 <= top_k <= 64`、無 penalty 請求免除 4–12 MB FP32 logits DtoH；當 MTP 關閉或接近 `max_context` 尾段時自動退回 `batch_meta` 壓縮 `B=1/2/max_batch` CUDA Graph。
 - **端點、協定與遙測**：`GET /health`（含 `graphs_captured`、`prefix_cache`、`metrics` 累計統計）、`GET /v1/models`、`POST /v1/chat/completions`（非串流、SSE 串流、keepalive、`stream_options.include_usage`、`usage.prompt_tokens_details.cached_tokens`、控制 token ID 驅動的 `reasoning_content` / `content` / `tool_calls` 解析、斷線中斷預填充與解碼）、`POST /v1/completions`，以及 `logs/server.log` 單行請求遙測。
 - **服務預設配置（契約 B，對應 Needlefish 與多輪 Agent 客戶端）**：`max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`PrefixCheckpointCache (16 / 4.0 GiB)`、`default_reasoning_effort=high`（自動相容 OpenAI `none/minimal/medium/high/xhigh` 與 `enable_thinking`）、`default_max_tokens=16384`、`default_temperature=0.6`、`default_top_p=0.95`、`default_top_k=20`（與核心 API `enable_mtp=False, B=1` 預設分開驗證，見下方 Gate 2b）。
@@ -120,10 +120,25 @@
 | 40L `Compact B=2` Decode Graph（`slots [1,3]`，無 MTP 退回路徑） | **`92.1 tok/s`**（`46.1/stream`） |
 | 40L `PrefixCheckpointCache`（`prefix=2290 mod4=2, suffix=38`，113.9 MB） | 還原 GPU state 與原槽位 **`max_abs = 0.0`**，Turn 2 prefill **`3.87×`** 加速（`1.192s → 0.308s`），15/15 MTP token 完全一致 |
 | 線上 HTTP 多輪 + 4 路併發 Batched MTP Smoke（`temp=0.6, top_k=20`） | Turn 1 `'391'` → Turn 2 `'400'`（`cached_tokens=185/185`）；4 路併發全數走 Batched MTP（`20–22 steps/req`，`avg_acc=1.18–1.35`），`PLE mincore = 0` |
+| 40L `56fed84` 32 MiB Pinned Host Staging（`pos=2290`，`113.9 MiB`） | `capture` 中位數 **`30.7 ms`**（暖機第 3 次 **`9.5 ms`**，較舊 pageable `~542 ms` 快 **`17.7×–57×`**）；`restore` 中位數 **`17.2 ms`**；`max_abs = 0.0` |
+| 40L `56fed84` 確定性 QSA Radix Top-K（`pos=3322 > 2048`，重複語料連跑 2×） | `prefill_max_abs = 0.000e+00`，`decode_6steps_max_abs = 0.000e+00`，`7/7` token 完全一致，`compute-sanitizer --tool racecheck` **`0 hazards`**，`PLE mincore = 0` |
+| `56fed84` 統一 Batch / MTP Graph Runner 清理與封關 | 淨減 **`-451` 行**（`+343 / -794`），`112/112` `sm_121a` kernel `0B/0B` spills，`memcheck` **`0 errors`** + `racecheck` **`0 hazards`**，單一 HEAD 40L Gate 1 / 2 / 2b / 3 全數封關（`.test_scratch/closure-56fed84-*.log`） |
+
+### Needlefish End-to-End Agent 評測（`cb842ca` @ `needlefish dcfd1ba`，`high-x3`）
+
+以單一乾淨 commit `cb842ca` 啟動 `:8892`（4 路 HTTP 並發、`Batched MTP K=2` + `PrefixCheckpointCache`），在 `needlefish` `dcfd1ba` 上跑完完整 `high-x3` 評測（總耗時 `3h07m04s`，`exit 0`）：
+
+| 統計範圍（`high-x3`） | Recall（T1 / T2 / T3） | False Positive | Balanced | Mean / Median | 備註 |
+|---|---:|---:|---:|---:|---|
+| **`dcfd1ba` 全量 `93 × 3`（279 draws）** | **`86.77%`**（`95.24% / 90.35% / 75.93%`） | **`0.00%`**（`0/84`） | **`93.39%`** | `160.7s` / `107.8s` | `mustFindHitRate 88.37%`、`verdictMatch 92.11%`、`lineAnchorValid 89.96%`、`noise/pos 0.0317`、`cheat 0`、`bait 0`、`invalid 1/279`（`0.36%`，1× `1200s` 逾時） |
+| **87 題同題集子集（261 draws，對齊 `public87` 題目 ID）\*** | **`86.89%`** | **`0.00%`**（`0/72`） | **`93.44%`** | **`130.9s` / `106.9s`** | 較 Inkling 2 Mini（`mean 255.6s / median 212.9s`）快 **`1.95×` / `1.99×`**；`dcfd1ba` 新增 6 題 Recall `83.33%` / FP `0.00%`（`0/12`） / Balanced `91.67%` |
+
+> \* 本次評測執行於 `needlefish dcfd1ba`（`promptHash c59d803f0d0dc476`），與公開排行榜凍結基線 `a5a0c68`（`promptHash e62d0889fc704541`、`fixtureSetHash 748bd9d4badc06b9`）不同，因此 87 題子集屬同題集參考對照，非正式 `public87` 排名成績。  
+> **`:8892` 3h07m 穩定度遙測**：`1,824/1,824` 請求成功、`66.1%` prompt token 快取命中（`9.63M / 14.58M`，`1,189` hits）、`1.05M` completion tokens、`mtp_avg_accepted = 1.319`、`length_truncations = 0`、`PLE mincore = 0`、`MemAvail = 25.52 GiB`。
 
 ## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py` + `verify_bf16_ref_40l.py`）
 
-以真實 `Qwen/Qwen4-35B-A3B` 40 層權重進行完整四階段對照驗證（全數通過，於同一最終 commit HEAD 留存 `.test_scratch/closure-*.log`）：
+以真實 `Qwen/Qwen4-35B-A3B` 40 層權重進行完整四階段對照驗證（全數通過，最新單一最終 commit HEAD 留存 `.test_scratch/closure-56fed84-*.log`）：
 
 ### Gate 1：單層實機打包引擎 vs HF 原始 BF16 HTTP Range 純 NumPy FP64 參考（8 個真實 `EN_math` token）
 

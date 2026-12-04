@@ -1,0 +1,149 @@
+"""CLI runner and benchmark suite for Qwen4-35B-A3B TinyGrad on DGX Spark (GB10 sm_121a)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import subprocess
+import time
+
+from model_qwen4 import load_qwen4_packed, read_meminfo_gib
+from ple_nvme import count_resident_pages
+from tokenizer_qwen4 import load_qwen4_tokenizer
+
+
+def _gpu_vram_mib() -> str:
+  try:
+    out = subprocess.check_output(
+      ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+      text=True, timeout=5,
+    ).strip()
+    return f"{out} MiB"
+  except Exception:
+    return "n/a"
+
+
+def main() -> None:
+  ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--model-dir", type=Path, default=Path("/mnt/x10/qwen4-35b-a3b/packed"))
+  ap.add_argument("--ple-dir", type=Path, default=None)
+  ap.add_argument("--max-context", type=int, default=32768)
+  ap.add_argument("--ple-cache-mb", type=int, default=2048)
+  ap.add_argument("--prefill-chunk", type=int, default=256)
+  ap.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off")
+  ap.add_argument("--max-tokens", type=int, default=128)
+  ap.add_argument("--prompt", type=str, default=None)
+  ap.add_argument("--bench", action="store_true", default=False)
+  ap.add_argument("--no-cuda-graph", action="store_true", default=False)
+  args = ap.parse_args()
+
+  mi0 = read_meminfo_gib()
+  print(f"[sys] before load: VRAM={_gpu_vram_mib()} | MemAvail={mi0.get('MemAvailable', 0):.2f} GiB | Cached={mi0.get('Cached', 0):.2f} GiB", flush=True)
+
+  tok = load_qwen4_tokenizer(args.model_dir)
+  model = load_qwen4_packed(
+    args.model_dir,
+    max_context=args.max_context,
+    ple_cache_mb=args.ple_cache_mb,
+    ple_dir=args.ple_dir,
+    use_cuda_graph=not args.no_cuda_graph,
+    prefill_chunk_size=args.prefill_chunk,
+    verbose=True,
+  )
+  try:
+    mi1 = read_meminfo_gib()
+    print(f"[sys] after load : VRAM={_gpu_vram_mib()} | MemAvail={mi1.get('MemAvailable', 0):.2f} GiB | Cached={mi1.get('Cached', 0):.2f} GiB", flush=True)
+    stop_ids = {tok.eos_id, tok.eot_id}
+
+    if args.prompt is not None:
+      ids = tok.render_messages(
+        [{"role": "user", "content": args.prompt}],
+        reasoning_effort=args.reasoning_effort,
+        preserve_thinking=True,
+      )
+      res = model.generate_greedy(ids, max_new_tokens=args.max_tokens, stop_ids=stop_ids)
+      parsed = tok.parse_assistant_ids([t for t in res["tokens"] if t not in stop_ids])
+      print(f"\n[prompt ({len(ids)} toks, effort={args.reasoning_effort})]", flush=True)
+      if parsed.get("reasoning_content"):
+        print(f"<think>\n{parsed['reasoning_content']}\n</think>", flush=True)
+      print(parsed.get("content") or tok.decode(res["tokens"], skip_special_tokens=True), flush=True)
+      print(
+        f"[stats] prefill={res['prefill_tok_s']:.1f} tok/s ({res['prefill_s']*1e3:.1f} ms) | "
+        f"decode_steady={res['decode_steady_tok_s']:.2f} tok/s (ple={res['decode_steady_ple_ms']:.2f} ms, "
+        f"gpu={res['decode_steady_gpu_ms']:.2f} ms, med={res['decode_steady_gpu_med_ms']:.2f} ms) | "
+        f"graphs=(pre:{res['graph_nodes_pre']}, post:{res['graph_nodes_post']}, stripped:{res['stripped_nodes']})",
+        flush=True,
+      )
+      return
+
+    if args.bench:
+      cases = [
+        ("EN_math", "off", 64, "What is 17 * 23? Answer with the number and one short sentence."),
+        ("PY_code", "off", 96, "Write a concise Python function `is_prime(n: int) -> bool` using 6k+-1 optimization."),
+        ("ZHTW_dgx", "off", 96, "請用繁體中文簡述 NVIDIA DGX Spark 統一記憶體架構對大型語言模型推論的優勢，約 80 字。"),
+        ("THINK_dice", "low", 256, "Three fair dice are rolled. What is the exact probability that the sum is divisible by 4? Show your derivation cleanly."),
+      ]
+      for name, eff, mt, prompt in cases:
+        ids = tok.render_messages([{"role": "user", "content": prompt}], reasoning_effort=eff, preserve_thinking=True)
+        res = model.generate_greedy(ids, max_new_tokens=mt, stop_ids=stop_ids)
+        clean_ids = [t for t in res["tokens"] if t not in stop_ids]
+        parsed = tok.parse_assistant_ids(clean_ids)
+        print(f"\n=== [{name}] effort={eff} prompt_toks={len(ids)} gen_toks={len(res['tokens'])} ===", flush=True)
+        if parsed.get("reasoning_content"):
+          rc = parsed["reasoning_content"].strip()
+          print(f"[think] {rc[:240]}{'...' if len(rc) > 240 else ''}", flush=True)
+        print(f"[content] {(parsed.get('content') or tok.decode(clean_ids)).strip()}", flush=True)
+        print(
+          f"[speed] prefill={res['prefill_tok_s']:.1f} tok/s | decode_steady={res['decode_steady_tok_s']:.2f} tok/s "
+          f"(ple={res['decode_steady_ple_ms']:.2f} ms, post_gpu={res['decode_steady_gpu_ms']:.2f} ms, "
+          f"med={res['decode_steady_gpu_med_ms']:.2f} ms) | "
+          f"graphs=(pre:{res['graph_nodes_pre']}, post:{res['graph_nodes_post']}, stripped:{res['stripped_nodes']})",
+          flush=True,
+        )
+
+      # Steady-state 128-token B=1 decode benchmark (warm PLE)
+      warm_prompt = tok.render_messages(
+        [{"role": "user", "content": "Explain the key architectural differences between Gated DeltaNet and standard softmax attention in 120 words."}],
+        reasoning_effort="off",
+      )
+      res_w = model.generate_greedy(warm_prompt, max_new_tokens=128, stop_ids=stop_ids)
+      print(
+        f"\n=== [Steady 128-tok B=1 Decode] gen={len(res_w['tokens'])} toks | "
+        f"steady={res_w['decode_steady_tok_s']:.2f} tok/s | ple={res_w['decode_steady_ple_ms']:.2f} ms | "
+        f"post_gpu={res_w['decode_steady_gpu_ms']:.2f} ms (med={res_w['decode_steady_gpu_med_ms']:.2f} ms) ===",
+        flush=True,
+      )
+
+      # Prefill throughput benchmark (1024 and 4096 tokens)
+      base_ids = warm_prompt
+      for pf_len in (1024, 4096):
+        if pf_len + 8 > args.max_context:
+          continue
+        rep = (base_ids * (pf_len // len(base_ids) + 1))[:pf_len]
+        # Warmup prefill graph on first run
+        if pf_len == 1024:
+          model.forward_tokens([rep[:256]], reset=True)
+          model.forward_tokens([rep[:256]], reset=True)
+        t0 = time.perf_counter()
+        _ = model.forward_tokens([rep], reset=True)
+        dt = time.perf_counter() - t0
+        print(f"[prefill {pf_len:4d} toks] {dt*1e3:.1f} ms ({pf_len / dt:.1f} tok/s)", flush=True)
+
+      mi2 = read_meminfo_gib()
+      ple_path = (args.ple_dir or args.model_dir) / (model.ple_meta["bin_file"] if model.ple_meta else "ple_packed_mxfp8.bin")
+      res_pages = count_resident_pages(ple_path) if ple_path.is_file() else -1
+      hits = model.ple_storage.hits if model.ple_storage else 0
+      misses = model.ple_storage.misses if model.ple_storage else 0
+      disk_mb = (model.ple_storage.bytes_read_disk / 1024**2) if model.ple_storage else 0.0
+      print(
+        f"\n[sys] final: VRAM={_gpu_vram_mib()} | MemAvail={mi2.get('MemAvailable', 0):.2f} GiB | "
+        f"Cached={mi2.get('Cached', 0):.2f} GiB | PLE mincore_pages={res_pages} | "
+        f"PLE hits={hits} misses={misses} disk_read={disk_mb:.2f} MiB",
+        flush=True,
+      )
+  finally:
+    model.close()
+
+
+if __name__ == "__main__":
+  main()

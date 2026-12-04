@@ -1,0 +1,6727 @@
+"""Blackwell sm_121a 原生 CUDA kernel：直接吃 NVIDIA FP4-Local 分離式張量（不轉 GGUF）。
+
+涵蓋 M0/M0b/M1 與 M1b 純基座極限優化（無草稿頭）：
+1. L1::no_allocate 串流載入：NVFP4 MoE 融合 gate+up+SiLU、MXFP8 融合投影與 Shared gate+up+SiLU、BF16 GEMV/GEMM
+2. 靜態可捕獲 Prefill（T_CHUNK=64）：BF16 Tensor Core MXFP8 GEMM、GPU 計數排序 Grouped NVFP4 MoE、全 GPU QSA Prefill Radix-Select + FlashAttention
+3. 原地靜態快取（支援偏移直讀與 pos_buf[1] 有效長度遮罩）：Conv1d+SiLU、融合 GDN Recurrence、Gated RMSNorm、QSA Prep/Block Update
+4. 兩階段 Argmax + Logits 複製、Gather Last Row
+"""
+
+from __future__ import annotations
+
+from tinygrad import Tensor, UOp, dtypes
+from tinygrad.helpers import ceildiv
+from tinygrad.renderer import Estimates
+from tinygrad.uop.ops import KernelInfo, Ops
+
+from bf16x_qwen4 import _TC_MMA_HELPER, get_bf16x_kernel_sources
+from cuda_runtime import (
+  _HW_FP4_HELPER,
+  _as_contig,
+  _compile_cuda,
+  _compile_cuda_fp4,
+  _supports_hw_fp4,
+)
+
+
+_LDG_NC_HELPERS = """
+__device__ __forceinline__ uint4 ldg_nc_u4(const uint4* ptr) {
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+  return v;
+}
+__device__ __forceinline__ uint2 ldg_nc_u2(const uint2* ptr) {
+  uint2 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+               : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+  return v;
+}
+__device__ __forceinline__ unsigned int ldg_nc_u8(const unsigned char* ptr) {
+  unsigned int v;
+  asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
+__device__ __forceinline__ unsigned short ldg_nc_u16(const unsigned short* ptr) {
+  unsigned short v;
+  asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+  return v;
+}
+"""
+
+
+_COMMON_DECODE_HELPERS = """
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+__device__ __forceinline__ float decode_e4m3fn_pos(unsigned int e) {
+  if (e >= 0x7Fu) return 0.0f;
+  if ((e & 0x78u) == 0u) return float(e & 7u) * (1.0f / 512.0f);
+  unsigned int bits = ((((e >> 3) & 0xFu) + 120u) << 23) | ((e & 7u) << 20);
+  return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float decode_ue8m0(unsigned int e) {
+  if (e == 255u) return 0.0f;
+  if (e == 0u) return 5.8774717541114375e-39f;  // 2^-127
+  return __uint_as_float(e << 23);
+}
+
+__device__ __forceinline__ float2 e4m3x2_to_f2(unsigned short pair) {
+  __nv_fp8x2_storage_t st = static_cast<__nv_fp8x2_storage_t>(pair);
+  __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(st, __NV_E4M3);
+  return __half22float2(*reinterpret_cast<const __half2*>(&hr));
+}
+
+__device__ __forceinline__ unsigned char f32_to_e4m3fn(float v) {
+  return static_cast<unsigned char>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+}
+
+__device__ __forceinline__ float e4m3_to_f32(unsigned char b) {
+  __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(b), __NV_E4M3);
+  return __half2float(*reinterpret_cast<const __half*>(&hr));
+}
+""" + _LDG_NC_HELPERS
+
+
+_SM121_TC_HELPERS = """
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+__device__ __forceinline__ void mxfp8_ldmatrix_x4(
+    unsigned int &r0, unsigned int &r1, unsigned int &r2, unsigned int &r3, const void* smem_ptr) {
+  unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+__device__ __forceinline__ void mxfp8_ldmatrix_x2(
+    unsigned int &r0, unsigned int &r1, const void* smem_ptr) {
+  unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\\n"
+               : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+__device__ __forceinline__ void cp_async_cg_16(void* smem, const void* gmem, bool pred) {
+  unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem));
+  int src_sz = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\\n" :: "r"(addr), "l"(gmem), "r"(src_sz));
+}
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\\n" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\\n" :: "n"(N) : "memory");
+}
+__device__ __forceinline__ void tc_mma_m16n8k32_mxfp8(
+    float d[4],
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned int sfb) {
+  asm volatile(
+    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+__device__ __forceinline__ unsigned int f2_to_fp4x2(float lo, float hi) {
+  unsigned short res;
+  asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %1, %2; mov.b16 %0, {q, q}; }"
+      : "=h"(res) : "f"(hi), "f"(lo));
+  return static_cast<unsigned int>(res & 0xFFu);
+}
+__device__ __forceinline__ void tc_mma_m16n8k64_nvfp4(
+    float d[4],
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned int sfb) {
+  asm volatile(
+    "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+__device__ __forceinline__ void tc_mma_m16n8k16_f16(
+    float d[4],
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1) {
+  asm volatile(
+    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned int f32_to_tf32(float v) {
+  unsigned int r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+  return r;
+}
+__device__ __forceinline__ void tc_mma_m16n8k8_tf32(
+    float d[4],
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1) {
+  asm volatile(
+    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+"""
+
+
+_QUANT_MXFP8_TMPL = """
+#include <cuda_fp8.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    unsigned int* __restrict__ out_q4,
+    unsigned char* __restrict__ out_sc,
+    const float4* __restrict__ x{pb_param}) {{
+  constexpr int M_ROWS = {m_rows};
+  constexpr int I = {I};
+  constexpr int N_BLK32 = I / 32;
+  constexpr int I4 = I / 4;
+  constexpr int ROWS_PER_TOK = {rows_per_tok};
+  int row = blockIdx.x;
+  int m_eff = {m_eff_expr};
+  if (row >= m_eff) return;
+  int tid = threadIdx.x;
+  int blk32 = blockIdx.y * 32 + (tid >> 3);
+  if (blk32 >= N_BLK32) return;
+  int lane8 = tid & 7;
+  unsigned long long off4 = (unsigned long long)row * I4 + blk32 * 8 + lane8;
+  float4 v = x[off4];
+  float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  float s_req = amax * (1.0f / 448.0f);
+  unsigned int ue;
+  if (s_req <= 0.0f) {{
+    ue = 127u;
+  }} else {{
+    unsigned int u = __float_as_uint(s_req);
+    ue = ((u >> 23) & 0xFFu) + (((u & 0x7FFFFFu) != 0u) ? 1u : 0u);
+    if (ue < 1u) ue = 1u;
+    if (ue > 253u) ue = 253u;
+  }}
+  float inv = __uint_as_float((254u - ue) << 23);
+  unsigned int q0 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v.x * inv, __NV_SATFINITE, __NV_E4M3));
+  unsigned int q1 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v.y * inv, __NV_SATFINITE, __NV_E4M3));
+  unsigned int q2 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v.z * inv, __NV_SATFINITE, __NV_E4M3));
+  unsigned int q3 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v.w * inv, __NV_SATFINITE, __NV_E4M3));
+  out_q4[off4] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+  if (lane8 == 0) out_sc[(unsigned long long)row * N_BLK32 + blk32] = static_cast<unsigned char>(ue);
+}}
+"""
+
+
+_MXFP8_GEMM_128x128_HW_TMPL = """
+extern "C" __global__ void __launch_bounds__(256, 2) {name}(
+    float* __restrict__ out,
+    const uint4* __restrict__ w_u4,
+    const unsigned short* __restrict__ w_sc_u16,
+    const uint4* __restrict__ x_q_u4,
+    const unsigned short* __restrict__ x_sc_u16{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int I_U4 = I / 16;
+  constexpr int NB = I / 64;
+  constexpr int GN_TILES = (O + 127) / 128;
+  constexpr int GM_TILES = (M + 127) / 128;
+  constexpr int SWZ_N = 4;
+
+  int linear_id = blockIdx.y * GN_TILES + blockIdx.x;
+  int tiles_per_grp = SWZ_N * GM_TILES;
+  int grp = linear_id / tiles_per_grp;
+  int rem = linear_id - grp * tiles_per_grp;
+  int grp_n = (GN_TILES - grp * SWZ_N < SWZ_N) ? (GN_TILES - grp * SWZ_N) : SWZ_N;
+  int n0 = (grp * SWZ_N + (rem % grp_n)) * 128;
+  int m0 = (rem / grp_n) * 128;
+  int m_eff = {m_eff_expr};
+  if (m0 >= m_eff) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;  // 0..3 (32 rows/warp)
+  int wn = warp & 1;   // 0..1 (64 cols/warp)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  __shared__ __align__(16) unsigned char sh_x[2][128][80];
+  __shared__ __align__(16) unsigned char sh_w[2][128][80];
+  __shared__ __align__(16) unsigned char sh_xsc[2][128][2];
+  __shared__ __align__(16) unsigned char sh_wsc[2][128][2];
+
+  float d[2][8][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) d[mi][ni][0] = d[mi][ni][1] = d[mi][ni][2] = d[mi][ni][3] = 0.0f;
+
+  int xm = tid >> 2;   // 0..63
+  int xk4 = tid & 3;   // 0..3
+  int gm_a = m0 + xm;
+  int gm_b = m0 + 64 + xm;
+  int gn_a = n0 + xm;
+  int gn_b = n0 + 64 + xm;
+
+  auto issue = [&](int st, int blk_k) {{
+    unsigned long long xa_off = (gm_a < m_eff) ? ((unsigned long long)gm_a * I_U4 + blk_k * 4 + xk4) : 0ULL;
+    unsigned long long xb_off = (gm_b < m_eff) ? ((unsigned long long)gm_b * I_U4 + blk_k * 4 + xk4) : 0ULL;
+    unsigned long long wa_off = (gn_a < O) ? ((unsigned long long)gn_a * I_U4 + blk_k * 4 + xk4) : 0ULL;
+    unsigned long long wb_off = (gn_b < O) ? ((unsigned long long)gn_b * I_U4 + blk_k * 4 + xk4) : 0ULL;
+    cp_async_cg_16(&sh_x[st][xm][xk4 * 16], &x_q_u4[xa_off], gm_a < m_eff);
+    cp_async_cg_16(&sh_x[st][64 + xm][xk4 * 16], &x_q_u4[xb_off], gm_b < m_eff);
+    cp_async_cg_16(&sh_w[st][xm][xk4 * 16], &w_u4[wa_off], gn_a < O);
+    cp_async_cg_16(&sh_w[st][64 + xm][xk4 * 16], &w_u4[wb_off], gn_b < O);
+    if (xk4 == 0) {{
+      unsigned short xs0 = (gm_a < m_eff) ? x_sc_u16[(unsigned long long)gm_a * NB + blk_k] : 0x7F7Fu;
+      unsigned short xs1 = (gm_b < m_eff) ? x_sc_u16[(unsigned long long)gm_b * NB + blk_k] : 0x7F7Fu;
+      sh_xsc[st][xm][0] = static_cast<unsigned char>(xs0 & 0xFFu);
+      sh_xsc[st][xm][1] = static_cast<unsigned char>(xs0 >> 8);
+      sh_xsc[st][64 + xm][0] = static_cast<unsigned char>(xs1 & 0xFFu);
+      sh_xsc[st][64 + xm][1] = static_cast<unsigned char>(xs1 >> 8);
+      unsigned short ws0 = (gn_a < O) ? w_sc_u16[(unsigned long long)gn_a * NB + blk_k] : 0x7F7Fu;
+      unsigned short ws1 = (gn_b < O) ? w_sc_u16[(unsigned long long)gn_b * NB + blk_k] : 0x7F7Fu;
+      sh_wsc[st][xm][0] = static_cast<unsigned char>(ws0 & 0xFFu);
+      sh_wsc[st][xm][1] = static_cast<unsigned char>(ws0 >> 8);
+      sh_wsc[st][64 + xm][0] = static_cast<unsigned char>(ws1 & 0xFFu);
+      sh_wsc[st][64 + xm][1] = static_cast<unsigned char>(ws1 >> 8);
+    }}
+    cp_async_commit();
+  }};
+
+  issue(0, 0);
+  for (int blk = 0; blk < NB; ++blk) {{
+    cp_async_wait<0>();
+    __syncthreads();
+    int st = blk & 1;
+    if (blk + 1 < NB) issue(st ^ 1, blk + 1);
+
+    int r0 = wm * 32;
+    int r1 = r0 + 16;
+    #pragma unroll
+    for (int k32 = 0; k32 < 2; ++k32) {{
+      unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+      mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &sh_x[st][r0 + (lane & 15)][k32 * 32 + ((lane >> 4) * 16)]);
+      mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &sh_x[st][r1 + (lane & 15)][k32 * 32 + ((lane >> 4) * 16)]);
+      unsigned int sfa0 = (lane & 1) ? sh_xsc[st][r0 + gq + 8][k32] : sh_xsc[st][r0 + gq][k32];
+      unsigned int sfa1 = (lane & 1) ? sh_xsc[st][r1 + gq + 8][k32] : sh_xsc[st][r1 + gq][k32];
+      #pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {{
+        unsigned int b0, b1;
+        mxfp8_ldmatrix_x2(b0, b1, &sh_w[st][wn * 64 + ni * 8 + (lane & 7)][k32 * 32 + (((lane >> 3) & 1) * 16)]);
+        unsigned int sfb = sh_wsc[st][wn * 64 + ni * 8 + gq][k32];
+        tc_mma_m16n8k32_mxfp8(d[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1, sfa0, sfb);
+        tc_mma_m16n8k32_mxfp8(d[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1, sfa1, sfb);
+      }}
+    }}
+  }}
+  cp_async_wait<0>();
+
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {{
+    int gm0 = m0 + wm * 32 + mi * 16 + gq;
+    int gm1 = gm0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {{
+      int col = n0 + wn * 64 + ni * 8 + 2 * lt;
+      if (col + 1 < O) {{
+        if (gm0 < m_eff) {{
+          *reinterpret_cast<float2*>(&out[(unsigned long long)gm0 * O + col]) = make_float2(d[mi][ni][0], d[mi][ni][1]);
+        }}
+        if (gm1 < m_eff) {{
+          *reinterpret_cast<float2*>(&out[(unsigned long long)gm1 * O + col]) = make_float2(d[mi][ni][2], d[mi][ni][3]);
+        }}
+      }} else if (col < O) {{
+        if (gm0 < m_eff) out[(unsigned long long)gm0 * O + col] = d[mi][ni][0];
+        if (gm1 < m_eff) out[(unsigned long long)gm1 * O + col] = d[mi][ni][2];
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_QUANT_NVFP4_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    unsigned char* __restrict__ out_q,
+    unsigned char* __restrict__ out_sc,
+    float* __restrict__ out_s2,
+    const float* __restrict__ x{pb_param}) {{
+  constexpr int M_ROWS = {m_rows};
+  constexpr int I = {I};
+  constexpr int I4 = I / 4;
+  constexpr int I2 = I / 2;
+  constexpr int NB16 = I / 16;
+  constexpr int ROWS_PER_TOK = {rows_per_tok};
+
+  int row = blockIdx.x;
+  int m_eff = {m_eff_expr};
+  if (row >= m_eff) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  const float4* x4 = reinterpret_cast<const float4*>(x + (unsigned long long)row * I);
+
+  float amax = 0.0f;
+  for (int i = tid; i < I4; i += 256) {{
+    float4 v = x4[i];
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+  __shared__ float sh_max[8];
+  if (lane == 0) sh_max[warp] = amax;
+  __syncthreads();
+  if (warp == 0) {{
+    float rmax = (lane < 8) ? sh_max[lane] : 0.0f;
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 4));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+    if (lane == 0) {{
+      float rs2 = fmaxf(rmax * (1.0f / (6.0f * 448.0f)), 1e-12f);
+      sh_max[0] = rs2;
+      out_s2[row] = rs2;
+    }}
+  }}
+  __syncthreads();
+
+  float row_s2 = sh_max[0];
+  float inv_s2 = 1.0f / row_s2;
+  int hw = tid >> 4;   // 0..15 half-warps
+  int sub = tid & 15;  // 0..15 within block-16
+  const float* xrow = x + (unsigned long long)row * I;
+  unsigned char* qrow = out_q + (unsigned long long)row * I2;
+  unsigned char* scrow = out_sc + (unsigned long long)row * NB16;
+
+  for (int blk = hw; blk < NB16; blk += 16) {{
+    float v = xrow[blk * 16 + sub];
+    float bmax = fabsf(v);
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 8));
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 4));
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 2));
+    bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 1));
+    float sb_f = fminf(448.0f, fmaxf(bmax * inv_s2 * (1.0f / 6.0f), 0.0f));
+    unsigned char sc_b = f32_to_e4m3fn(sb_f);
+    float sc_eff = decode_e4m3fn_pos(static_cast<unsigned int>(sc_b)) * row_s2;
+    float inv_eff = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+    float vq = v * inv_eff;
+    float v_hi = __shfl_down_sync(0xFFFFFFFFu, vq, 1);
+    if ((sub & 1) == 0) {{
+      qrow[blk * 8 + (sub >> 1)] = static_cast<unsigned char>(f2_to_fp4x2(vq, v_hi));
+    }}
+    if (sub == 0) scrow[blk] = sc_b;
+  }}
+}}
+"""
+
+
+_MOE_GROUP_SORT_TILES_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sorted_pairs,
+    int* __restrict__ tile_meta,
+    int* __restrict__ tile_count,
+    const int* __restrict__ sel,
+    const int* __restrict__ pos_buf) {{
+  constexpr int E = {E};
+  constexpr int K = {K};
+  constexpr int M_MAX = {M};
+  constexpr int TILE_M = {tile_m};
+
+  int tid = threadIdx.x;
+  int m_eff = pos_buf[1];
+  if (m_eff > M_MAX) m_eff = M_MAX;
+  int n_pairs = m_eff * K;
+
+  __shared__ int cnt[E];
+  __shared__ int cur[E];
+
+  for (int e = tid; e < E; e += 256) cnt[e] = 0;
+  __syncthreads();
+
+  for (int p = tid; p < n_pairs; p += 256) {{
+    int eid = sel[p];
+    atomicAdd(&cnt[eid], 1);
+  }}
+  __syncthreads();
+
+  if (tid == 0) {{
+    int acc = 0;
+    int nt = 0;
+    for (int e = 0; e < E; ++e) {{
+      int c = cnt[e];
+      cur[e] = acc;
+      for (int off = 0; off < c; off += TILE_M) {{
+        int take = c - off;
+        if (take > TILE_M) take = TILE_M;
+        tile_meta[nt * 3 + 0] = e;
+        tile_meta[nt * 3 + 1] = acc + off;
+        tile_meta[nt * 3 + 2] = take;
+        ++nt;
+      }}
+      acc += c;
+    }}
+    tile_count[0] = nt;
+  }}
+  __syncthreads();
+
+  for (int p = tid; p < n_pairs; p += 256) {{
+    int eid = sel[p];
+    int pos = atomicAdd(&cur[eid], 1);
+    sorted_pairs[pos] = p;
+  }}
+}}
+"""
+
+
+_MOE_INIT_SHARED_OUT_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate{pb_param}) {{
+  constexpr int D4 = {d4};
+  constexpr int SG_STRIDE = {sg_stride};
+  constexpr int SG_OFF = {sg_off};
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (c4 >= D4) return;
+  {pb_guard}
+  float sg = 1.0f / (1.0f + expf(-sh_gate[(unsigned long long)r * SG_STRIDE + SG_OFF]));
+  float4 sv = reinterpret_cast<const float4*>(sh_out)[(unsigned long long)r * D4 + c4];
+  reinterpret_cast<float4*>(out)[(unsigned long long)r * D4 + c4] = make_float4(sv.x * sg, sv.y * sg, sv.z * sg, sv.w * sg);
+}}
+"""
+
+
+_NVFP4_MOE_GROUPED_FP4TC_GU_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ mid_rank,
+    const uint4* __restrict__ wg_u4,
+    const unsigned int* __restrict__ sg_u32,
+    const float* __restrict__ s2g,
+    const uint4* __restrict__ wu_u4,
+    const unsigned int* __restrict__ su_u32,
+    const float* __restrict__ s2u,
+    const uint4* __restrict__ x_q_u4,
+    const unsigned int* __restrict__ x_sc_u32,
+    const float* __restrict__ x_s2,
+    const int* __restrict__ sorted_pairs,
+    const int* __restrict__ tile_meta,
+    const int* __restrict__ tile_count) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int K = {K};
+  constexpr int NB = I / 64;
+  constexpr int ROW_U4 = NB * 2;
+  constexpr int TILE_M = 128;
+
+  int tile_id = blockIdx.y;
+  if (tile_id >= tile_count[0]) return;
+  int eid = tile_meta[tile_id * 3 + 0];
+  int start = tile_meta[tile_id * 3 + 1];
+  int cnt = tile_meta[tile_id * 3 + 2];
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;  // 0..3 (32 rows/warp -> 128 rows/pass)
+  int wn = warp & 1;   // 0..1 (32 cols/warp -> 4 tiles of 8)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int n0 = blockIdx.x * 64;
+
+  __shared__ int sh_tok[TILE_M];
+  __shared__ float sh_xs2[TILE_M];
+  __shared__ __align__(16) unsigned char sh_x[TILE_M][48];
+  __shared__ __align__(16) unsigned int sh_xsc[TILE_M];
+  __shared__ __align__(16) unsigned char sh_wg[64][48];
+  __shared__ __align__(16) unsigned int sh_wgsc[64];
+  __shared__ __align__(16) unsigned char sh_wu[64][48];
+  __shared__ __align__(16) unsigned int sh_wusc[64];
+
+  int xr_i = tid >> 1;         // 0..127
+  int xk2 = tid & 1;           // 0..1
+  int is_up = tid >> 7;        // 0: gate, 1: up
+  int wr = (tid & 127) >> 1;   // 0..63
+  int wk2 = tid & 1;           // 0..1
+  int go = n0 + wr;
+  unsigned long long w_row_u4 = ((unsigned long long)eid * O + go) * ROW_U4;
+  unsigned long long w_row_sc = ((unsigned long long)eid * O + go) * NB;
+  float e_s2g = s2g[eid];
+  float e_s2u = s2u[eid];
+
+  for (int m_off = 0; m_off < cnt; m_off += TILE_M) {{
+    int sub_cnt = cnt - m_off;
+    if (sub_cnt > TILE_M) sub_cnt = TILE_M;
+    int sub_start = start + m_off;
+
+    if (tid < TILE_M) {{
+      if (tid < sub_cnt) {{
+        int tok = sorted_pairs[sub_start + tid] / K;
+        sh_tok[tid] = tok;
+        sh_xs2[tid] = x_s2[tok];
+      }} else {{
+        sh_tok[tid] = -1;
+        sh_xs2[tid] = 0.0f;
+      }}
+    }}
+    __syncthreads();
+
+    float g_acc[2][4][4];
+    float u_acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {{
+        g_acc[mi][ni][0] = g_acc[mi][ni][1] = g_acc[mi][ni][2] = g_acc[mi][ni][3] = 0.0f;
+        u_acc[mi][ni][0] = u_acc[mi][ni][1] = u_acc[mi][ni][2] = u_acc[mi][ni][3] = 0.0f;
+      }}
+
+    int tok_l = sh_tok[xr_i];
+    uint4 xv_n = (tok_l >= 0) ? x_q_u4[(unsigned long long)tok_l * ROW_U4 + xk2] : make_uint4(0u, 0u, 0u, 0u);
+    unsigned int xsc_n = (xk2 == 0 && tok_l >= 0) ? x_sc_u32[(unsigned long long)tok_l * NB] : 0u;
+    uint4 wv_n = (go < O) ? ldg_nc_u4(is_up ? (wu_u4 + w_row_u4 + wk2) : (wg_u4 + w_row_u4 + wk2)) : make_uint4(0u, 0u, 0u, 0u);
+    unsigned int wsc_n = (wk2 == 0 && go < O) ? (is_up ? su_u32[w_row_sc] : sg_u32[w_row_sc]) : 0u;
+    bool warp_active = (wm * 32 < sub_cnt);
+
+    for (int blk = 0; blk < NB; ++blk) {{
+      *reinterpret_cast<uint4*>(&sh_x[xr_i][xk2 * 16]) = xv_n;
+      if (xk2 == 0) sh_xsc[xr_i] = xsc_n;
+      if (is_up == 0) {{
+        *reinterpret_cast<uint4*>(&sh_wg[wr][wk2 * 16]) = wv_n;
+        if (wk2 == 0) sh_wgsc[wr] = wsc_n;
+      }} else {{
+        *reinterpret_cast<uint4*>(&sh_wu[wr][wk2 * 16]) = wv_n;
+        if (wk2 == 0) sh_wusc[wr] = wsc_n;
+      }}
+      __syncthreads();
+
+      int nb = blk + 1;
+      if (nb < NB) {{
+        if (tok_l >= 0) {{
+          xv_n = x_q_u4[(unsigned long long)tok_l * ROW_U4 + nb * 2 + xk2];
+          if (xk2 == 0) xsc_n = x_sc_u32[(unsigned long long)tok_l * NB + nb];
+        }}
+        if (go < O) {{
+          wv_n = ldg_nc_u4(is_up ? (wu_u4 + w_row_u4 + nb * 2 + wk2) : (wg_u4 + w_row_u4 + nb * 2 + wk2));
+          if (wk2 == 0) wsc_n = is_up ? su_u32[w_row_sc + nb] : sg_u32[w_row_sc + nb];
+        }}
+      }}
+
+      if (warp_active) {{
+        int r0 = wm * 32;
+        int r1 = r0 + 16;
+        unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+        mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &sh_x[r0 + (lane & 15)][(lane >> 4) * 16]);
+        mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &sh_x[r1 + (lane & 15)][(lane >> 4) * 16]);
+        unsigned int sfa0 = (lane & 1) ? sh_xsc[r0 + gq + 8] : sh_xsc[r0 + gq];
+        unsigned int sfa1 = (lane & 1) ? sh_xsc[r1 + gq + 8] : sh_xsc[r1 + gq];
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {{
+          int nb_col = wn * 32 + ni * 8;
+          unsigned int b0, b1;
+          mxfp8_ldmatrix_x2(b0, b1, &sh_wg[nb_col + (lane & 7)][((lane >> 3) & 1) * 16]);
+          unsigned int sfb_g = sh_wgsc[nb_col + gq];
+          tc_mma_m16n8k64_nvfp4(g_acc[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1, sfa0, sfb_g);
+          tc_mma_m16n8k64_nvfp4(g_acc[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1, sfa1, sfb_g);
+
+          mxfp8_ldmatrix_x2(b0, b1, &sh_wu[nb_col + (lane & 7)][((lane >> 3) & 1) * 16]);
+          unsigned int sfb_u = sh_wusc[nb_col + gq];
+          tc_mma_m16n8k64_nvfp4(u_acc[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1, sfa0, sfb_u);
+          tc_mma_m16n8k64_nvfp4(u_acc[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1, sfa1, sfb_u);
+        }}
+      }}
+      if (nb < NB) __syncthreads();
+    }}
+
+    if (warp_active) {{
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {{
+        int lm0 = wm * 32 + mi * 16 + gq;
+        int lm1 = lm0 + 8;
+        float sc_g0 = e_s2g * sh_xs2[lm0];
+        float sc_u0 = e_s2u * sh_xs2[lm0];
+        float sc_g1 = e_s2g * sh_xs2[lm1];
+        float sc_u1 = e_s2u * sh_xs2[lm1];
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {{
+          int col = n0 + wn * 32 + ni * 8 + 2 * lt;
+          if (col + 1 < O) {{
+            if (lm0 < sub_cnt) {{
+              float g0 = g_acc[mi][ni][0] * sc_g0;
+              float g1 = g_acc[mi][ni][1] * sc_g0;
+              float r0 = (g0 / (1.0f + __expf(-g0))) * (u_acc[mi][ni][0] * sc_u0);
+              float r1 = (g1 / (1.0f + __expf(-g1))) * (u_acc[mi][ni][1] * sc_u0);
+              *reinterpret_cast<float2*>(&mid_rank[(unsigned long long)(sub_start + lm0) * O + col]) = make_float2(r0, r1);
+            }}
+            if (lm1 < sub_cnt) {{
+              float g2 = g_acc[mi][ni][2] * sc_g1;
+              float g3 = g_acc[mi][ni][3] * sc_g1;
+              float r2 = (g2 / (1.0f + __expf(-g2))) * (u_acc[mi][ni][2] * sc_u1);
+              float r3 = (g3 / (1.0f + __expf(-g3))) * (u_acc[mi][ni][3] * sc_u1);
+              *reinterpret_cast<float2*>(&mid_rank[(unsigned long long)(sub_start + lm1) * O + col]) = make_float2(r2, r3);
+            }}
+          }}
+        }}
+      }}
+    }}
+    if (m_off + TILE_M < cnt) __syncthreads();
+  }}
+}}
+"""
+
+
+_NVFP4_MOE_GROUPED_FP4TC_DOWN_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const uint4* __restrict__ wd_u4,
+    const unsigned int* __restrict__ sd_u32,
+    const float* __restrict__ s2d,
+    const uint4* __restrict__ mid_q_u4,
+    const unsigned int* __restrict__ mid_sc_u32,
+    const float* __restrict__ mid_s2,
+    const float* __restrict__ weights,
+    const int* __restrict__ sorted_pairs,
+    const int* __restrict__ tile_meta,
+    const int* __restrict__ tile_count) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int K = {K};
+  constexpr int NB = I / 64;
+  constexpr int ROW_U4 = NB * 2;
+  constexpr int TILE_M = 128;
+
+  int tile_id = blockIdx.x;
+  if (tile_id >= tile_count[0]) return;
+  int eid = tile_meta[tile_id * 3 + 0];
+  int start = tile_meta[tile_id * 3 + 1];
+  int cnt = tile_meta[tile_id * 3 + 2];
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;  // 0..3 (32 rows/warp -> 128 rows/pass)
+  int wn = warp & 1;   // 0..1 (64 cols/warp -> 8 tiles of 8)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int n0 = blockIdx.y * 128;
+
+  __shared__ int sh_tok[TILE_M];
+  __shared__ float sh_sc[TILE_M];
+  __shared__ __align__(16) union {{
+    struct {{
+      unsigned char sh_x[TILE_M][48];
+      unsigned int sh_xsc[TILE_M];
+      unsigned char sh_w[128][48];
+      unsigned int sh_wsc[128];
+    }} mma;
+    float sh_out[32][128];
+  }} smem;
+
+  int xr_i = tid >> 1;  // 0..127
+  int xk2 = tid & 1;    // 0..1
+  int wr = tid >> 1;    // 0..127
+  int wk2 = tid & 1;    // 0..1
+  int go = n0 + wr;
+  unsigned long long w_row_u4 = ((unsigned long long)eid * O + go) * ROW_U4;
+  unsigned long long w_row_sc = ((unsigned long long)eid * O + go) * NB;
+  float e_s2d = s2d[eid];
+
+  for (int m_off = 0; m_off < cnt; m_off += TILE_M) {{
+    int sub_cnt = cnt - m_off;
+    if (sub_cnt > TILE_M) sub_cnt = TILE_M;
+    int sub_start = start + m_off;
+
+    if (tid < TILE_M) {{
+      if (tid < sub_cnt) {{
+        int pair = sorted_pairs[sub_start + tid];
+        sh_tok[tid] = pair / K;
+        sh_sc[tid] = e_s2d * mid_s2[sub_start + tid] * weights[pair];
+      }} else {{
+        sh_tok[tid] = -1;
+        sh_sc[tid] = 0.0f;
+      }}
+    }}
+    __syncthreads();
+
+    float d_acc[2][8][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 8; ++ni)
+        d_acc[mi][ni][0] = d_acc[mi][ni][1] = d_acc[mi][ni][2] = d_acc[mi][ni][3] = 0.0f;
+
+    int rank_r = (xr_i < sub_cnt) ? (sub_start + xr_i) : -1;
+    uint4 xv_n = (rank_r >= 0) ? mid_q_u4[(unsigned long long)rank_r * ROW_U4 + xk2] : make_uint4(0u, 0u, 0u, 0u);
+    unsigned int xsc_n = (xk2 == 0 && rank_r >= 0) ? mid_sc_u32[(unsigned long long)rank_r * NB] : 0u;
+    uint4 wv_n = (go < O) ? ldg_nc_u4(wd_u4 + w_row_u4 + wk2) : make_uint4(0u, 0u, 0u, 0u);
+    unsigned int wsc_n = (wk2 == 0 && go < O) ? sd_u32[w_row_sc] : 0u;
+    bool warp_active = (wm * 32 < sub_cnt);
+
+    for (int blk = 0; blk < NB; ++blk) {{
+      *reinterpret_cast<uint4*>(&smem.mma.sh_x[xr_i][xk2 * 16]) = xv_n;
+      if (xk2 == 0) smem.mma.sh_xsc[xr_i] = xsc_n;
+      *reinterpret_cast<uint4*>(&smem.mma.sh_w[wr][wk2 * 16]) = wv_n;
+      if (wk2 == 0) smem.mma.sh_wsc[wr] = wsc_n;
+      __syncthreads();
+
+      int nb = blk + 1;
+      if (nb < NB) {{
+        if (rank_r >= 0) {{
+          xv_n = mid_q_u4[(unsigned long long)rank_r * ROW_U4 + nb * 2 + xk2];
+          if (xk2 == 0) xsc_n = mid_sc_u32[(unsigned long long)rank_r * NB + nb];
+        }}
+        if (go < O) {{
+          wv_n = ldg_nc_u4(wd_u4 + w_row_u4 + nb * 2 + wk2);
+          if (wk2 == 0) wsc_n = sd_u32[w_row_sc + nb];
+        }}
+      }}
+
+      if (warp_active) {{
+        int r0 = wm * 32;
+        int r1 = r0 + 16;
+        unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+        mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &smem.mma.sh_x[r0 + (lane & 15)][(lane >> 4) * 16]);
+        mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &smem.mma.sh_x[r1 + (lane & 15)][(lane >> 4) * 16]);
+        unsigned int sfa0 = (lane & 1) ? smem.mma.sh_xsc[r0 + gq + 8] : smem.mma.sh_xsc[r0 + gq];
+        unsigned int sfa1 = (lane & 1) ? smem.mma.sh_xsc[r1 + gq + 8] : smem.mma.sh_xsc[r1 + gq];
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {{
+          int nb_col = wn * 64 + ni * 8;
+          unsigned int b0, b1;
+          mxfp8_ldmatrix_x2(b0, b1, &smem.mma.sh_w[nb_col + (lane & 7)][((lane >> 3) & 1) * 16]);
+          unsigned int sfb = smem.mma.sh_wsc[nb_col + gq];
+          tc_mma_m16n8k64_nvfp4(d_acc[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1, sfa0, sfb);
+          tc_mma_m16n8k64_nvfp4(d_acc[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1, sfa1, sfb);
+        }}
+      }}
+      if (nb < NB) __syncthreads();
+    }}
+
+    // SMEM 轉置合併回寫：每 32 列由全部 8 warps 各自負責單一 tok 列，32 lanes 合併寫出 128B red.global.add.f32
+    #pragma unroll
+    for (int m_grp = 0; m_grp < 4; ++m_grp) {{
+      if (m_grp * 32 >= sub_cnt) break;
+      __syncthreads();
+      if (wm == m_grp && warp_active) {{
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {{
+          int lr0 = mi * 16 + gq;
+          int lr1 = lr0 + 8;
+          #pragma unroll
+          for (int ni = 0; ni < 8; ++ni) {{
+            int lc = wn * 64 + ni * 8 + 2 * lt;
+            smem.sh_out[lr0][lc]     = d_acc[mi][ni][0];
+            smem.sh_out[lr0][lc + 1] = d_acc[mi][ni][1];
+            smem.sh_out[lr1][lc]     = d_acc[mi][ni][2];
+            smem.sh_out[lr1][lc + 1] = d_acc[mi][ni][3];
+          }}
+        }}
+      }}
+      __syncthreads();
+      for (int r = warp; r < 32; r += 8) {{
+        int lrow = m_grp * 32 + r;
+        if (lrow < sub_cnt) {{
+          int tok = sh_tok[lrow];
+          if (tok >= 0) {{
+            float sc = sh_sc[lrow];
+            unsigned long long dst = (unsigned long long)tok * O + n0;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+              int col = c * 32 + lane;
+              if (n0 + col < O) {{
+                float val = smem.sh_out[r][col] * sc;
+                asm volatile("red.global.add.f32 [%0], %1;" :: "l"(out + dst + col), "f"(val));
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+    if (m_off + TILE_M < cnt) __syncthreads();
+  }}
+}}
+"""
+
+
+_BF16_DOT_HELPER = _LDG_NC_HELPERS + """
+__device__ __forceinline__ float dot_bf16_8(uint4 w, float4 xa, float4 xb) {
+  float s = __uint_as_float(w.x << 16) * xa.x;
+  s = fmaf(__uint_as_float(w.x & 0xFFFF0000u), xa.y, s);
+  s = fmaf(__uint_as_float(w.y << 16), xa.z, s);
+  s = fmaf(__uint_as_float(w.y & 0xFFFF0000u), xa.w, s);
+  s = fmaf(__uint_as_float(w.z << 16), xb.x, s);
+  s = fmaf(__uint_as_float(w.z & 0xFFFF0000u), xb.y, s);
+  s = fmaf(__uint_as_float(w.w << 16), xb.z, s);
+  s = fmaf(__uint_as_float(w.w & 0xFFFF0000u), xb.w, s);
+  return s;
+}
+
+__device__ __forceinline__ float apply_act(float v, int act_id) {
+  if (act_id == 1) return v / (1.0f + expf(-v));
+  if (act_id == 2) return 1.0f / (1.0f + expf(-v));
+  if (act_id == 3) return 2.0f / (1.0f + expf(-v));
+  return v;
+}
+"""
+
+
+_NVFP4_SEP_DOT_HW = _HW_FP4_HELPER + """
+__device__ __forceinline__ float dot_nvfp4_adj(unsigned int q0, unsigned int q1,
+                                               float4 xa, float4 xb, float4 xc, float4 xd) {
+  float2 f0 = hw_fp4x2_to_f2(q0 & 0xFFu);
+  float2 f1 = hw_fp4x2_to_f2((q0 >> 8) & 0xFFu);
+  float2 f2 = hw_fp4x2_to_f2((q0 >> 16) & 0xFFu);
+  float2 f3 = hw_fp4x2_to_f2((q0 >> 24) & 0xFFu);
+  float2 f4 = hw_fp4x2_to_f2(q1 & 0xFFu);
+  float2 f5 = hw_fp4x2_to_f2((q1 >> 8) & 0xFFu);
+  float2 f6 = hw_fp4x2_to_f2((q1 >> 16) & 0xFFu);
+  float2 f7 = hw_fp4x2_to_f2((q1 >> 24) & 0xFFu);
+  float s = f0.x * xa.x;
+  s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+  s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+  s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+  s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+  return s;
+}
+"""
+
+
+_NVFP4_SEP_DOT_SW = """
+__device__ __forceinline__ float decode_e2m1_sw(unsigned int nib) {
+  unsigned int m = nib & 7u;
+  float v = (m < 4u) ? (float(m) * 0.5f) : float((4u + ((m & 1u) << 1)) << ((m >> 1) - 2u)) * 0.5f;
+  return (nib & 8u) ? -v : v;
+}
+__device__ __forceinline__ float dot_nvfp4_adj(unsigned int q0, unsigned int q1,
+                                               float4 xa, float4 xb, float4 xc, float4 xd) {
+  float s = decode_e2m1_sw(q0 & 15u) * xa.x;
+  s = fmaf(decode_e2m1_sw((q0 >> 4) & 15u), xa.y, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 8) & 15u), xa.z, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 12) & 15u), xa.w, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 16) & 15u), xb.x, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 20) & 15u), xb.y, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 24) & 15u), xb.z, s);
+  s = fmaf(decode_e2m1_sw((q0 >> 28) & 15u), xb.w, s);
+  s = fmaf(decode_e2m1_sw(q1 & 15u), xc.x, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 4) & 15u), xc.y, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 8) & 15u), xc.z, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 12) & 15u), xc.w, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 16) & 15u), xd.x, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 20) & 15u), xd.y, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 24) & 15u), xd.z, s);
+  s = fmaf(decode_e2m1_sw((q1 >> 28) & 15u), xd.w, s);
+  return s;
+}
+"""
+
+
+_NVFP4_SEP_GEMV_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ w_scale_u8,
+    const float* __restrict__ w_scale2,
+    const float* __restrict__ x{sel_param}) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_SUBS = I / 16;
+  constexpr int NIT = (NUM_SUBS + 31) / 32;
+  constexpr int X_SHARE = {x_share};
+
+  int r = blockIdx.y;
+  int eid = {eid_expr};
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o0 = (blockIdx.x * 4 + warp_id) * 2;
+  int o1 = o0 + 1;
+  if (o0 >= O) return;
+  bool has1 = (o1 < O);
+
+  const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)(r / X_SHARE) * I);
+  unsigned long long w_exp_off = (unsigned long long)eid * (unsigned long long)O * (I / 2);
+  unsigned long long s_exp_off = (unsigned long long)eid * (unsigned long long)O * NUM_SUBS;
+
+  const uint2* row0_q = reinterpret_cast<const uint2*>(w_u8 + w_exp_off + (unsigned long long)o0 * (I / 2));
+  const uint2* row1_q = has1 ? reinterpret_cast<const uint2*>(w_u8 + w_exp_off + (unsigned long long)o1 * (I / 2)) : row0_q;
+  const unsigned char* row0_s = w_scale_u8 + s_exp_off + (unsigned long long)o0 * NUM_SUBS;
+  const unsigned char* row1_s = has1 ? (w_scale_u8 + s_exp_off + (unsigned long long)o1 * NUM_SUBS) : row0_s;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (int it = 0; it < NIT; it++) {{
+    int sub = lane + it * 32;
+    if (sub < NUM_SUBS) {{
+      float4 xa = xr4[sub * 4 + 0];
+      float4 xb = xr4[sub * 4 + 1];
+      float4 xc = xr4[sub * 4 + 2];
+      float4 xd = xr4[sub * 4 + 3];
+      uint2 q0 = ldg_nc_u2(row0_q + sub);
+      float d0 = decode_e4m3fn_pos(ldg_nc_u8(row0_s + sub));
+      acc0 = fmaf(dot_nvfp4_adj(q0.x, q0.y, xa, xb, xc, xd), d0, acc0);
+      if (has1) {{
+        uint2 q1 = ldg_nc_u2(row1_q + sub);
+        float d1 = decode_e4m3fn_pos(ldg_nc_u8(row1_s + sub));
+        acc1 = fmaf(dot_nvfp4_adj(q1.x, q1.y, xa, xb, xc, xd), d1, acc1);
+      }}
+    }}
+  }}
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, off);
+    acc1 += __shfl_down_sync(0xffffffffu, acc1, off);
+  }}
+  if (lane == 0) {{
+    float s2 = w_scale2[eid];
+    out[(unsigned long long)r * O + o0] = acc0 * s2;
+    if (has1) out[(unsigned long long)r * O + o1] = acc1 * s2;
+  }}
+}}
+"""
+
+
+_NVFP4_MOE_GATE_UP_SILU_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ wg_u8,
+    const unsigned char* __restrict__ sg_u8,
+    const float* __restrict__ s2g,
+    const unsigned char* __restrict__ wu_u8,
+    const unsigned char* __restrict__ su_u8,
+    const float* __restrict__ s2u,
+    const float* __restrict__ x,
+    const int* __restrict__ sel) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_SUBS = I / 16;
+  constexpr int NIT = (NUM_SUBS + 31) / 32;
+  constexpr int X_SHARE = {x_share};
+
+  int r = blockIdx.y;
+  int eid = sel[r];
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+
+  const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)(r / X_SHARE) * I);
+  unsigned long long w_off = ((unsigned long long)eid * O + o) * (I / 2);
+  unsigned long long s_off = ((unsigned long long)eid * O + o) * NUM_SUBS;
+
+  const uint2* row_g = reinterpret_cast<const uint2*>(wg_u8 + w_off);
+  const uint2* row_u = reinterpret_cast<const uint2*>(wu_u8 + w_off);
+  const unsigned char* row_sg = sg_u8 + s_off;
+  const unsigned char* row_su = su_u8 + s_off;
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (int it = 0; it < NIT; ++it) {{
+    int sub = lane + it * 32;
+    if (sub < NUM_SUBS) {{
+      float4 xa = xr4[sub * 4 + 0];
+      float4 xb = xr4[sub * 4 + 1];
+      float4 xc = xr4[sub * 4 + 2];
+      float4 xd = xr4[sub * 4 + 3];
+      uint2 qg = ldg_nc_u2(row_g + sub);
+      float dg = decode_e4m3fn_pos(ldg_nc_u8(row_sg + sub));
+      acc_g = fmaf(dot_nvfp4_adj(qg.x, qg.y, xa, xb, xc, xd), dg, acc_g);
+      uint2 qu = ldg_nc_u2(row_u + sub);
+      float du = decode_e4m3fn_pos(ldg_nc_u8(row_su + sub));
+      acc_u = fmaf(dot_nvfp4_adj(qu.x, qu.y, xa, xb, xc, xd), du, acc_u);
+    }}
+  }}
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    acc_g += __shfl_down_sync(0xffffffffu, acc_g, off);
+    acc_u += __shfl_down_sync(0xffffffffu, acc_u, off);
+  }}
+  if (lane == 0) {{
+    float gv = acc_g * s2g[eid];
+    float uv = acc_u * s2u[eid];
+    out[(unsigned long long)r * O + o] = (gv / (1.0f + expf(-gv))) * uv;
+  }}
+}}
+"""
+
+
+_MOE_GROUP_SORT_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ expert_offsets,
+    int* __restrict__ sorted_pairs,
+    const int* __restrict__ sel,
+    const int* __restrict__ pos_buf) {{
+  constexpr int E = {E};
+  constexpr int K = {K};
+  constexpr int M_MAX = {M};
+
+  int tid = threadIdx.x;
+  int m_eff = pos_buf[1];
+  if (m_eff > M_MAX) m_eff = M_MAX;
+  int n_pairs = m_eff * K;
+
+  __shared__ int cnt[E];
+  __shared__ int cur[E];
+
+  for (int e = tid; e < E; e += 256) cnt[e] = 0;
+  __syncthreads();
+
+  for (int p = tid; p < n_pairs; p += 256) {{
+    int eid = sel[p];
+    atomicAdd(&cnt[eid], 1);
+  }}
+  __syncthreads();
+
+  if (tid == 0) {{
+    int acc = 0;
+    for (int e = 0; e < E; ++e) {{
+      expert_offsets[e] = acc;
+      cur[e] = acc;
+      acc += cnt[e];
+    }}
+    expert_offsets[E] = acc;
+  }}
+  __syncthreads();
+
+  for (int p = tid; p < n_pairs; p += 256) {{
+    int eid = sel[p];
+    int pos = atomicAdd(&cur[eid], 1);
+    sorted_pairs[pos] = p;
+  }}
+}}
+"""
+
+
+_NVFP4_MOE_GROUPED_GATE_UP_SILU_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ wg_u8,
+    const unsigned char* __restrict__ sg_u8,
+    const float* __restrict__ s2g,
+    const unsigned char* __restrict__ wu_u8,
+    const unsigned char* __restrict__ su_u8,
+    const float* __restrict__ s2u,
+    const float* __restrict__ x,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_pairs) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int K = {K};
+  constexpr int NUM_SUBS = I / 16;
+  constexpr int NIT = (NUM_SUBS + 31) / 32;
+  constexpr int I4 = I / 4;
+
+  int eid = blockIdx.y;
+  int start = expert_offsets[eid];
+  int end = expert_offsets[eid + 1];
+  if (start >= end) return;
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+
+  unsigned long long w_off = ((unsigned long long)eid * O + o) * (I / 2);
+  unsigned long long s_off = ((unsigned long long)eid * O + o) * NUM_SUBS;
+  const uint2* row_g = reinterpret_cast<const uint2*>(wg_u8 + w_off);
+  const uint2* row_u = reinterpret_cast<const uint2*>(wu_u8 + w_off);
+  const unsigned char* row_sg = sg_u8 + s_off;
+  const unsigned char* row_su = su_u8 + s_off;
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+  float sc_g = s2g[eid];
+  float sc_u = s2u[eid];
+
+  __shared__ int sh_pairs[4];
+  for (int p0 = start; p0 < end; p0 += 4) {{
+    int cnt = end - p0;
+    if (cnt > 4) cnt = 4;
+    if (threadIdx.x < 4) {{
+      sh_pairs[threadIdx.x] = (threadIdx.x < cnt) ? sorted_pairs[p0 + threadIdx.x] : 0;
+    }}
+    __syncthreads();
+    float ag[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    float au[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (int it = 0; it < NIT; ++it) {{
+      int sub = lane + it * 32;
+      if (sub < NUM_SUBS) {{
+        uint2 qg = ldg_nc_u2(row_g + sub);
+        float dg = decode_e4m3fn_pos(ldg_nc_u8(row_sg + sub));
+        uint2 qu = ldg_nc_u2(row_u + sub);
+        float du = decode_e4m3fn_pos(ldg_nc_u8(row_su + sub));
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {{
+          if (m < cnt) {{
+            int xr = sh_pairs[m] / K;
+            const float4* xr4 = x4 + (unsigned long long)xr * I4 + sub * 4;
+            float4 xa = xr4[0], xb = xr4[1], xc = xr4[2], xd = xr4[3];
+            ag[m] = fmaf(dot_nvfp4_adj(qg.x, qg.y, xa, xb, xc, xd), dg, ag[m]);
+            au[m] = fmaf(dot_nvfp4_adj(qu.x, qu.y, xa, xb, xc, xd), du, au[m]);
+          }}
+        }}
+      }}
+    }}
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {{
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {{
+        ag[m] += __shfl_down_sync(0xffffffffu, ag[m], off);
+        au[m] += __shfl_down_sync(0xffffffffu, au[m], off);
+      }}
+    }}
+    if (lane == 0) {{
+      #pragma unroll
+      for (int m = 0; m < 4; ++m) {{
+        if (m < cnt) {{
+          float gv = ag[m] * sc_g;
+          float uv = au[m] * sc_u;
+          out[(unsigned long long)sh_pairs[m] * O + o] = (gv / (1.0f + expf(-gv))) * uv;
+        }}
+      }}
+    }}
+    __syncthreads();
+  }}
+}}
+"""
+
+
+_NVFP4_MOE_GROUPED_DOWN_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ wd_u8,
+    const unsigned char* __restrict__ sd_u8,
+    const float* __restrict__ s2d,
+    const float* __restrict__ mid,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_pairs) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_SUBS = I / 16;
+  constexpr int NIT = (NUM_SUBS + 31) / 32;
+  constexpr int I4 = I / 4;
+
+  int eid = blockIdx.y;
+  int start = expert_offsets[eid];
+  int end = expert_offsets[eid + 1];
+  if (start >= end) return;
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+
+  unsigned long long w_off = ((unsigned long long)eid * O + o) * (I / 2);
+  unsigned long long s_off = ((unsigned long long)eid * O + o) * NUM_SUBS;
+  const uint2* row_d = reinterpret_cast<const uint2*>(wd_u8 + w_off);
+  const unsigned char* row_sd = sd_u8 + s_off;
+  const float4* m4 = reinterpret_cast<const float4*>(mid);
+  float sc_d = s2d[eid];
+
+  for (int p0 = start; p0 < end; p0 += 4) {{
+    int cnt = end - p0;
+    if (cnt > 4) cnt = 4;
+    int pairs[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) pairs[m] = (m < cnt) ? sorted_pairs[p0 + m] : 0;
+    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (int it = 0; it < NIT; ++it) {{
+      int sub = lane + it * 32;
+      if (sub < NUM_SUBS) {{
+        uint2 qd = ldg_nc_u2(row_d + sub);
+        float dd = decode_e4m3fn_pos(ldg_nc_u8(row_sd + sub));
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {{
+          if (m < cnt) {{
+            const float4* mr4 = m4 + (unsigned long long)pairs[m] * I4 + sub * 4;
+            float4 xa = mr4[0], xb = mr4[1], xc = mr4[2], xd = mr4[3];
+            acc[m] = fmaf(dot_nvfp4_adj(qd.x, qd.y, xa, xb, xc, xd), dd, acc[m]);
+          }}
+        }}
+      }}
+    }}
+
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {{
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) acc[m] += __shfl_down_sync(0xffffffffu, acc[m], off);
+    }}
+    if (lane == 0) {{
+      #pragma unroll
+      for (int m = 0; m < 4; ++m) {{
+        if (m < cnt) out[(unsigned long long)pairs[m] * O + o] = acc[m] * sc_d;
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_NVFP4_TC_HELPER = """
+__device__ __forceinline__ unsigned int fp4x2_to_bf16x2_scaled(unsigned int byte_val, float sc) {
+  float2 f = hw_fp4x2_to_f2(byte_val);
+  return tc_pack_bf16x2(f.x * sc, f.y * sc);
+}
+"""
+
+
+_NVFP4_MOE_GROUPED_TC_GU_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ wg_u8,
+    const unsigned char* __restrict__ sg_u8,
+    const float* __restrict__ s2g,
+    const unsigned char* __restrict__ wu_u8,
+    const unsigned char* __restrict__ su_u8,
+    const float* __restrict__ s2u,
+    const float* __restrict__ x,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_pairs) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int K = {K};
+  constexpr int K_CHUNKS = I / 128;
+  constexpr int NUM_SUBS = I / 16;
+
+  int eid = blockIdx.y;
+  int start = expert_offsets[eid];
+  int end = expert_offsets[eid + 1];
+  if (start >= end) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int o_warp = (blockIdx.x * 8 + warp) * 8;
+  int rn = o_warp + gq;
+
+  const uint4* row_g = reinterpret_cast<const uint4*>(wg_u8 + ((unsigned long long)eid * O + rn) * (I / 2));
+  const uint4* row_u = reinterpret_cast<const uint4*>(wu_u8 + ((unsigned long long)eid * O + rn) * (I / 2));
+  const unsigned short* row_sg = reinterpret_cast<const unsigned short*>(sg_u8 + ((unsigned long long)eid * O + rn) * NUM_SUBS);
+  const unsigned short* row_su = reinterpret_cast<const unsigned short*>(su_u8 + ((unsigned long long)eid * O + rn) * NUM_SUBS);
+  float sc_g = s2g[eid];
+  float sc_u = s2u[eid];
+
+  __shared__ int sh_pairs[16];
+  __shared__ __align__(16) __nv_bfloat16 sh_x[2][16][136];
+
+  auto stage_x = [&](int buf, int kc, int cnt) {{
+    int k_base = kc * 128;
+    int total = cnt * 32;
+    for (int q = tid; q < total; q += 256) {{
+      int r = q >> 5;
+      int col4 = (q & 31) << 2;
+      int xr = sh_pairs[r] / K;
+      float4 xv = *reinterpret_cast<const float4*>(x + (unsigned long long)xr * I + k_base + col4);
+      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&sh_x[buf][r][col4]);
+      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);
+      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);
+    }}
+  }};
+
+  for (int p0 = start; p0 < end; p0 += 16) {{
+    int cnt = end - p0;
+    if (cnt > 16) cnt = 16;
+    if (tid < 16) sh_pairs[tid] = (tid < cnt) ? sorted_pairs[p0 + tid] : 0;
+    __syncthreads();
+    stage_x(0, 0, cnt);
+    __syncthreads();
+
+    float ag[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    float au[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (int kc = 0; kc < K_CHUNKS; ++kc) {{
+      int cur_buf = kc & 1;
+      if (kc + 1 < K_CHUNKS) stage_x(cur_buf ^ 1, kc + 1, cnt);
+
+      uint4 qg = ldg_nc_u4(row_g + kc * 4 + lt);
+      unsigned int sg2 = static_cast<unsigned int>(ldg_nc_u16(row_sg + kc * 4 + lt));
+      uint4 qu = ldg_nc_u4(row_u + kc * 4 + lt);
+      unsigned int su2 = static_cast<unsigned int>(ldg_nc_u16(row_su + kc * 4 + lt));
+
+      int shift = lt * 8;
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {{
+        int src_lane = (gq << 2) | p;
+        unsigned int g0 = __shfl_sync(0xffffffffu, qg.x, src_lane);
+        unsigned int g1 = __shfl_sync(0xffffffffu, qg.y, src_lane);
+        unsigned int g2 = __shfl_sync(0xffffffffu, qg.z, src_lane);
+        unsigned int g3 = __shfl_sync(0xffffffffu, qg.w, src_lane);
+        unsigned int gs = __shfl_sync(0xffffffffu, sg2, src_lane);
+        float sg0 = decode_e4m3fn_pos(gs & 0xFFu);
+        float sg1 = decode_e4m3fn_pos((gs >> 8) & 0xFFu);
+
+        unsigned int u0 = __shfl_sync(0xffffffffu, qu.x, src_lane);
+        unsigned int u1 = __shfl_sync(0xffffffffu, qu.y, src_lane);
+        unsigned int u2 = __shfl_sync(0xffffffffu, qu.z, src_lane);
+        unsigned int u3 = __shfl_sync(0xffffffffu, qu.w, src_lane);
+        unsigned int us = __shfl_sync(0xffffffffu, su2, src_lane);
+        float su0 = decode_e4m3fn_pos(us & 0xFFu);
+        float su1 = decode_e4m3fn_pos((us >> 8) & 0xFFu);
+
+        {{
+          int k_sub = p * 32;
+          const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq][k_sub]);
+          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq + 8][k_sub]);
+          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          tc_mma_m16n8k16(ag, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((g0 >> shift) & 0xFFu, sg0),
+                          fp4x2_to_bf16x2_scaled((g1 >> shift) & 0xFFu, sg0));
+          tc_mma_m16n8k16(au, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((u0 >> shift) & 0xFFu, su0),
+                          fp4x2_to_bf16x2_scaled((u1 >> shift) & 0xFFu, su0));
+        }}
+        {{
+          int k_sub = p * 32 + 16;
+          const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq][k_sub]);
+          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq + 8][k_sub]);
+          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          tc_mma_m16n8k16(ag, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((g2 >> shift) & 0xFFu, sg1),
+                          fp4x2_to_bf16x2_scaled((g3 >> shift) & 0xFFu, sg1));
+          tc_mma_m16n8k16(au, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((u2 >> shift) & 0xFFu, su1),
+                          fp4x2_to_bf16x2_scaled((u3 >> shift) & 0xFFu, su1));
+        }}
+      }}
+      if (kc + 1 < K_CHUNKS) __syncthreads();
+    }}
+
+    int col = o_warp + 2 * lt;
+    if (gq < cnt) {{
+      unsigned long long base0 = (unsigned long long)sh_pairs[gq] * O + col;
+      float gv0 = ag[0] * sc_g, uv0 = au[0] * sc_u;
+      float gv1 = ag[1] * sc_g, uv1 = au[1] * sc_u;
+      out[base0]     = (gv0 / (1.0f + expf(-gv0))) * uv0;
+      out[base0 + 1] = (gv1 / (1.0f + expf(-gv1))) * uv1;
+    }}
+    if (gq + 8 < cnt) {{
+      unsigned long long base1 = (unsigned long long)sh_pairs[gq + 8] * O + col;
+      float gv2 = ag[2] * sc_g, uv2 = au[2] * sc_u;
+      float gv3 = ag[3] * sc_g, uv3 = au[3] * sc_u;
+      out[base1]     = (gv2 / (1.0f + expf(-gv2))) * uv2;
+      out[base1 + 1] = (gv3 / (1.0f + expf(-gv3))) * uv3;
+    }}
+    if (p0 + 16 < end) __syncthreads();
+  }}
+}}
+"""
+
+
+_NVFP4_MOE_GROUPED_TC_DOWN_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ wd_u8,
+    const unsigned char* __restrict__ sd_u8,
+    const float* __restrict__ s2d,
+    const float* __restrict__ mid,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_pairs) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int K_CHUNKS = I / 128;
+  constexpr int NUM_SUBS = I / 16;
+
+  int eid = blockIdx.y;
+  int start = expert_offsets[eid];
+  int end = expert_offsets[eid + 1];
+  if (start >= end) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int o_warp = (blockIdx.x * 8 + warp) * 8;
+  int rn = o_warp + gq;
+
+  const uint4* row_d = reinterpret_cast<const uint4*>(wd_u8 + ((unsigned long long)eid * O + rn) * (I / 2));
+  const unsigned short* row_sd = reinterpret_cast<const unsigned short*>(sd_u8 + ((unsigned long long)eid * O + rn) * NUM_SUBS);
+  float sc_d = s2d[eid];
+
+  __shared__ int sh_pairs[16];
+  __shared__ __align__(16) __nv_bfloat16 sh_x[2][16][136];
+
+  auto stage_x = [&](int buf, int kc, int cnt) {{
+    int k_base = kc * 128;
+    int total = cnt * 32;
+    for (int q = tid; q < total; q += 256) {{
+      int r = q >> 5;
+      int col4 = (q & 31) << 2;
+      int xr = sh_pairs[r];
+      float4 xv = *reinterpret_cast<const float4*>(mid + (unsigned long long)xr * I + k_base + col4);
+      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&sh_x[buf][r][col4]);
+      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);
+      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);
+    }}
+  }};
+
+  for (int p0 = start; p0 < end; p0 += 16) {{
+    int cnt = end - p0;
+    if (cnt > 16) cnt = 16;
+    if (tid < 16) sh_pairs[tid] = (tid < cnt) ? sorted_pairs[p0 + tid] : 0;
+    __syncthreads();
+    stage_x(0, 0, cnt);
+    __syncthreads();
+
+    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (int kc = 0; kc < K_CHUNKS; ++kc) {{
+      int cur_buf = kc & 1;
+      if (kc + 1 < K_CHUNKS) stage_x(cur_buf ^ 1, kc + 1, cnt);
+
+      uint4 qd = ldg_nc_u4(row_d + kc * 4 + lt);
+      unsigned int sd2 = static_cast<unsigned int>(ldg_nc_u16(row_sd + kc * 4 + lt));
+
+      int shift = lt * 8;
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {{
+        int src_lane = (gq << 2) | p;
+        unsigned int d0 = __shfl_sync(0xffffffffu, qd.x, src_lane);
+        unsigned int d1 = __shfl_sync(0xffffffffu, qd.y, src_lane);
+        unsigned int d2 = __shfl_sync(0xffffffffu, qd.z, src_lane);
+        unsigned int d3 = __shfl_sync(0xffffffffu, qd.w, src_lane);
+        unsigned int ds = __shfl_sync(0xffffffffu, sd2, src_lane);
+        float sd0 = decode_e4m3fn_pos(ds & 0xFFu);
+        float sd1 = decode_e4m3fn_pos((ds >> 8) & 0xFFu);
+
+        {{
+          int k_sub = p * 32;
+          const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq][k_sub]);
+          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq + 8][k_sub]);
+          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          tc_mma_m16n8k16(acc, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((d0 >> shift) & 0xFFu, sd0),
+                          fp4x2_to_bf16x2_scaled((d1 >> shift) & 0xFFu, sd0));
+        }}
+        {{
+          int k_sub = p * 32 + 16;
+          const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq][k_sub]);
+          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][gq + 8][k_sub]);
+          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          tc_mma_m16n8k16(acc, a0, a1, a2, a3,
+                          fp4x2_to_bf16x2_scaled((d2 >> shift) & 0xFFu, sd1),
+                          fp4x2_to_bf16x2_scaled((d3 >> shift) & 0xFFu, sd1));
+        }}
+      }}
+      if (kc + 1 < K_CHUNKS) __syncthreads();
+    }}
+
+    int col = o_warp + 2 * lt;
+    if (gq < cnt) {{
+      unsigned long long base0 = (unsigned long long)sh_pairs[gq] * O + col;
+      out[base0]     = acc[0] * sc_d;
+      out[base0 + 1] = acc[1] * sc_d;
+    }}
+    if (gq + 8 < cnt) {{
+      unsigned long long base1 = (unsigned long long)sh_pairs[gq + 8] * O + col;
+      out[base1]     = acc[2] * sc_d;
+      out[base1 + 1] = acc[3] * sc_d;
+    }}
+    if (p0 + 16 < end) __syncthreads();
+  }}
+}}
+"""
+
+
+_MXFP8_GEMV_TMPL = """
+__device__ __forceinline__ float dot_e4m3_16(uint4 q, float4 xa, float4 xb, float4 xc, float4 xd) {{
+  float2 f0 = e4m3x2_to_f2(static_cast<unsigned short>(q.x & 0xFFFFu));
+  float2 f1 = e4m3x2_to_f2(static_cast<unsigned short>(q.x >> 16));
+  float2 f2 = e4m3x2_to_f2(static_cast<unsigned short>(q.y & 0xFFFFu));
+  float2 f3 = e4m3x2_to_f2(static_cast<unsigned short>(q.y >> 16));
+  float2 f4 = e4m3x2_to_f2(static_cast<unsigned short>(q.z & 0xFFFFu));
+  float2 f5 = e4m3x2_to_f2(static_cast<unsigned short>(q.z >> 16));
+  float2 f6 = e4m3x2_to_f2(static_cast<unsigned short>(q.w & 0xFFFFu));
+  float2 f7 = e4m3x2_to_f2(static_cast<unsigned short>(q.w >> 16));
+  float s = f0.x * xa.x;
+  s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+  s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+  s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+  s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+  return s;
+}}
+
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ w_scale_u8,
+    const float* __restrict__ x) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_BLKS = I / 32;
+  constexpr int NIT = (NUM_BLKS + 31) / 32;
+
+  int r = blockIdx.y;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o0 = (blockIdx.x * 4 + warp_id) * 2;
+  int o1 = o0 + 1;
+  if (o0 >= O) return;
+  bool has1 = (o1 < O);
+
+  const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)r * I);
+  const uint4* row0_q = reinterpret_cast<const uint4*>(w_u8 + (unsigned long long)o0 * I);
+  const uint4* row1_q = has1 ? reinterpret_cast<const uint4*>(w_u8 + (unsigned long long)o1 * I) : row0_q;
+  const unsigned char* row0_s = w_scale_u8 + (unsigned long long)o0 * NUM_BLKS;
+  const unsigned char* row1_s = has1 ? (w_scale_u8 + (unsigned long long)o1 * NUM_BLKS) : row0_s;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  #pragma unroll
+  for (int it = 0; it < NIT; it++) {{
+    int blk = lane + it * 32;
+    if (blk < NUM_BLKS) {{
+      float d0 = decode_ue8m0(ldg_nc_u8(row0_s + blk));
+      float d1 = has1 ? decode_ue8m0(ldg_nc_u8(row1_s + blk)) : 0.0f;
+      float4 xa = xr4[blk * 8 + 0];
+      float4 xb = xr4[blk * 8 + 1];
+      float4 xc = xr4[blk * 8 + 2];
+      float4 xd = xr4[blk * 8 + 3];
+      float p0 = dot_e4m3_16(ldg_nc_u4(row0_q + blk * 2 + 0), xa, xb, xc, xd);
+      float p1 = has1 ? dot_e4m3_16(ldg_nc_u4(row1_q + blk * 2 + 0), xa, xb, xc, xd) : 0.0f;
+
+      xa = xr4[blk * 8 + 4];
+      xb = xr4[blk * 8 + 5];
+      xc = xr4[blk * 8 + 6];
+      xd = xr4[blk * 8 + 7];
+      p0 += dot_e4m3_16(ldg_nc_u4(row0_q + blk * 2 + 1), xa, xb, xc, xd);
+      acc0 = fmaf(p0, d0, acc0);
+      if (has1) {{
+        p1 += dot_e4m3_16(ldg_nc_u4(row1_q + blk * 2 + 1), xa, xb, xc, xd);
+        acc1 = fmaf(p1, d1, acc1);
+      }}
+    }}
+  }}
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, off);
+    acc1 += __shfl_down_sync(0xffffffffu, acc1, off);
+  }}
+  if (lane == 0) {{
+    out[(unsigned long long)r * O + o0] = acc0;
+    if (has1) out[(unsigned long long)r * O + o1] = acc1;
+  }}
+}}
+"""
+
+
+_MXFP8_GATE_UP_SILU_TMPL = """
+__device__ __forceinline__ float dot_e4m3_16_gu(uint4 q, float4 xa, float4 xb, float4 xc, float4 xd) {{
+  float2 f0 = e4m3x2_to_f2(static_cast<unsigned short>(q.x & 0xFFFFu));
+  float2 f1 = e4m3x2_to_f2(static_cast<unsigned short>(q.x >> 16));
+  float2 f2 = e4m3x2_to_f2(static_cast<unsigned short>(q.y & 0xFFFFu));
+  float2 f3 = e4m3x2_to_f2(static_cast<unsigned short>(q.y >> 16));
+  float2 f4 = e4m3x2_to_f2(static_cast<unsigned short>(q.z & 0xFFFFu));
+  float2 f5 = e4m3x2_to_f2(static_cast<unsigned short>(q.z >> 16));
+  float2 f6 = e4m3x2_to_f2(static_cast<unsigned short>(q.w & 0xFFFFu));
+  float2 f7 = e4m3x2_to_f2(static_cast<unsigned short>(q.w >> 16));
+  float s = f0.x * xa.x;
+  s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+  s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+  s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+  s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+  return s;
+}}
+
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_gu_u8,
+    const unsigned char* __restrict__ s_gu_u8,
+    const float* __restrict__ x) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_BLKS = I / 32;
+  constexpr int NIT = (NUM_BLKS + 31) / 32;
+
+  int r = blockIdx.y;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+
+  const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)r * I);
+  const uint4* rowg_q = reinterpret_cast<const uint4*>(w_gu_u8 + (unsigned long long)o * I);
+  const uint4* rowu_q = reinterpret_cast<const uint4*>(w_gu_u8 + (unsigned long long)(o + O) * I);
+  const unsigned char* rowg_s = s_gu_u8 + (unsigned long long)o * NUM_BLKS;
+  const unsigned char* rowu_s = s_gu_u8 + (unsigned long long)(o + O) * NUM_BLKS;
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (int it = 0; it < NIT; ++it) {{
+    int blk = lane + it * 32;
+    if (blk < NUM_BLKS) {{
+      float dg = decode_ue8m0(ldg_nc_u8(rowg_s + blk));
+      float du = decode_ue8m0(ldg_nc_u8(rowu_s + blk));
+      float4 xa = xr4[blk * 8 + 0], xb = xr4[blk * 8 + 1], xc = xr4[blk * 8 + 2], xd = xr4[blk * 8 + 3];
+      float pg = dot_e4m3_16_gu(ldg_nc_u4(rowg_q + blk * 2 + 0), xa, xb, xc, xd);
+      float pu = dot_e4m3_16_gu(ldg_nc_u4(rowu_q + blk * 2 + 0), xa, xb, xc, xd);
+      xa = xr4[blk * 8 + 4]; xb = xr4[blk * 8 + 5]; xc = xr4[blk * 8 + 6]; xd = xr4[blk * 8 + 7];
+      pg += dot_e4m3_16_gu(ldg_nc_u4(rowg_q + blk * 2 + 1), xa, xb, xc, xd);
+      pu += dot_e4m3_16_gu(ldg_nc_u4(rowu_q + blk * 2 + 1), xa, xb, xc, xd);
+      acc_g = fmaf(pg, dg, acc_g);
+      acc_u = fmaf(pu, du, acc_u);
+    }}
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    acc_g += __shfl_down_sync(0xffffffffu, acc_g, off);
+    acc_u += __shfl_down_sync(0xffffffffu, acc_u, off);
+  }}
+  if (lane == 0) {{
+    out[(unsigned long long)r * O + o] = (acc_g / (1.0f + expf(-acc_g))) * acc_u;
+  }}
+}}
+"""
+
+
+_MXFP8_GEMM_BM8_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ w_scale_u8,
+    const float* __restrict__ x) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_BLKS = I / 32;
+  constexpr int NIT = (NUM_BLKS + 31) / 32;
+  constexpr int I4 = I / 4;
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+  int r0 = blockIdx.y * 8;
+  int n_act = M - r0;
+  if (n_act > 8) n_act = 8;
+
+  const uint4* row_q = reinterpret_cast<const uint4*>(w_u8 + (unsigned long long)o * I);
+  const unsigned char* row_s = w_scale_u8 + (unsigned long long)o * NUM_BLKS;
+  const float4* x4 = reinterpret_cast<const float4*>(x + (unsigned long long)r0 * I);
+
+  float acc[8];
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+  for (int it = 0; it < NIT; it++) {{
+    int blk = lane + it * 32;
+    if (blk < NUM_BLKS) {{
+      float d0 = decode_ue8m0(ldg_nc_u8(row_s + blk));
+      #pragma unroll
+      for (int half_i = 0; half_i < 2; ++half_i) {{
+        uint4 q = ldg_nc_u4(row_q + blk * 2 + half_i);
+        float2 f0 = e4m3x2_to_f2(static_cast<unsigned short>(q.x & 0xFFFFu));
+        float2 f1 = e4m3x2_to_f2(static_cast<unsigned short>(q.x >> 16));
+        float2 f2 = e4m3x2_to_f2(static_cast<unsigned short>(q.y & 0xFFFFu));
+        float2 f3 = e4m3x2_to_f2(static_cast<unsigned short>(q.y >> 16));
+        float2 f4 = e4m3x2_to_f2(static_cast<unsigned short>(q.z & 0xFFFFu));
+        float2 f5 = e4m3x2_to_f2(static_cast<unsigned short>(q.z >> 16));
+        float2 f6 = e4m3x2_to_f2(static_cast<unsigned short>(q.w & 0xFFFFu));
+        float2 f7 = e4m3x2_to_f2(static_cast<unsigned short>(q.w >> 16));
+        f0.x *= d0; f0.y *= d0; f1.x *= d0; f1.y *= d0;
+        f2.x *= d0; f2.y *= d0; f3.x *= d0; f3.y *= d0;
+        f4.x *= d0; f4.y *= d0; f5.x *= d0; f5.y *= d0;
+        f6.x *= d0; f6.y *= d0; f7.x *= d0; f7.y *= d0;
+        int xoff = blk * 8 + half_i * 4;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {{
+          if (m < n_act) {{
+            const float4* xm = x4 + (unsigned long long)m * I4 + xoff;
+            float4 xa = xm[0], xb = xm[1], xc = xm[2], xd = xm[3];
+            float s = acc[m];
+            s = fmaf(f0.x, xa.x, s); s = fmaf(f0.y, xa.y, s); s = fmaf(f1.x, xa.z, s); s = fmaf(f1.y, xa.w, s);
+            s = fmaf(f2.x, xb.x, s); s = fmaf(f2.y, xb.y, s); s = fmaf(f3.x, xb.z, s); s = fmaf(f3.y, xb.w, s);
+            s = fmaf(f4.x, xc.x, s); s = fmaf(f4.y, xc.y, s); s = fmaf(f5.x, xc.z, s); s = fmaf(f5.y, xc.w, s);
+            s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
+            acc[m] = s;
+          }}
+        }}
+      }}
+    }}
+  }}
+
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) {{
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc[m] += __shfl_down_sync(0xffffffffu, acc[m], off);
+  }}
+  if (lane == 0) {{
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {{
+      if (m < n_act) out[(unsigned long long)(r0 + m) * O + o] = acc[m];
+    }}
+  }}
+}}
+"""
+
+
+_MXFP8_GEMM_TC_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ w_scale_u8,
+    const float* __restrict__ x{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int KT = I / 32;
+  constexpr int MT = {MT};
+  constexpr int NT = 2;
+  constexpr int ROWS = MT * 16;
+
+  int m0 = blockIdx.y * ROWS;
+  int m_eff = {m_eff_expr};
+  if (m0 >= m_eff) return;
+  int active_rows = m_eff - m0;
+  if (active_rows > ROWS) active_rows = ROWS;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int nb0 = (blockIdx.x * 4 + warp) * NT;
+
+  __shared__ __align__(16) __nv_bfloat16 sh_x[2][ROWS][40];
+
+  int row_n[NT];
+  #pragma unroll
+  for (int j = 0; j < NT; ++j) {{
+    int r = (nb0 + j) * 8 + gq;
+    row_n[j] = (r < O) ? r : (O - 1);
+  }}
+
+  auto stage_x = [&](int buf, int kt) {{
+    int k_base = kt * 32;
+    int total = active_rows * 8;
+    for (int q = tid; q < total; q += 128) {{
+      int r = q >> 3;
+      int kc = (q & 7) << 2;
+      float4 xv = *reinterpret_cast<const float4*>(x + (unsigned long long)(m0 + r) * I + k_base + kc);
+      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&sh_x[buf][r][kc]);
+      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);
+      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);
+    }}
+  }};
+
+  float acc[MT][NT][4];
+  #pragma unroll
+  for (int mi = 0; mi < MT; ++mi)
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+
+  stage_x(0, 0);
+  __syncthreads();
+
+  for (int kt = 0; kt < KT; ++kt) {{
+    int cur_buf = kt & 1;
+    if (kt + 1 < KT) stage_x(cur_buf ^ 1, kt + 1);
+
+    uint4 bw[NT];
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {{
+      int rn = row_n[j];
+      float sc = decode_ue8m0(ldg_nc_u8(w_scale_u8 + (unsigned long long)rn * KT + kt));
+      const unsigned short* wp = reinterpret_cast<const unsigned short*>(w_u8 + (unsigned long long)rn * I + kt * 32);
+      float2 f0 = e4m3x2_to_f2(ldg_nc_u16(wp + lt));
+      float2 f1 = e4m3x2_to_f2(ldg_nc_u16(wp + 4 + lt));
+      float2 f2 = e4m3x2_to_f2(ldg_nc_u16(wp + 8 + lt));
+      float2 f3 = e4m3x2_to_f2(ldg_nc_u16(wp + 12 + lt));
+      bw[j].x = tc_pack_bf16x2(f0.x * sc, f0.y * sc);
+      bw[j].y = tc_pack_bf16x2(f1.x * sc, f1.y * sc);
+      bw[j].z = tc_pack_bf16x2(f2.x * sc, f2.y * sc);
+      bw[j].w = tc_pack_bf16x2(f3.x * sc, f3.y * sc);
+    }}
+
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {{
+      int k_sub = s * 16;
+      #pragma unroll
+      for (int mi = 0; mi < MT; ++mi) {{
+        const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq][k_sub]);
+        const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq + 8][k_sub]);
+        unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+        #pragma unroll
+        for (int j = 0; j < NT; ++j) {{
+          unsigned int b0 = (s == 0) ? bw[j].x : bw[j].z;
+          unsigned int b1 = (s == 0) ? bw[j].y : bw[j].w;
+          tc_mma_m16n8k16(acc[mi][j], a0, a1, a2, a3, b0, b1);
+        }}
+      }}
+    }}
+    if (kt + 1 < KT) __syncthreads();
+  }}
+
+  #pragma unroll
+  for (int mi = 0; mi < MT; ++mi) {{
+    int gm0 = m0 + mi * 16 + gq;
+    int gm1 = gm0 + 8;
+    #pragma unroll
+    for (int j = 0; j < NT; ++j) {{
+      int col = (nb0 + j) * 8 + 2 * lt;
+      if (gm0 < m_eff) {{
+        if (col < O) out[(unsigned long long)gm0 * O + col] = acc[mi][j][0];
+        if (col + 1 < O) out[(unsigned long long)gm0 * O + col + 1] = acc[mi][j][1];
+      }}
+      if (gm1 < m_eff) {{
+        if (col < O) out[(unsigned long long)gm1 * O + col] = acc[mi][j][2];
+        if (col + 1 < O) out[(unsigned long long)gm1 * O + col + 1] = acc[mi][j][3];
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_BF16_GEMV_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned short* __restrict__ w_bf16,
+    const float* __restrict__ x) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_V8 = I / 8;
+  constexpr int NIT = (NUM_V8 + 31) / 32;
+  constexpr int RPW = {rpw};
+  constexpr float SCALE = {scale}f;
+  constexpr int ACT = {act};
+
+  int r = blockIdx.y;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o0 = (blockIdx.x * 4 + warp_id) * RPW;
+  if (o0 >= O) return;
+  bool has1 = (RPW == 2) && (o0 + 1 < O);
+
+  const float4* xr4 = reinterpret_cast<const float4*>(x + (unsigned long long)r * I);
+  const uint4* row0_w = reinterpret_cast<const uint4*>(w_bf16 + (unsigned long long)o0 * I);
+  const uint4* row1_w = has1 ? reinterpret_cast<const uint4*>(w_bf16 + (unsigned long long)(o0 + 1) * I) : row0_w;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (int it = 0; it < NIT; ++it) {{
+    int v8 = lane + it * 32;
+    if (v8 < NUM_V8) {{
+      float4 xa = xr4[v8 * 2 + 0];
+      float4 xb = xr4[v8 * 2 + 1];
+      acc0 += dot_bf16_8(ldg_nc_u4(row0_w + v8), xa, xb);
+      if (has1) acc1 += dot_bf16_8(ldg_nc_u4(row1_w + v8), xa, xb);
+    }}
+  }}
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    acc0 += __shfl_down_sync(0xffffffffu, acc0, off);
+    if (RPW == 2) acc1 += __shfl_down_sync(0xffffffffu, acc1, off);
+  }}
+  if (lane == 0) {{
+    out[(unsigned long long)r * O + o0] = apply_act(acc0 * SCALE, ACT);
+    if (has1) out[(unsigned long long)r * O + o0 + 1] = apply_act(acc1 * SCALE, ACT);
+  }}
+}}
+"""
+
+
+_BF16_GEMM_BM8_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned short* __restrict__ w_bf16,
+    const float* __restrict__ x{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_V8 = I / 8;
+  constexpr int NIT = (NUM_V8 + 31) / 32;
+  constexpr int I4 = I / 4;
+  constexpr float SCALE = {scale}f;
+  constexpr int ACT = {act};
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int o = blockIdx.x * 4 + warp_id;
+  if (o >= O) return;
+  int r0 = blockIdx.y * 8;
+  int m_eff = {m_eff_expr};
+  if (r0 >= m_eff) return;
+  int n_act = m_eff - r0;
+  if (n_act > 8) n_act = 8;
+
+  const uint4* row_w = reinterpret_cast<const uint4*>(w_bf16 + (unsigned long long)o * I);
+  const float4* x4 = reinterpret_cast<const float4*>(x + (unsigned long long)r0 * I);
+
+  float acc[8];
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+  for (int it = 0; it < NIT; ++it) {{
+    int v8 = lane + it * 32;
+    if (v8 < NUM_V8) {{
+      uint4 w = ldg_nc_u4(row_w + v8);
+      float w0 = __uint_as_float(w.x << 16);
+      float w1 = __uint_as_float(w.x & 0xFFFF0000u);
+      float w2 = __uint_as_float(w.y << 16);
+      float w3 = __uint_as_float(w.y & 0xFFFF0000u);
+      float w4 = __uint_as_float(w.z << 16);
+      float w5 = __uint_as_float(w.z & 0xFFFF0000u);
+      float w6 = __uint_as_float(w.w << 16);
+      float w7 = __uint_as_float(w.w & 0xFFFF0000u);
+      int xoff = v8 * 2;
+      #pragma unroll
+      for (int m = 0; m < 8; ++m) {{
+        if (m < n_act) {{
+          const float4* xm = x4 + (unsigned long long)m * I4 + xoff;
+          float4 xa = xm[0], xb = xm[1];
+          float s = acc[m];
+          s = fmaf(w0, xa.x, s); s = fmaf(w1, xa.y, s); s = fmaf(w2, xa.z, s); s = fmaf(w3, xa.w, s);
+          s = fmaf(w4, xb.x, s); s = fmaf(w5, xb.y, s); s = fmaf(w6, xb.z, s); s = fmaf(w7, xb.w, s);
+          acc[m] = s;
+        }}
+      }}
+    }}
+  }}
+
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) {{
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc[m] += __shfl_down_sync(0xffffffffu, acc[m], off);
+  }}
+  if (lane == 0) {{
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {{
+      if (m < n_act) out[(unsigned long long)(r0 + m) * O + o] = apply_act(acc[m] * SCALE, ACT);
+    }}
+  }}
+}}
+"""
+
+
+_BF16_HC_MIX_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const unsigned short* __restrict__ up_w,
+    const float* __restrict__ mix_mid,
+    const float* __restrict__ xn) {{
+  constexpr int D = {D};
+  constexpr int HC = {HC};
+  constexpr int LR = {LR};
+  constexpr int NUM_V8 = LR / 8;
+  constexpr int NIT = (NUM_V8 + 31) / 32;
+  constexpr float INV_HC = 1.0f / float(HC);
+
+  int r = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+
+  __shared__ float sh_mid[LR];
+  for (int idx = tid; idx < LR; idx += 128) {{
+    sh_mid[idx] = mix_mid[(unsigned long long)r * LR + idx];
+  }}
+  __syncthreads();
+
+  int d = blockIdx.x * 4 + warp_id;
+  if (d >= D) return;
+
+  const float4* mid4 = reinterpret_cast<const float4*>(sh_mid);
+  const float* xn_row = xn + (unsigned long long)r * (HC * D);
+  float sum_d = 0.0f;
+
+  #pragma unroll
+  for (int s = 0; s < HC; ++s) {{
+    int row = s * D + d;
+    const uint4* w_row = reinterpret_cast<const uint4*>(up_w + (unsigned long long)row * LR);
+    float acc = 0.0f;
+    for (int it = 0; it < NIT; ++it) {{
+      int v8 = lane + it * 32;
+      if (v8 < NUM_V8) {{
+        acc += dot_bf16_8(ldg_nc_u4(w_row + v8), mid4[v8 * 2 + 0], mid4[v8 * 2 + 1]);
+      }}
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) {{
+      float mw = 1.0f / (1.0f + expf(-acc));
+      sum_d += mw * xn_row[row];
+    }}
+  }}
+  if (lane == 0) out[(unsigned long long)r * D + d] = sum_d * INV_HC;
+}}
+"""
+
+
+_GROUPED_RMSNORM_TMPL = """
+#include <cuda_bf16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    {out_ct}* __restrict__ out,
+    const float* __restrict__ x,
+    const float* __restrict__ w{pb_param}) {{
+  constexpr int COUNT = {count};
+  constexpr int DIM = {dim};
+  constexpr int DIM4 = DIM / 4;
+  constexpr float INV_DIM = 1.0f / float(DIM);
+  constexpr float EPS = {eps}f;
+
+  int s = blockIdx.x;
+  int r = blockIdx.y;
+  {pb_guard}
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  unsigned long long base4 = ((unsigned long long)r * COUNT + s) * DIM4;
+  const float4* x4 = reinterpret_cast<const float4*>(x) + base4;
+  const float4* w4 = reinterpret_cast<const float4*>(w) + (unsigned long long)s * DIM4;
+  {out_ptr_decl}
+
+  float ss = 0.0f;
+  for (int i = tid; i < DIM4; i += 256) {{
+    float4 v = x4[i];
+    ss = fmaf(v.x, v.x, ss);
+    ss = fmaf(v.y, v.y, ss);
+    ss = fmaf(v.z, v.z, ss);
+    ss = fmaf(v.w, v.w, ss);
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  __shared__ float sh_ss[8];
+  if (lane == 0) sh_ss[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {{
+    float v = (lane < 8) ? sh_ss[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) sh_ss[0] = rsqrtf(v * INV_DIM + EPS);
+  }}
+  __syncthreads();
+  float inv = sh_ss[0];
+  for (int i = tid; i < DIM4; i += 256) {{
+    float4 v = x4[i];
+    float4 wv = w4[i];
+    float y0 = v.x * inv * wv.x;
+    float y1 = v.y * inv * wv.y;
+    float y2 = v.z * inv * wv.z;
+    float y3 = v.w * inv * wv.w;
+    {out_store_stmt}
+  }}
+}}
+"""
+
+
+_HC_INJECT_ADD_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ hyper_x,
+    const float* __restrict__ sub_out,
+    const float* __restrict__ inj_w{pb_param}) {{
+  constexpr int HC = {hc};
+  constexpr int D4 = {d4};
+  constexpr int TOTAL4 = HC * D4;
+
+  int idx4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (idx4 >= TOTAL4) return;
+  {pb_guard}
+  int s = idx4 / D4;
+  int c4 = idx4 - s * D4;
+
+  float iw = inj_w[(unsigned long long)r * HC + s];
+  const float4* h4 = reinterpret_cast<const float4*>(hyper_x) + (unsigned long long)r * TOTAL4;
+  const float4* sub4 = reinterpret_cast<const float4*>(sub_out) + (unsigned long long)r * D4;
+  float4* o4 = reinterpret_cast<float4*>(out) + (unsigned long long)r * TOTAL4;
+  float4 hv = h4[idx4];
+  float4 sv = sub4[c4];
+  o4[idx4] = make_float4(fmaf(sv.x, iw, hv.x), fmaf(sv.y, iw, hv.y), fmaf(sv.z, iw, hv.z), fmaf(sv.w, iw, hv.w));
+}}
+"""
+
+
+_EXPAND_HYPER_X_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ emb{pb_param}) {{
+  constexpr int HC = {hc};
+  constexpr int D4 = {d4};
+  constexpr int TOTAL4 = HC * D4;
+  int idx4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (idx4 >= TOTAL4) return;
+  {pb_guard}
+  int c4 = idx4 % D4;
+  reinterpret_cast<float4*>(out)[(unsigned long long)r * TOTAL4 + idx4] =
+    reinterpret_cast<const float4*>(emb)[(unsigned long long)r * D4 + c4];
+}}
+"""
+
+
+_ROUTER_TOPK_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ out_sel,
+    float* __restrict__ out_w,
+    const float* __restrict__ logits{pb_param}) {{
+  constexpr int E = {E};
+  constexpr int STRIDE = {stride};
+  constexpr int K = {K};
+  constexpr int NORM = {norm};
+
+  int r = blockIdx.x;
+  {pb_guard}
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  const float* row = logits + (unsigned long long)r * STRIDE;
+  __shared__ float sh_prob[E];
+  __shared__ float sh_v[8];
+  __shared__ int sh_i[8];
+  __shared__ float sh_top[K];
+
+  float lmax = -3.402823466e+38f;
+  for (int e = tid; e < E; e += 256) {{
+    float v = row[e];
+    if (v > lmax) lmax = v;
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_down_sync(0xffffffffu, lmax, off));
+  if (lane == 0) sh_v[warp] = lmax;
+  __syncthreads();
+  if (warp == 0) {{
+    float v = (lane < 8) ? sh_v[lane] : -3.402823466e+38f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    if (lane == 0) sh_v[0] = v;
+  }}
+  __syncthreads();
+  float gmax = sh_v[0];
+
+  float lsum = 0.0f;
+  for (int e = tid; e < E; e += 256) {{
+    float ev = expf(row[e] - gmax);
+    sh_prob[e] = ev;
+    lsum += ev;
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) lsum += __shfl_down_sync(0xffffffffu, lsum, off);
+  if (lane == 0) sh_v[warp] = lsum;
+  __syncthreads();
+  if (warp == 0) {{
+    float v = (lane < 8) ? sh_v[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) sh_v[0] = 1.0f / v;
+  }}
+  __syncthreads();
+  float inv_sum = sh_v[0];
+  for (int e = tid; e < E; e += 256) sh_prob[e] *= inv_sum;
+  __syncthreads();
+
+  for (int iter = 0; iter < K; ++iter) {{
+    float bv = -2.0f;
+    int bi = E;
+    for (int e = tid; e < E; e += 256) {{
+      float v = sh_prob[e];
+      if (v > bv || (v == bv && e < bi)) {{
+        bv = v;
+        bi = e;
+      }}
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) {{
+        bv = ov;
+        bi = oi;
+      }}
+    }}
+    if (lane == 0) {{
+      sh_v[warp] = bv;
+      sh_i[warp] = bi;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float wv = (lane < 8) ? sh_v[lane] : -2.0f;
+      int wi = (lane < 8) ? sh_i[lane] : E;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {{
+        float ov = __shfl_down_sync(0xffffffffu, wv, off);
+        int oi = __shfl_down_sync(0xffffffffu, wi, off);
+        if (ov > wv || (ov == wv && oi < wi)) {{
+          wv = ov;
+          wi = oi;
+        }}
+      }}
+      if (lane == 0) {{
+        out_sel[(unsigned long long)r * K + iter] = wi;
+        sh_top[iter] = wv;
+        sh_prob[wi] = -1.0f;
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  if (tid < K) {{
+    float val = sh_top[tid];
+    if (NORM) {{
+      float s = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < K; ++j) s += sh_top[j];
+      val /= fmaxf(s, 1e-20f);
+    }}
+    out_w[(unsigned long long)r * K + tid] = val;
+  }}
+}}
+"""
+
+
+_SILU_MUL_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ g,
+    const float* __restrict__ u) {{
+  constexpr unsigned long long N4 = {n4}ULL;
+  unsigned long long idx = (unsigned long long)blockIdx.x * 256ULL + threadIdx.x;
+  if (idx >= N4) return;
+  float4 gv = reinterpret_cast<const float4*>(g)[idx];
+  float4 uv = reinterpret_cast<const float4*>(u)[idx];
+  float4 ov;
+  ov.x = (gv.x / (1.0f + expf(-gv.x))) * uv.x;
+  ov.y = (gv.y / (1.0f + expf(-gv.y))) * uv.y;
+  ov.z = (gv.z / (1.0f + expf(-gv.z))) * uv.z;
+  ov.w = (gv.w / (1.0f + expf(-gv.w))) * uv.w;
+  reinterpret_cast<float4*>(out)[idx] = ov;
+}}
+"""
+
+
+_SILU_MUL_PACKED_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ gu{pb_param}) {{
+  constexpr int O4 = {o4};
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (c4 >= O4) return;
+  {pb_guard}
+  const float4* gu4 = reinterpret_cast<const float4*>(gu) + (unsigned long long)r * (2 * O4);
+  float4 gv = gu4[c4];
+  float4 uv = gu4[O4 + c4];
+  float4 ov;
+  ov.x = (gv.x / (1.0f + expf(-gv.x))) * uv.x;
+  ov.y = (gv.y / (1.0f + expf(-gv.y))) * uv.y;
+  ov.z = (gv.z / (1.0f + expf(-gv.z))) * uv.z;
+  ov.w = (gv.w / (1.0f + expf(-gv.w))) * uv.w;
+  reinterpret_cast<float4*>(out)[(unsigned long long)r * O4 + c4] = ov;
+}}
+"""
+
+
+_ADD3_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    const float* __restrict__ c{pb_param}) {{
+  constexpr int ROW4 = {row4};
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (c4 >= ROW4) return;
+  {pb_guard}
+  unsigned long long idx = (unsigned long long)r * ROW4 + c4;
+  float4 av = reinterpret_cast<const float4*>(a)[idx];
+  float4 bv = reinterpret_cast<const float4*>(b)[idx];
+  float4 cv = reinterpret_cast<const float4*>(c)[idx];
+  reinterpret_cast<float4*>(out)[idx] = make_float4(av.x + bv.x + cv.x, av.y + bv.y + cv.y, av.z + bv.z + cv.z, av.w + bv.w + cv.w);
+}}
+"""
+
+
+_GATHER_LAST_ROW_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out_last,
+    const float* __restrict__ x,
+    const int* __restrict__ pos_buf) {{
+  constexpr int C4 = {c4};
+  int i4 = blockIdx.x * 256 + threadIdx.x;
+  if (i4 >= C4) return;
+  int last_t = pos_buf[1] - 1;
+  if (last_t < 0) last_t = 0;
+  reinterpret_cast<float4*>(out_last)[i4] = reinterpret_cast<const float4*>(x)[(unsigned long long)last_t * C4 + i4];
+}}
+"""
+
+
+_MOE_WEIGHTED_SUM_ADD_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ d,
+    const float* __restrict__ weights,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate{pb_param}) {{
+  constexpr int K = {K};
+  constexpr int D4 = {d4};
+  constexpr int SG_STRIDE = {sg_stride};
+  constexpr int SG_OFF = {sg_off};
+
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (c4 >= D4) return;
+  {pb_guard}
+
+  const float4* d4 = reinterpret_cast<const float4*>(d);
+  const float* wr = weights + (unsigned long long)r * K;
+  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {{
+    float w = wr[k];
+    float4 dv = d4[((unsigned long long)r * K + k) * D4 + c4];
+    acc.x = fmaf(dv.x, w, acc.x);
+    acc.y = fmaf(dv.y, w, acc.y);
+    acc.z = fmaf(dv.z, w, acc.z);
+    acc.w = fmaf(dv.w, w, acc.w);
+  }}
+  float sg = 1.0f / (1.0f + expf(-sh_gate[(unsigned long long)r * SG_STRIDE + SG_OFF]));
+  float4 sv = reinterpret_cast<const float4*>(sh_out)[(unsigned long long)r * D4 + c4];
+  acc.x = fmaf(sv.x, sg, acc.x);
+  acc.y = fmaf(sv.y, sg, acc.y);
+  acc.z = fmaf(sv.z, sg, acc.z);
+  acc.w = fmaf(sv.w, sg, acc.w);
+  reinterpret_cast<float4*>(out)[(unsigned long long)r * D4 + c4] = acc;
+}}
+"""
+
+
+_PLE_NVFP4_DECODE_TMPL = """
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ raw_in,
+    const float* __restrict__ scale2{pb_param}) {{
+  constexpr int N_ROWS = {n_rows};
+  constexpr int ROWS_PER_TOK = {rows_per_tok};
+  constexpr int ROW_DIM = {row_dim};
+  constexpr int CODE_B = ROW_DIM / 2;
+  constexpr int ROW_B = CODE_B + ROW_DIM / 16;
+  int tid = threadIdx.x;
+  int row = blockIdx.x * 2 + (tid >= CODE_B ? 1 : 0);
+  int row_lim = {row_lim_expr};
+  if (row >= row_lim) return;
+  int j = tid >= CODE_B ? (tid - CODE_B) : tid;
+  const unsigned char* src = raw_in + (unsigned long long)row * ROW_B;
+  float sc = decode_e4m3fn_pos(src[CODE_B + (j >> 3)]) * scale2[0];
+  float2 v = hw_fp4x2_to_f2(src[j]);
+  float* dst = out + (unsigned long long)row * ROW_DIM + j * 2;
+  dst[0] = v.x * sc;
+  dst[1] = v.y * sc;
+}}
+"""
+
+
+_PLE_MXFP8_DECODE_TMPL = """
+extern "C" __global__ void __launch_bounds__({row_dim}) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ raw_in{pb_param}) {{
+  constexpr int N_ROWS = {n_rows};
+  constexpr int ROWS_PER_TOK = {rows_per_tok};
+  constexpr int ROW_DIM = {row_dim};
+  constexpr int ROW_B = ROW_DIM + ROW_DIM / 32;
+  int row = blockIdx.x;
+  int row_lim = {row_lim_expr};
+  if (row >= row_lim) return;
+  int j = threadIdx.x;
+  const unsigned char* src = raw_in + (unsigned long long)row * ROW_B;
+  float sc = decode_ue8m0(src[ROW_DIM + (j >> 5)]);
+  out[(unsigned long long)row * ROW_DIM + j] = e4m3_to_f32(src[j]) * sc;
+}}
+"""
+
+
+_PLE_BF16_DECODE_TMPL = """
+extern "C" __global__ void __launch_bounds__({row_dim}) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ raw_in{pb_param}) {{
+  constexpr int N_ROWS = {n_rows};
+  constexpr int ROWS_PER_TOK = {rows_per_tok};
+  constexpr int ROW_DIM = {row_dim};
+  int row = blockIdx.x;
+  int row_lim = {row_lim_expr};
+  if (row >= row_lim) return;
+  int j = threadIdx.x;
+  const unsigned short* src = reinterpret_cast<const unsigned short*>(raw_in) + (unsigned long long)row * ROW_DIM;
+  unsigned int bits = (unsigned int)src[j] << 16;
+  out[(unsigned long long)row * ROW_DIM + j] = __uint_as_float(bits);
+}}
+"""
+
+
+_PLE_GATE_AND_NORM_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ gated_out,
+    float* __restrict__ conv_in_out,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ q,
+    const float* __restrict__ norm_conv_w{pb_param}) {{
+  constexpr int HC = {hc};
+  constexpr int D = {dim};
+  constexpr int D4 = D / 4;
+  constexpr float INV_SQRT_D = {inv_sqrt_d}f;
+  constexpr float INV_D = 1.0f / float(D);
+  constexpr float EPS = {eps}f;
+
+  int s = blockIdx.x;
+  int r = blockIdx.y;
+  {pb_guard}
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  unsigned long long base4 = ((unsigned long long)r * HC + s) * D4;
+  const float4* k4 = reinterpret_cast<const float4*>(k) + base4;
+  const float4* q4 = reinterpret_cast<const float4*>(q) + base4;
+  const float4* v4 = reinterpret_cast<const float4*>(v) + (unsigned long long)r * D4;
+  const float4* w4 = reinterpret_cast<const float4*>(norm_conv_w) + (unsigned long long)s * D4;
+  float4* g4 = reinterpret_cast<float4*>(gated_out) + base4;
+  float4* c4 = reinterpret_cast<float4*>(conv_in_out) + base4;
+
+  float dot = 0.0f;
+  for (int i = tid; i < D4; i += 256) {{
+    float4 kv = k4[i], qv = q4[i];
+    dot = fmaf(kv.x, qv.x, dot);
+    dot = fmaf(kv.y, qv.y, dot);
+    dot = fmaf(kv.z, qv.z, dot);
+    dot = fmaf(kv.w, qv.w, dot);
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+  __shared__ float sh[8];
+  if (lane == 0) sh[warp] = dot;
+  __syncthreads();
+  if (warp == 0) {{
+    float vv = (lane < 8) ? sh[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) vv += __shfl_down_sync(0xffffffffu, vv, off);
+    if (lane == 0) {{
+      float sv = vv * INV_SQRT_D;
+      float sgn = (sv > 0.0f) ? 1.0f : ((sv < 0.0f) ? -1.0f : 0.0f);
+      float mag = sqrtf(fmaxf(fabsf(sv), 1e-6f));
+      sh[0] = 1.0f / (1.0f + expf(-(sgn * mag)));
+    }}
+  }}
+  __syncthreads();
+  float gate = sh[0];
+
+  float ss = 0.0f;
+  for (int i = tid; i < D4; i += 256) {{
+    float4 vv = v4[i];
+    float4 gv = make_float4(vv.x * gate, vv.y * gate, vv.z * gate, vv.w * gate);
+    g4[i] = gv;
+    ss = fmaf(gv.x, gv.x, ss);
+    ss = fmaf(gv.y, gv.y, ss);
+    ss = fmaf(gv.z, gv.z, ss);
+    ss = fmaf(gv.w, gv.w, ss);
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) sh[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {{
+    float vv = (lane < 8) ? sh[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) vv += __shfl_down_sync(0xffffffffu, vv, off);
+    if (lane == 0) sh[0] = rsqrtf(vv * INV_D + EPS);
+  }}
+  __syncthreads();
+  float inv = sh[0];
+  for (int i = tid; i < D4; i += 256) {{
+    float4 gv = g4[i];
+    float4 wv = w4[i];
+    c4[i] = make_float4(gv.x * inv * wv.x, gv.y * inv * wv.y, gv.z * inv * wv.z, gv.w * inv * wv.w);
+  }}
+}}
+"""
+
+
+_GDN_RECURRENCE_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state_out,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ beta,
+    const float* __restrict__ g,
+    const float* __restrict__ state_in) {{
+  constexpr int T = {T};
+  constexpr int H_K = {H_K};
+  constexpr int H_V = {H_V};
+  constexpr int GROUP = H_V / H_K;
+  constexpr int RESET = {reset};
+
+  int bh = blockIdx.x;
+  int b = bh / H_V;
+  int hv = bh - b * H_V;
+  int hk = hv / GROUP;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int vc = blockIdx.y * 4 + warp_id;
+
+  unsigned long long st_base = (((unsigned long long)b * H_V + hv) * 128 + vc) * 32 + lane;
+  float4 sv = RESET ? make_float4(0.f, 0.f, 0.f, 0.f) : reinterpret_cast<const float4*>(state_in)[st_base];
+
+  const float4* q4 = reinterpret_cast<const float4*>(q);
+  const float4* k4 = reinterpret_cast<const float4*>(k);
+
+  for (int t = 0; t < T; ++t) {{
+    unsigned long long qk_base = (((unsigned long long)b * T + t) * H_K + hk) * 32 + lane;
+    unsigned long long hv_idx = ((unsigned long long)b * T + t) * H_V + hv;
+    float4 kv_vec = k4[qk_base];
+    float4 qv_vec = q4[qk_base];
+    float decay = expf(g[hv_idx]);
+    float bt = beta[hv_idx];
+    float vt = v[hv_idx * 128 + vc];
+
+    sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
+
+    float kv_part = sv.x * kv_vec.x;
+    kv_part = fmaf(sv.y, kv_vec.y, kv_part);
+    kv_part = fmaf(sv.z, kv_vec.z, kv_part);
+    kv_part = fmaf(sv.w, kv_vec.w, kv_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) kv_part += __shfl_down_sync(0xffffffffu, kv_part, off);
+    float kv_mem = __shfl_sync(0xffffffffu, kv_part, 0);
+
+    float delta = (vt - kv_mem) * bt;
+    sv.x = fmaf(kv_vec.x, delta, sv.x);
+    sv.y = fmaf(kv_vec.y, delta, sv.y);
+    sv.z = fmaf(kv_vec.z, delta, sv.z);
+    sv.w = fmaf(kv_vec.w, delta, sv.w);
+
+    float o_part = sv.x * qv_vec.x;
+    o_part = fmaf(sv.y, qv_vec.y, o_part);
+    o_part = fmaf(sv.z, qv_vec.z, o_part);
+    o_part = fmaf(sv.w, qv_vec.w, o_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) o_part += __shfl_down_sync(0xffffffffu, o_part, off);
+    if (lane == 0) out[hv_idx * 128 + vc] = o_part;
+  }}
+
+  reinterpret_cast<float4*>(state_out)[st_base] = sv;
+}}
+"""
+
+
+_GDN_RECURRENCE_FUSED_INPLACE_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ neg_exp_a,
+    const float* __restrict__ dt_bias,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T = {T};
+  constexpr int H_K = {H_K};
+  constexpr int H_V = {H_V};
+  constexpr int GROUP = H_V / H_K;
+  constexpr int CONV_DIM = H_K * 256 + H_V * 128;
+  constexpr int CONV_DIM4 = CONV_DIM / 4;
+  constexpr int BA_STRIDE = {ba_stride};
+  constexpr int B_OFF = {b_off};
+  constexpr int A_OFF = {a_off};
+
+  int bh = blockIdx.x;
+  int b = bh / H_V;
+  int hv = bh - b * H_V;
+  int hk = hv / GROUP;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int vc = blockIdx.y * 4 + warp_id;
+
+  bool is_reset = (pos_buf[0] == 0);
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+  unsigned long long st_base = (((unsigned long long)b * H_V + hv) * 128 + vc) * 32 + lane;
+  float4 sv = is_reset ? make_float4(0.f, 0.f, 0.f, 0.f) : reinterpret_cast<const float4*>(state)[st_base];
+
+  float neg_a_val = neg_exp_a[hv];
+  float dt_b_val = dt_bias[hv];
+  const float4* conv4 = reinterpret_cast<const float4*>(conv_out);
+
+  for (int t = 0; t < n_tok; ++t) {{
+    unsigned long long bt_idx = (unsigned long long)b * T + t;
+    unsigned long long hv_idx = bt_idx * H_V + hv;
+    const float4* row4 = conv4 + bt_idx * CONV_DIM4;
+
+    float4 qv_vec = row4[hk * 32 + lane];
+    float4 kv_vec = row4[(H_K + hk) * 32 + lane];
+
+    float qss = fmaf(qv_vec.x, qv_vec.x, fmaf(qv_vec.y, qv_vec.y, fmaf(qv_vec.z, qv_vec.z, qv_vec.w * qv_vec.w)));
+    float kss = fmaf(kv_vec.x, kv_vec.x, fmaf(kv_vec.y, kv_vec.y, fmaf(kv_vec.z, kv_vec.z, kv_vec.w * kv_vec.w)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      qss += __shfl_xor_sync(0xffffffffu, qss, off);
+      kss += __shfl_xor_sync(0xffffffffu, kss, off);
+    }}
+    float qs = rsqrtf(qss + 1e-6f) * 0.08838834764831845f;
+    float ks = rsqrtf(kss + 1e-6f);
+    qv_vec.x *= qs; qv_vec.y *= qs; qv_vec.z *= qs; qv_vec.w *= qs;
+    kv_vec.x *= ks; kv_vec.y *= ks; kv_vec.z *= ks; kv_vec.w *= ks;
+
+    float b_val = b_raw[bt_idx * BA_STRIDE + B_OFF + hv];
+    float a_val = a_raw[bt_idx * BA_STRIDE + A_OFF + hv];
+    float bt = 1.0f / (1.0f + expf(-b_val));
+    float xa = a_val + dt_b_val;
+    float sp = (xa > 20.0f) ? xa : log1pf(expf(xa));
+    float decay = expf(neg_a_val * sp);
+    float vt = conv_out[bt_idx * CONV_DIM + (H_K * 256) + hv * 128 + vc];
+
+    sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
+
+    float kv_part = sv.x * kv_vec.x;
+    kv_part = fmaf(sv.y, kv_vec.y, kv_part);
+    kv_part = fmaf(sv.z, kv_vec.z, kv_part);
+    kv_part = fmaf(sv.w, kv_vec.w, kv_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) kv_part += __shfl_down_sync(0xffffffffu, kv_part, off);
+    float kv_mem = __shfl_sync(0xffffffffu, kv_part, 0);
+
+    float delta = (vt - kv_mem) * bt;
+    sv.x = fmaf(kv_vec.x, delta, sv.x);
+    sv.y = fmaf(kv_vec.y, delta, sv.y);
+    sv.z = fmaf(kv_vec.z, delta, sv.z);
+    sv.w = fmaf(kv_vec.w, delta, sv.w);
+
+    float o_part = sv.x * qv_vec.x;
+    o_part = fmaf(sv.y, qv_vec.y, o_part);
+    o_part = fmaf(sv.z, qv_vec.z, o_part);
+    o_part = fmaf(sv.w, qv_vec.w, o_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) o_part += __shfl_down_sync(0xffffffffu, o_part, off);
+    if (lane == 0) out[hv_idx * 128 + vc] = o_part;
+  }}
+
+  reinterpret_cast<float4*>(state)[st_base] = sv;
+}}
+"""
+
+
+_GDN_CHUNK_PREP_WY_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ w_buf,
+    float* __restrict__ u_pre_buf,
+    float* __restrict__ q_g_buf,
+    float* __restrict__ k_g_buf,
+    float* __restrict__ m_attn_buf,
+    float* __restrict__ g_last_buf,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ neg_exp_a,
+    const float* __restrict__ dt_bias,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T = {T};
+  constexpr int N_CHUNKS = T / 64;
+  constexpr int H_K = {H_K};
+  constexpr int H_V = {H_V};
+  constexpr int GROUP = H_V / H_K;
+  constexpr int CONV_DIM = H_K * 256 + H_V * 128;
+  constexpr int CONV_DIM4 = CONV_DIM / 4;
+  constexpr int BA_STRIDE = {ba_stride};
+  constexpr int B_OFF = {b_off};
+  constexpr int A_OFF = {a_off};
+
+  int chunk_id = blockIdx.x;
+  int t_base = chunk_id * 64;
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+  if (t_base >= n_tok) return;
+
+  int bh = blockIdx.y;
+  int b = bh / H_V;
+  int hv = bh - b * H_V;
+  int hk = hv / GROUP;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  __shared__ float sh_T[64][65];
+  __shared__ float sh_buf[64][36];
+  __shared__ float sh_G[64];
+  __shared__ float sh_beta[64];
+  __shared__ float sh_lrow[64];
+
+  unsigned long long base_t = ((unsigned long long)bh * T + t_base) * 128ULL;
+  float* w_ptr = w_buf + base_t;
+  float* u_ptr = u_pre_buf + base_t;
+  float* q_ptr = q_g_buf + base_t;
+  float* k_ptr = k_g_buf + base_t;
+  float* m_ptr = m_attn_buf + ((unsigned long long)bh * N_CHUNKS + chunk_id) * 4096ULL;
+
+  float neg_a_val = neg_exp_a[hv];
+  float dt_b_val = dt_bias[hv];
+  const float4* conv4 = reinterpret_cast<const float4*>(conv_out);
+
+  // Step A: L2-norm q, k 與計算 beta, g（超出 n_tok 的尾槽全部清零以保持狀態不變）
+  for (int i = warp; i < 64; i += 4) {{
+    int t_g = t_base + i;
+    if (t_g < n_tok) {{
+      unsigned long long bt_idx = (unsigned long long)b * T + t_g;
+      const float4* row4 = conv4 + bt_idx * CONV_DIM4;
+      float4 qv = row4[hk * 32 + lane];
+      float4 kv = row4[(H_K + hk) * 32 + lane];
+      float qss = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+      float kss = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {{
+        qss += __shfl_xor_sync(0xffffffffu, qss, off);
+        kss += __shfl_xor_sync(0xffffffffu, kss, off);
+      }}
+      float qs = rsqrtf(qss + 1e-6f) * 0.08838834764831845f;
+      float ks = rsqrtf(kss + 1e-6f);
+      qv.x *= qs; qv.y *= qs; qv.z *= qs; qv.w *= qs;
+      kv.x *= ks; kv.y *= ks; kv.z *= ks; kv.w *= ks;
+      reinterpret_cast<float4*>(q_ptr)[i * 32 + lane] = qv;
+      reinterpret_cast<float4*>(k_ptr)[i * 32 + lane] = kv;
+      if (lane == 0) {{
+        float bv = b_raw[bt_idx * BA_STRIDE + B_OFF + hv];
+        float av = a_raw[bt_idx * BA_STRIDE + A_OFF + hv];
+        sh_beta[i] = 1.0f / (1.0f + expf(-bv));
+        float xa = av + dt_b_val;
+        float sp = (xa > 20.0f) ? xa : log1pf(expf(xa));
+        sh_G[i] = neg_a_val * sp;
+      }}
+    }} else {{
+      reinterpret_cast<float4*>(q_ptr)[i * 32 + lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+      reinterpret_cast<float4*>(k_ptr)[i * 32 + lane] = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (lane == 0) {{
+        sh_beta[i] = 0.0f;
+        sh_G[i] = 0.0f;
+      }}
+    }}
+  }}
+  __syncthreads();
+
+  if (tid == 0) {{
+    float acc_g = 0.0f;
+    for (int i = 0; i < 64; ++i) {{
+      acc_g += sh_G[i];
+      sh_G[i] = acc_g;
+    }}
+    g_last_buf[(unsigned long long)bh * N_CHUNKS + chunk_id] = acc_g;
+  }}
+  __syncthreads();
+
+  // Step B: 計算 K @ K^T -> sh_T（嚴格下三角 L）與 Q @ K^T -> m_attn_buf（下三角）
+  float acc_kk[8][4];
+  float acc_qk[8][4];
+  #pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {{
+    acc_kk[ni][0] = acc_kk[ni][1] = acc_kk[ni][2] = acc_kk[ni][3] = 0.0f;
+    acc_qk[ni][0] = acc_qk[ni][1] = acc_qk[ni][2] = acc_qk[ni][3] = 0.0f;
+  }}
+
+  int wr0 = warp * 16;
+  for (int ks = 0; ks < 128; ks += 32) {{
+    for (int q = tid; q < 512; q += 128) {{
+      int r = q >> 3;
+      int c4 = (q & 7) * 4;
+      float4 kv = *reinterpret_cast<const float4*>(k_ptr + r * 128 + ks + c4);
+      *reinterpret_cast<float4*>(&sh_buf[r][c4]) = kv;
+    }}
+    __syncthreads();
+    #pragma unroll
+    for (int k8 = 0; k8 < 32; k8 += 8) {{
+      unsigned int ka0 = f32_to_tf32(sh_buf[wr0 + gq][k8 + lt]);
+      unsigned int ka1 = f32_to_tf32(sh_buf[wr0 + gq + 8][k8 + lt]);
+      unsigned int ka2 = f32_to_tf32(sh_buf[wr0 + gq][k8 + 4 + lt]);
+      unsigned int ka3 = f32_to_tf32(sh_buf[wr0 + gq + 8][k8 + 4 + lt]);
+
+      unsigned int qa0 = f32_to_tf32(q_ptr[(wr0 + gq) * 128 + ks + k8 + lt]);
+      unsigned int qa1 = f32_to_tf32(q_ptr[(wr0 + gq + 8) * 128 + ks + k8 + lt]);
+      unsigned int qa2 = f32_to_tf32(q_ptr[(wr0 + gq) * 128 + ks + k8 + 4 + lt]);
+      unsigned int qa3 = f32_to_tf32(q_ptr[(wr0 + gq + 8) * 128 + ks + k8 + 4 + lt]);
+
+      #pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {{
+        unsigned int b0 = f32_to_tf32(sh_buf[ni * 8 + gq][k8 + lt]);
+        unsigned int b1 = f32_to_tf32(sh_buf[ni * 8 + gq][k8 + 4 + lt]);
+        tc_mma_m16n8k8_tf32(acc_kk[ni], ka0, ka1, ka2, ka3, b0, b1);
+        tc_mma_m16n8k8_tf32(acc_qk[ni], qa0, qa1, qa2, qa3, b0, b1);
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  int r0 = wr0 + gq;
+  int r1 = r0 + 8;
+  float gr0 = sh_G[r0], gr1 = sh_G[r1];
+  float br0 = sh_beta[r0], br1 = sh_beta[r1];
+  #pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {{
+    int c0 = ni * 8 + 2 * lt;
+    int c1 = c0 + 1;
+    float gc0 = sh_G[c0], gc1 = sh_G[c1];
+    float d00 = (r0 >= c0) ? expf(gr0 - gc0) : 0.0f;
+    float d01 = (r0 >= c1) ? expf(gr0 - gc1) : 0.0f;
+    float d10 = (r1 >= c0) ? expf(gr1 - gc0) : 0.0f;
+    float d11 = (r1 >= c1) ? expf(gr1 - gc1) : 0.0f;
+
+    sh_T[r0][c0] = (r0 > c0) ? (br0 * d00 * acc_kk[ni][0]) : ((r0 == c0) ? 1.0f : 0.0f);
+    sh_T[r0][c1] = (r0 > c1) ? (br0 * d01 * acc_kk[ni][1]) : ((r0 == c1) ? 1.0f : 0.0f);
+    sh_T[r1][c0] = (r1 > c0) ? (br1 * d10 * acc_kk[ni][2]) : ((r1 == c0) ? 1.0f : 0.0f);
+    sh_T[r1][c1] = (r1 > c1) ? (br1 * d11 * acc_kk[ni][3]) : ((r1 == c1) ? 1.0f : 0.0f);
+
+    m_ptr[r0 * 64 + c0] = (r0 >= c0) ? (d00 * acc_qk[ni][0]) : 0.0f;
+    m_ptr[r0 * 64 + c1] = (r0 >= c1) ? (d01 * acc_qk[ni][1]) : 0.0f;
+    m_ptr[r1 * 64 + c0] = (r1 >= c0) ? (d10 * acc_qk[ni][2]) : 0.0f;
+    m_ptr[r1 * 64 + c1] = (r1 >= c1) ? (d11 * acc_qk[ni][3]) : 0.0f;
+  }}
+  __syncthreads();
+
+  // Step C: 精確 FP32 原地求逆 T = (I + L)^(-1)
+  for (int i = 1; i < 64; ++i) {{
+    if (tid < 64) sh_lrow[tid] = sh_T[i][tid];
+    __syncthreads();
+    if (tid < i) {{
+      float s = 0.0f;
+      for (int m = tid; m < i; ++m) s = fmaf(sh_lrow[m], sh_T[m][tid], s);
+      sh_T[i][tid] = -s;
+    }}
+    __syncthreads();
+  }}
+
+  // Step D: 分 4 個 32 維 slab 產生 W, U_pre, K_g, Q_g
+  float g_last = sh_G[63];
+  for (int ks = 0; ks < 128; ks += 32) {{
+    // 1) 讀 K_norm -> 寫最終 K_g 並準備 beta * exp(G) * K_norm -> W = T @ slab
+    for (int q = tid; q < 512; q += 128) {{
+      int r = q >> 3;
+      int c4 = (q & 7) * 4;
+      float4 kv = *reinterpret_cast<const float4*>(k_ptr + r * 128 + ks + c4);
+      float eg_k = expf(g_last - sh_G[r]);
+      *reinterpret_cast<float4*>(k_ptr + r * 128 + ks + c4) = make_float4(kv.x * eg_k, kv.y * eg_k, kv.z * eg_k, kv.w * eg_k);
+      float sc_w = sh_beta[r] * expf(sh_G[r]);
+      *reinterpret_cast<float4*>(&sh_buf[r][c4]) = make_float4(kv.x * sc_w, kv.y * sc_w, kv.z * sc_w, kv.w * sc_w);
+    }}
+    __syncthreads();
+    float w_acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) w_acc[ni][0] = w_acc[ni][1] = w_acc[ni][2] = w_acc[ni][3] = 0.0f;
+    for (int k8 = 0; k8 < 64; k8 += 8) {{
+      unsigned int a0 = f32_to_tf32(sh_T[r0][k8 + lt]);
+      unsigned int a1 = f32_to_tf32(sh_T[r1][k8 + lt]);
+      unsigned int a2 = f32_to_tf32(sh_T[r0][k8 + 4 + lt]);
+      unsigned int a3 = f32_to_tf32(sh_T[r1][k8 + 4 + lt]);
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {{
+        unsigned int b0 = f32_to_tf32(sh_buf[k8 + lt][ni * 8 + gq]);
+        unsigned int b1 = f32_to_tf32(sh_buf[k8 + 4 + lt][ni * 8 + gq]);
+        tc_mma_m16n8k8_tf32(w_acc[ni], a0, a1, a2, a3, b0, b1);
+      }}
+    }}
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {{
+      int c0 = ks + ni * 8 + 2 * lt;
+      *reinterpret_cast<float2*>(w_ptr + r0 * 128 + c0) = make_float2(w_acc[ni][0], w_acc[ni][1]);
+      *reinterpret_cast<float2*>(w_ptr + r1 * 128 + c0) = make_float2(w_acc[ni][2], w_acc[ni][3]);
+    }}
+    __syncthreads();
+
+    // 2) 讀 V * beta -> U_pre = T @ slab；同時原地縮放 Q_g = exp(G) * Q_norm
+    for (int q = tid; q < 512; q += 128) {{
+      int r = q >> 3;
+      int c4 = (q & 7) * 4;
+      int t_g = t_base + r;
+      float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (t_g < n_tok) {{
+        unsigned long long bt_idx = (unsigned long long)b * T + t_g;
+        vv = *reinterpret_cast<const float4*>(conv_out + bt_idx * CONV_DIM + (H_K * 256) + hv * 128 + ks + c4);
+        float bv = sh_beta[r];
+        vv.x *= bv; vv.y *= bv; vv.z *= bv; vv.w *= bv;
+      }}
+      *reinterpret_cast<float4*>(&sh_buf[r][c4]) = vv;
+      float4 qv = *reinterpret_cast<const float4*>(q_ptr + r * 128 + ks + c4);
+      float eq = expf(sh_G[r]);
+      *reinterpret_cast<float4*>(q_ptr + r * 128 + ks + c4) = make_float4(qv.x * eq, qv.y * eq, qv.z * eq, qv.w * eq);
+    }}
+    __syncthreads();
+    float u_acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) u_acc[ni][0] = u_acc[ni][1] = u_acc[ni][2] = u_acc[ni][3] = 0.0f;
+    for (int k8 = 0; k8 < 64; k8 += 8) {{
+      unsigned int a0 = f32_to_tf32(sh_T[r0][k8 + lt]);
+      unsigned int a1 = f32_to_tf32(sh_T[r1][k8 + lt]);
+      unsigned int a2 = f32_to_tf32(sh_T[r0][k8 + 4 + lt]);
+      unsigned int a3 = f32_to_tf32(sh_T[r1][k8 + 4 + lt]);
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {{
+        unsigned int b0 = f32_to_tf32(sh_buf[k8 + lt][ni * 8 + gq]);
+        unsigned int b1 = f32_to_tf32(sh_buf[k8 + 4 + lt][ni * 8 + gq]);
+        tc_mma_m16n8k8_tf32(u_acc[ni], a0, a1, a2, a3, b0, b1);
+      }}
+    }}
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {{
+      int c0 = ks + ni * 8 + 2 * lt;
+      *reinterpret_cast<float2*>(u_ptr + r0 * 128 + c0) = make_float2(u_acc[ni][0], u_acc[ni][1]);
+      *reinterpret_cast<float2*>(u_ptr + r1 * 128 + c0) = make_float2(u_acc[ni][2], u_acc[ni][3]);
+    }}
+    __syncthreads();
+  }}
+}}
+"""
+
+
+_GDN_CHUNK_STATE_TF32_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state,
+    const float* __restrict__ w_buf,
+    const float* __restrict__ u_pre_buf,
+    const float* __restrict__ q_g_buf,
+    const float* __restrict__ k_g_buf,
+    const float* __restrict__ m_attn_buf,
+    const float* __restrict__ g_last_buf,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T = {T};
+  constexpr int N_CHUNKS = T / 64;
+  constexpr int H_V = {H_V};
+
+  int bh = blockIdx.x;
+  int b = bh / H_V;
+  int hv = bh - b * H_V;
+  int vc0 = blockIdx.y * 32;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  bool is_reset = (pos_buf[0] == 0);
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+  int n_active_chunks = (n_tok + 63) / 64;
+
+  __shared__ float sh_s[32][132];   // 16.9 KiB：精確 FP32 狀態切片 [vc0..vc0+31, 0..127]
+  __shared__ float sh_x[64][36];    // 9.2 KiB
+  __shared__ float sh_u[64][36];    // 9.2 KiB
+
+  unsigned long long st_base = ((unsigned long long)bh * 128ULL + vc0) * 128ULL;
+  for (int q = tid; q < 1024; q += 128) {{
+    int r = q >> 5;
+    int c4 = (q & 31) * 4;
+    float4 sv = is_reset ? make_float4(0.f, 0.f, 0.f, 0.f)
+                         : *reinterpret_cast<const float4*>(state + st_base + r * 128 + c4);
+    *reinterpret_cast<float4*>(&sh_s[r][c4]) = sv;
+  }}
+  __syncthreads();
+
+  int wr0 = warp * 16;
+  int r0 = wr0 + gq;
+  int r1 = r0 + 8;
+
+  for (int c = 0; c < n_active_chunks; ++c) {{
+    int t_base = c * 64;
+    unsigned long long c_off = ((unsigned long long)bh * T + t_base) * 128ULL;
+    const float* w_c = w_buf + c_off;
+    const float* u_c = u_pre_buf + c_off;
+    const float* q_c = q_g_buf + c_off;
+    const float* k_c = k_g_buf + c_off;
+    const float* m_c = m_attn_buf + ((unsigned long long)bh * N_CHUNKS + c) * 4096ULL;
+
+    // 1. sh_u = U_pre - W @ sh_s^T
+    for (int q = tid; q < 512; q += 128) {{
+      int r = q >> 3;
+      int c4 = (q & 7) * 4;
+      *reinterpret_cast<float4*>(&sh_u[r][c4]) = *reinterpret_cast<const float4*>(u_c + r * 128 + vc0 + c4);
+    }}
+    float acc[4][4];
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
+
+    for (int ks = 0; ks < 128; ks += 32) {{
+      for (int q = tid; q < 512; q += 128) {{
+        int r = q >> 3;
+        int c4 = (q & 7) * 4;
+        *reinterpret_cast<float4*>(&sh_x[r][c4]) = *reinterpret_cast<const float4*>(w_c + r * 128 + ks + c4);
+      }}
+      __syncthreads();
+      #pragma unroll
+      for (int k8 = 0; k8 < 32; k8 += 8) {{
+        unsigned int a0 = f32_to_tf32(sh_x[r0][k8 + lt]);
+        unsigned int a1 = f32_to_tf32(sh_x[r1][k8 + lt]);
+        unsigned int a2 = f32_to_tf32(sh_x[r0][k8 + 4 + lt]);
+        unsigned int a3 = f32_to_tf32(sh_x[r1][k8 + 4 + lt]);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {{
+          unsigned int b0 = f32_to_tf32(sh_s[ni * 8 + gq][ks + k8 + lt]);
+          unsigned int b1 = f32_to_tf32(sh_s[ni * 8 + gq][ks + k8 + 4 + lt]);
+          tc_mma_m16n8k8_tf32(acc[ni], a0, a1, a2, a3, b0, b1);
+        }}
+      }}
+      __syncthreads();
+    }}
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {{
+      int c0 = ni * 8 + 2 * lt;
+      sh_u[r0][c0]     -= acc[ni][0];
+      sh_u[r0][c0 + 1] -= acc[ni][1];
+      sh_u[r1][c0]     -= acc[ni][2];
+      sh_u[r1][c0 + 1] -= acc[ni][3];
+    }}
+    __syncthreads();
+
+    // 2. O_chunk = Q_g @ sh_s^T + M_attn @ sh_u
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
+    for (int ks = 0; ks < 128; ks += 32) {{
+      for (int q = tid; q < 512; q += 128) {{
+        int r = q >> 3;
+        int c4 = (q & 7) * 4;
+        *reinterpret_cast<float4*>(&sh_x[r][c4]) = *reinterpret_cast<const float4*>(q_c + r * 128 + ks + c4);
+      }}
+      __syncthreads();
+      #pragma unroll
+      for (int k8 = 0; k8 < 32; k8 += 8) {{
+        unsigned int a0 = f32_to_tf32(sh_x[r0][k8 + lt]);
+        unsigned int a1 = f32_to_tf32(sh_x[r1][k8 + lt]);
+        unsigned int a2 = f32_to_tf32(sh_x[r0][k8 + 4 + lt]);
+        unsigned int a3 = f32_to_tf32(sh_x[r1][k8 + 4 + lt]);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {{
+          unsigned int b0 = f32_to_tf32(sh_s[ni * 8 + gq][ks + k8 + lt]);
+          unsigned int b1 = f32_to_tf32(sh_s[ni * 8 + gq][ks + k8 + 4 + lt]);
+          tc_mma_m16n8k8_tf32(acc[ni], a0, a1, a2, a3, b0, b1);
+        }}
+      }}
+      __syncthreads();
+    }}
+    for (int ms = 0; ms < 64; ms += 32) {{
+      for (int q = tid; q < 512; q += 128) {{
+        int r = q >> 3;
+        int c4 = (q & 7) * 4;
+        *reinterpret_cast<float4*>(&sh_x[r][c4]) = *reinterpret_cast<const float4*>(m_c + r * 64 + ms + c4);
+      }}
+      __syncthreads();
+      #pragma unroll
+      for (int k8 = 0; k8 < 32; k8 += 8) {{
+        unsigned int a0 = f32_to_tf32(sh_x[r0][k8 + lt]);
+        unsigned int a1 = f32_to_tf32(sh_x[r1][k8 + lt]);
+        unsigned int a2 = f32_to_tf32(sh_x[r0][k8 + 4 + lt]);
+        unsigned int a3 = f32_to_tf32(sh_x[r1][k8 + 4 + lt]);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {{
+          unsigned int b0 = f32_to_tf32(sh_u[ms + k8 + lt][ni * 8 + gq]);
+          unsigned int b1 = f32_to_tf32(sh_u[ms + k8 + 4 + lt][ni * 8 + gq]);
+          tc_mma_m16n8k8_tf32(acc[ni], a0, a1, a2, a3, b0, b1);
+        }}
+      }}
+      __syncthreads();
+    }}
+    int tg0 = t_base + r0;
+    int tg1 = t_base + r1;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {{
+      int c0 = vc0 + ni * 8 + 2 * lt;
+      if (tg0 < n_tok) {{
+        unsigned long long o0 = (((unsigned long long)b * T + tg0) * H_V + hv) * 128ULL + c0;
+        *reinterpret_cast<float2*>(out + o0) = make_float2(acc[ni][0], acc[ni][1]);
+      }}
+      if (tg1 < n_tok) {{
+        unsigned long long o1 = (((unsigned long long)b * T + tg1) * H_V + hv) * 128ULL + c0;
+        *reinterpret_cast<float2*>(out + o1) = make_float2(acc[ni][2], acc[ni][3]);
+      }}
+    }}
+
+    // 3. 精確 FP32 狀態更新：sh_s = exp(G_last) * sh_s + sh_u^T @ K_g
+    float decay = expf(g_last_buf[(unsigned long long)bh * N_CHUNKS + c]);
+    int mv = warp >> 1;  // 0..1 (16 rows of vc)
+    int nk = warp & 1;   // 0..1 (16 cols of kd = 2 tiles of 8)
+    for (int ks = 0; ks < 128; ks += 32) {{
+      for (int q = tid; q < 512; q += 128) {{
+        int r = q >> 3;
+        int c4 = (q & 7) * 4;
+        *reinterpret_cast<float4*>(&sh_x[r][c4]) = *reinterpret_cast<const float4*>(k_c + r * 128 + ks + c4);
+      }}
+      __syncthreads();
+      float su[2][4];
+      su[0][0] = su[0][1] = su[0][2] = su[0][3] = 0.0f;
+      su[1][0] = su[1][1] = su[1][2] = su[1][3] = 0.0f;
+      for (int k8 = 0; k8 < 64; k8 += 8) {{
+        unsigned int a0 = f32_to_tf32(sh_u[k8 + lt][mv * 16 + gq]);
+        unsigned int a1 = f32_to_tf32(sh_u[k8 + lt][mv * 16 + gq + 8]);
+        unsigned int a2 = f32_to_tf32(sh_u[k8 + 4 + lt][mv * 16 + gq]);
+        unsigned int a3 = f32_to_tf32(sh_u[k8 + 4 + lt][mv * 16 + gq + 8]);
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {{
+          unsigned int b0 = f32_to_tf32(sh_x[k8 + lt][nk * 16 + ni * 8 + gq]);
+          unsigned int b1 = f32_to_tf32(sh_x[k8 + 4 + lt][nk * 16 + ni * 8 + gq]);
+          tc_mma_m16n8k8_tf32(su[ni], a0, a1, a2, a3, b0, b1);
+        }}
+      }}
+      int vr0 = mv * 16 + gq;
+      int vr1 = vr0 + 8;
+      #pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {{
+        int kc0 = ks + nk * 16 + ni * 8 + 2 * lt;
+        sh_s[vr0][kc0]     = fmaf(decay, sh_s[vr0][kc0],     su[ni][0]);
+        sh_s[vr0][kc0 + 1] = fmaf(decay, sh_s[vr0][kc0 + 1], su[ni][1]);
+        sh_s[vr1][kc0]     = fmaf(decay, sh_s[vr1][kc0],     su[ni][2]);
+        sh_s[vr1][kc0 + 1] = fmaf(decay, sh_s[vr1][kc0 + 1], su[ni][3]);
+      }}
+      __syncthreads();
+    }}
+  }}
+
+  for (int q = tid; q < 1024; q += 128) {{
+    int r = q >> 5;
+    int c4 = (q & 31) * 4;
+    *reinterpret_cast<float4*>(state + st_base + r * 128 + c4) = *reinterpret_cast<const float4*>(&sh_s[r][c4]);
+  }}
+}}
+"""
+
+
+_RMSNORM_GATED_SIGMOID_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ core,
+    const float* __restrict__ z,
+    const float* __restrict__ norm_w{pb_param}) {{
+  constexpr int H_V = {H_V};
+  constexpr int Z_STRIDE4 = {z_stride4};
+  constexpr int Z_OFF4 = {z_off4};
+  constexpr float INV_128 = 1.0f / 128.0f;
+  constexpr float EPS = {eps}f;
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int hv = blockIdx.x * 4 + warp_id;
+  int r = blockIdx.y;
+  if (hv >= H_V) return;
+  {pb_guard}
+
+  unsigned long long base4 = ((unsigned long long)r * H_V + hv) * 32 + lane;
+  unsigned long long z_idx4 = (unsigned long long)r * Z_STRIDE4 + Z_OFF4 + (unsigned long long)hv * 32 + lane;
+  float4 cv = reinterpret_cast<const float4*>(core)[base4];
+  float4 zv = reinterpret_cast<const float4*>(z)[z_idx4];
+  float4 wv = reinterpret_cast<const float4*>(norm_w)[lane];
+
+  float ss = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  float inv = rsqrtf(ss * INV_128 + EPS);
+
+  float4 ov;
+  ov.x = cv.x * inv * wv.x * (1.0f / (1.0f + expf(-zv.x)));
+  ov.y = cv.y * inv * wv.y * (1.0f / (1.0f + expf(-zv.y)));
+  ov.z = cv.z * inv * wv.z * (1.0f / (1.0f + expf(-zv.z)));
+  ov.w = cv.w * inv * wv.w * (1.0f / (1.0f + expf(-zv.w)));
+  reinterpret_cast<float4*>(out)[base4] = ov;
+}}
+"""
+
+
+_CAUSAL_CONV1D_SILU_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state_out,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ state_in) {{
+  constexpr int B = {B};
+  constexpr int T = {T};
+  constexpr int C = {C};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int S_LEN = (K - 1) * D;
+  constexpr int RESET = {reset};
+
+  int c = blockIdx.x * 256 + threadIdx.x;
+  int b = blockIdx.y;
+  if (c >= C || b >= B) return;
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  float hist[S_LEN];
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    hist[i] = RESET ? 0.0f : state_in[((unsigned long long)b * S_LEN + i) * C + c];
+  }}
+
+  for (int t = 0; t < T; ++t) {{
+    float cur = x[((unsigned long long)b * T + t) * C + c];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      acc = fmaf(w[j], hist[j * D], acc);
+    }}
+    float y = acc / (1.0f + expf(-acc));
+    out[((unsigned long long)b * T + t) * C + c] = y;
+    #pragma unroll
+    for (int i = 0; i < S_LEN - 1; ++i) hist[i] = hist[i + 1];
+    hist[S_LEN - 1] = cur;
+  }}
+
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    state_out[((unsigned long long)b * S_LEN + i) * C + c] = hist[i];
+  }}
+}}
+"""
+
+
+_CAUSAL_CONV1D_SILU_INPLACE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int* __restrict__ pos_buf) {{
+  constexpr int B = {B};
+  constexpr int T = {T};
+  constexpr int C = {C};
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int S_LEN = (K - 1) * D;
+
+  int c = blockIdx.x * 256 + threadIdx.x;
+  int b = blockIdx.y;
+  if (c >= C || b >= B) return;
+
+  bool is_reset = (pos_buf[0] == 0);
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  float hist[S_LEN];
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    hist[i] = is_reset ? 0.0f : state[((unsigned long long)b * S_LEN + i) * C + c];
+  }}
+
+  for (int t = 0; t < n_tok; ++t) {{
+    float cur = x[((unsigned long long)b * T + t) * X_STRIDE + c];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      acc = fmaf(w[j], hist[j * D], acc);
+    }}
+    float y = acc / (1.0f + expf(-acc));
+    out[((unsigned long long)b * T + t) * C + c] = y;
+    #pragma unroll
+    for (int i = 0; i < S_LEN - 1; ++i) hist[i] = hist[i + 1];
+    hist[S_LEN - 1] = cur;
+  }}
+
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    state[((unsigned long long)b * S_LEN + i) * C + c] = hist[i];
+  }}
+}}
+"""
+
+
+_QSA_PREP_CACHE_FUSED_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    float* __restrict__ iq_out,
+    __half* __restrict__ kv_k_cache,
+    __half* __restrict__ kv_v_cache,
+    __half* __restrict__ idx_k_ring,
+    const float* __restrict__ qkvi,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ idx_q_norm,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T = {T};
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int HD = {HD};
+  constexpr int ROPE_DIM = {ROPE_DIM};
+  constexpr int ROPE_HALF = ROPE_DIM / 2;
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int RING_SIZE = {RING_SIZE};
+  constexpr int QG_DIM = H_Q * 2 * HD;
+  constexpr int KV_DIM = H_KV * HD;
+  constexpr int IDX_DIM = (IDX_H + 1) * IDX_HD;
+  constexpr int TOTAL_DIM = QG_DIM + 2 * KV_DIM + IDX_DIM;
+  constexpr int THREADS = {threads};
+  constexpr int HD_WARPS = HD / 32;
+  constexpr float EPS = {eps}f;
+
+  int bid = blockIdx.x;
+  int bt = blockIdx.y;
+  int b = bt / T;
+  int t = bt - b * T;
+  if (t >= pos_buf[1]) return;
+  int pos = pos_buf[0] + t;
+  int d = threadIdx.x;
+  int warp = d >> 5;
+  int lane = d & 31;
+
+  const float* row = qkvi + (unsigned long long)bt * TOTAL_DIM;
+  __shared__ float sh_v[THREADS];
+  __shared__ float sh_ss[8];
+
+  if (bid < H_Q) {{
+    int h = bid;
+    if (d < HD) {{
+      float qv = row[h * (2 * HD) + d];
+      float gv = row[h * (2 * HD) + HD + d];
+      gate_out[((unsigned long long)bt * H_Q + h) * HD + d] = gv;
+      float ss = qv * qv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = qv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * q_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        out_v = out_v * rope_cos[(unsigned long long)pos * ROPE_DIM + d]
+              + rot * rope_sin[(unsigned long long)pos * ROPE_DIM + d];
+      }}
+      q_out[((unsigned long long)bt * H_Q + h) * HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV) {{
+    int hkv = bid - H_Q;
+    if (d < HD) {{
+      unsigned long long dst_off = (((unsigned long long)b * H_KV + hkv) * MAX_CTX + pos) * HD + d;
+      kv_v_cache[dst_off] = __float2half(row[QG_DIM + KV_DIM + hkv * HD + d]);
+      float kv = row[QG_DIM + hkv * HD + d];
+      float ss = kv * kv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = kv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * k_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        out_v = out_v * rope_cos[(unsigned long long)pos * ROPE_DIM + d]
+              + rot * rope_sin[(unsigned long long)pos * ROPE_DIM + d];
+      }}
+      unsigned long long dst_off = (((unsigned long long)b * H_KV + hkv) * MAX_CTX + pos) * HD + d;
+      kv_k_cache[dst_off] = __float2half(out_v);
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV + IDX_H) {{
+    int ih = bid - H_Q - H_KV;
+    constexpr int IDX_WARPS = IDX_HD / 32;
+    if (d < IDX_HD) {{
+      float iv = row[QG_DIM + 2 * KV_DIM + ih * IDX_HD + d];
+      float ss = iv * iv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = iv;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < IDX_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(IDX_HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < IDX_HD) sh_v[d] = sh_v[d] * sh_ss[0] * idx_q_norm[d];
+    __syncthreads();
+    if (d < IDX_HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        out_v = out_v * rope_cos[(unsigned long long)pos * ROPE_DIM + d]
+              + rot * rope_sin[(unsigned long long)pos * ROPE_DIM + d];
+      }}
+      iq_out[((unsigned long long)bt * IDX_H + ih) * IDX_HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (d < IDX_HD) {{
+    float ikv = row[QG_DIM + 2 * KV_DIM + IDX_H * IDX_HD + d];
+    int ring_pos = pos % RING_SIZE;
+    idx_k_ring[((unsigned long long)b * RING_SIZE + ring_pos) * IDX_HD + d] = __float2half(ikv);
+  }}
+}}
+"""
+
+
+_QSA_UPDATE_IDX_BLKS_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({IDX_HD}) {name}(
+    __half* __restrict__ idx_k_blk_cache,
+    const __half* __restrict__ idx_k_ring,
+    const float* __restrict__ idx_k_norm,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T = {T};
+  constexpr int CR = {CR};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int ROPE_DIM = {ROPE_DIM};
+  constexpr int ROPE_HALF = ROPE_DIM / 2;
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int RING_SIZE = {RING_SIZE};
+  constexpr int WARPS = IDX_HD / 32;
+  constexpr float EPS = {eps}f;
+
+  int start_pos = pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+  int end_pos = start_pos + n_tok;
+  int first_blk = start_pos / CR;
+  int last_blk = (end_pos / CR) - 1;
+  int blk = first_blk + blockIdx.x;
+  if (blk > last_blk) return;
+
+  int b = blockIdx.y;
+  int d = threadIdx.x;
+  int warp = d >> 5;
+  int lane = d & 31;
+
+  float avg = 0.0f;
+  #pragma unroll
+  for (int j = 0; j < CR; ++j) {{
+    int rp = (blk * CR + j) % RING_SIZE;
+    avg += __half2float(idx_k_ring[((unsigned long long)b * RING_SIZE + rp) * IDX_HD + d]);
+  }}
+  avg *= (1.0f / float(CR));
+
+  __shared__ float sh_v[IDX_HD];
+  __shared__ float sh_ss[8];
+  float ss = avg * avg;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) sh_ss[warp] = ss;
+  sh_v[d] = avg;
+  __syncthreads();
+  if (warp == 0) {{
+    float v = (lane < WARPS) ? sh_ss[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(IDX_HD)) + EPS);
+  }}
+  __syncthreads();
+  sh_v[d] = sh_v[d] * sh_ss[0] * idx_k_norm[d];
+  __syncthreads();
+
+  float out_v = sh_v[d];
+  if (d < ROPE_DIM) {{
+    int pos = blk * CR;
+    float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+    out_v = out_v * rope_cos[(unsigned long long)pos * ROPE_DIM + d]
+          + rot * rope_sin[(unsigned long long)pos * ROPE_DIM + d];
+  }}
+  idx_k_blk_cache[((unsigned long long)b * MAX_BLKS + blk) * IDX_HD + d] = __float2half(out_v);
+}}
+"""
+
+
+_QSA_IDX_SCORE_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ idx_scores,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int BT = {BT};
+  constexpr int DPL = IDX_HD / 32;
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int t_base = blockIdx.y * BT;
+  int n_tok = pos_buf[1];
+  if (t_base >= n_tok) return;
+  int n_act = n_tok - t_base;
+  if (n_act > BT) n_act = BT;
+  int max_end = pos_buf[0] + t_base + n_act;
+  if (max_end <= BUDGET) return;
+  int max_n_blocks = max_end / CR;
+
+  int warp = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int blk = blockIdx.x * 4 + warp;
+  if (blk >= max_n_blocks) return;
+
+  const __half* kb = idx_k_blk_cache + (unsigned long long)blk * IDX_HD;
+#if {IS_DPL4}
+  uint2 k_pack = reinterpret_cast<const uint2*>(kb)[lane];
+  float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.x));
+  float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.y));
+  float k0 = kf0.x, k1 = kf0.y, k2 = kf1.x, k3 = kf1.y;
+#else
+  float k_reg[DPL];
+  #pragma unroll
+  for (int j = 0; j < DPL; ++j) k_reg[j] = __half2float(kb[lane + j * 32]);
+#endif
+
+  for (int dt = 0; dt < n_act; ++dt) {{
+    int t = t_base + dt;
+    int end_pos = pos_buf[0] + t + 1;
+    if (end_pos <= BUDGET || blk >= (end_pos / CR)) continue;
+    const float* iq_t = iq + (unsigned long long)t * IDX_H * IDX_HD;
+    float total = 0.0f;
+    #pragma unroll
+    for (int ih = 0; ih < IDX_H; ++ih) {{
+      const float* qh = iq_t + (unsigned long long)ih * IDX_HD;
+#if {IS_DPL4}
+      float4 qv = reinterpret_cast<const float4*>(qh)[lane];
+      float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+#else
+      float dot = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < DPL; ++j) dot = fmaf(qh[lane + j * 32], k_reg[j], dot);
+#endif
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+      if (lane == 0) total += fmaxf(0.0f, dot) * INV_SQRT;
+    }}
+    if (lane == 0) idx_scores[(unsigned long long)t * MAX_BLKS + blk] = total;
+  }}
+}}
+"""
+
+
+_QSA_IDX_SCORE_TC_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ idx_scores,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = 128;
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_SUB_OFF = {T_SUB_OFF};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int t_local_base = blockIdx.y * 64;
+  int t_base = T_SUB_OFF + t_local_base;
+  int n_tok = pos_buf[1];
+  if (t_base >= n_tok) return;
+  int n_act = n_tok - t_base;
+  if (n_act > 64) n_act = 64;
+  int max_end = pos_buf[0] + t_base + n_act;
+  if (max_end <= BUDGET) return;
+  int max_n_blocks = max_end / CR;
+
+  int blk_base = blockIdx.x * 64;
+  if (blk_base >= max_n_blocks) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 2;  // 0..1 (32 toks/warp = 2 tiles of 16)
+  int wn = warp & 3;   // 0..3 (16 blks/warp = 2 tiles of 8)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  __shared__ __align__(16) __half sh_k[64][136];  // 17.4 KiB
+  __shared__ __align__(16) __half sh_q[64][136];  // 17.4 KiB
+
+  // 一次載入 64 個 block 的 FP16 Key（零型別轉換）
+  for (int q = tid; q < 1024; q += 256) {{
+    int br = q >> 4;        // 0..63
+    int kc8 = (q & 15) * 8; // 0, 8, ..., 120
+    int blk = blk_base + br;
+    uint4 kv = (blk < max_n_blocks)
+      ? *reinterpret_cast<const uint4*>(idx_k_blk_cache + (unsigned long long)blk * IDX_HD + kc8)
+      : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sh_k[br][kc8]) = kv;
+  }}
+
+  float total[2][2][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+      total[mi][ni][0] = total[mi][ni][1] = total[mi][ni][2] = total[mi][ni][3] = 0.0f;
+
+  for (int ih = 0; ih < IDX_H; ++ih) {{
+    for (int q = tid; q < 2048; q += 256) {{
+      int tr = q >> 5;       // 0..63
+      int kc4 = (q & 31) * 4;
+      int t = t_base + tr;
+      if (t < n_tok) {{
+        float4 qv = *reinterpret_cast<const float4*>(iq + ((unsigned long long)t * IDX_H + ih) * IDX_HD + kc4);
+        __half2* dst = reinterpret_cast<__half2*>(&sh_q[tr][kc4]);
+        dst[0] = __floats2half2_rn(qv.x, qv.y);
+        dst[1] = __floats2half2_rn(qv.z, qv.w);
+      }} else {{
+        *reinterpret_cast<uint2*>(&sh_q[tr][kc4]) = make_uint2(0u, 0u);
+      }}
+    }}
+    __syncthreads();
+
+    float dot[2][2][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 2; ++ni)
+        dot[mi][ni][0] = dot[mi][ni][1] = dot[mi][ni][2] = dot[mi][ni][3] = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < 128; k += 16) {{
+      unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+      int r0 = wm * 32 + gq;
+      int r1 = r0 + 16;
+      const unsigned int* q0a = reinterpret_cast<const unsigned int*>(&sh_q[r0][k]);
+      const unsigned int* q0b = reinterpret_cast<const unsigned int*>(&sh_q[r0 + 8][k]);
+      a0_0 = q0a[lt]; a1_0 = q0b[lt]; a2_0 = q0a[4 + lt]; a3_0 = q0b[4 + lt];
+      const unsigned int* q1a = reinterpret_cast<const unsigned int*>(&sh_q[r1][k]);
+      const unsigned int* q1b = reinterpret_cast<const unsigned int*>(&sh_q[r1 + 8][k]);
+      a0_1 = q1a[lt]; a1_1 = q1b[lt]; a2_1 = q1a[4 + lt]; a3_1 = q1b[4 + lt];
+      #pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {{
+        const unsigned int* kb = reinterpret_cast<const unsigned int*>(&sh_k[wn * 16 + ni * 8 + gq][k]);
+        unsigned int b0 = kb[lt];
+        unsigned int b1 = kb[4 + lt];
+        tc_mma_m16n8k16_f16(dot[0][ni], a0_0, a1_0, a2_0, a3_0, b0, b1);
+        tc_mma_m16n8k16_f16(dot[1][ni], a0_1, a1_1, a2_1, a3_1, b0, b1);
+      }}
+    }}
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {{
+        total[mi][ni][0] += fmaxf(0.0f, dot[mi][ni][0]) * INV_SQRT;
+        total[mi][ni][1] += fmaxf(0.0f, dot[mi][ni][1]) * INV_SQRT;
+        total[mi][ni][2] += fmaxf(0.0f, dot[mi][ni][2]) * INV_SQRT;
+        total[mi][ni][3] += fmaxf(0.0f, dot[mi][ni][3]) * INV_SQRT;
+      }}
+    __syncthreads();
+  }}
+
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {{
+    int tl0 = t_local_base + wm * 32 + mi * 16 + gq;
+    int tl1 = tl0 + 8;
+    int tg0 = T_SUB_OFF + tl0;
+    int tg1 = T_SUB_OFF + tl1;
+    int ep0 = pos_buf[0] + tg0 + 1;
+    int ep1 = pos_buf[0] + tg1 + 1;
+    int nb0 = ep0 / CR;
+    int nb1 = ep1 / CR;
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {{
+      int b0 = blk_base + wn * 16 + ni * 8 + 2 * lt;
+      int b1 = b0 + 1;
+      if (tg0 < n_tok && ep0 > BUDGET) {{
+        if (b0 < nb0) idx_scores[(unsigned long long)tl0 * MAX_BLKS + b0] = total[mi][ni][0];
+        if (b1 < nb0) idx_scores[(unsigned long long)tl0 * MAX_BLKS + b1] = total[mi][ni][1];
+      }}
+      if (tg1 < n_tok && ep1 > BUDGET) {{
+        if (b0 < nb1) idx_scores[(unsigned long long)tl1 * MAX_BLKS + b0] = total[mi][ni][2];
+        if (b1 < nb1) idx_scores[(unsigned long long)tl1 * MAX_BLKS + b1] = total[mi][ni][3];
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_QSA_IDX_RADIX_TOPK_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sel_blocks,
+    int* __restrict__ sel_meta,
+    const float* __restrict__ idx_scores,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_SUB_OFF = {T_SUB_OFF};
+  constexpr int BLOCK_TOPK = BUDGET / CR;
+
+  int t_local = blockIdx.y;
+  int t = T_SUB_OFF + t_local;
+  if (t >= pos_buf[1]) return;
+  int tid = threadIdx.x;
+  int end_pos = pos_buf[0] + t + 1;
+  int* out_sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+  int* out_sm = sel_meta + (unsigned long long)t * 2;
+
+  if (end_pos <= BUDGET) {{
+    if (tid == 0) {{
+      out_sm[0] = -1;
+      out_sm[1] = 0;
+    }}
+    return;
+  }}
+
+  const float* sc_row = idx_scores + (unsigned long long)t_local * MAX_BLKS;
+  int n_blocks = end_pos / CR;
+  int k_pick = (BLOCK_TOPK < n_blocks) ? BLOCK_TOPK : n_blocks;
+  int n4 = n_blocks >> 2;
+  const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+
+  __shared__ unsigned int hist[2048];
+  __shared__ unsigned int sh_prefix;
+  __shared__ int sh_rem;
+  __shared__ int sh_exact;
+  __shared__ unsigned int sh_gt_cnt;
+  __shared__ unsigned int sh_eq_cnt;
+
+  if (tid == 0) {{
+    sh_prefix = 0u;
+    sh_rem = k_pick;
+    sh_exact = 0;
+    sh_gt_cnt = 0u;
+    sh_eq_cnt = 0u;
+  }}
+  __syncthreads();
+
+  // 3-pass (11 + 10 + 10 = 31 non-negative float bits) + exact early-exit
+  const int shifts[3] = {{20, 10, 0}};
+  const int nbins_arr[3] = {{2048, 1024, 1024}};
+  const unsigned int bmasks[3] = {{0x7FFu, 0x3FFu, 0x3FFu}};
+  const unsigned int pmasks[3] = {{0u, 0xFFF00000u, 0xFFFFFC00u}};
+
+  for (int pass = 0; pass < 3; ++pass) {{
+    if (sh_exact) break;
+    unsigned int prefix = sh_prefix;
+    int shift = shifts[pass];
+    int nbins = nbins_arr[pass];
+    unsigned int bmask = bmasks[pass];
+    unsigned int pmask = pmasks[pass];
+    for (int b = tid; b < nbins; b += 256) hist[b] = 0u;
+    __syncthreads();
+
+    for (int i4 = tid; i4 < n4; i4 += 256) {{
+      float4 fv = sc4[i4];
+      unsigned int b0 = (fv.x <= 0.0f) ? 0u : __float_as_uint(fv.x);
+      unsigned int b1 = (fv.y <= 0.0f) ? 0u : __float_as_uint(fv.y);
+      unsigned int b2 = (fv.z <= 0.0f) ? 0u : __float_as_uint(fv.z);
+      unsigned int b3 = (fv.w <= 0.0f) ? 0u : __float_as_uint(fv.w);
+      if ((b0 & pmask) == prefix) atomicAdd(&hist[(b0 >> shift) & bmask], 1u);
+      if ((b1 & pmask) == prefix) atomicAdd(&hist[(b1 >> shift) & bmask], 1u);
+      if ((b2 & pmask) == prefix) atomicAdd(&hist[(b2 >> shift) & bmask], 1u);
+      if ((b3 & pmask) == prefix) atomicAdd(&hist[(b3 >> shift) & bmask], 1u);
+    }}
+    int rem_start = n4 << 2;
+    if (rem_start + tid < n_blocks) {{
+      float v = sc_row[rem_start + tid];
+      unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+      if ((bits & pmask) == prefix) atomicAdd(&hist[(bits >> shift) & bmask], 1u);
+    }}
+    __syncthreads();
+
+    if (tid == 0) {{
+      int rem = sh_rem;
+      for (int bin = nbins - 1; bin >= 0; --bin) {{
+        int c = (int)hist[bin];
+        if (c >= rem) {{
+          sh_prefix = prefix | ((unsigned int)bin << shift);
+          sh_rem = rem;
+          if (c == rem) sh_exact = 1;
+          break;
+        }}
+        rem -= c;
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  unsigned int thresh = sh_prefix;
+  if (sh_exact) {{
+    // 精確邊界：單趟收集 bits >= thresh 剛好等於 k_pick 筆
+    for (int i = tid; i < n_blocks; i += 256) {{
+      float v = sc_row[i];
+      unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+      if (bits >= thresh) {{
+        unsigned int pos = atomicAdd(&sh_gt_cnt, 1u);
+        out_sb[pos] = i;
+      }}
+    }}
+  }} else {{
+    for (int i = tid; i < n_blocks; i += 256) {{
+      float v = sc_row[i];
+      unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+      if (bits > thresh) {{
+        unsigned int pos = atomicAdd(&sh_gt_cnt, 1u);
+        out_sb[pos] = i;
+      }}
+    }}
+    __syncthreads();
+    int gt_cnt = (int)sh_gt_cnt;
+    int need_eq = k_pick - gt_cnt;
+    if (need_eq > 0) {{
+      for (int i = tid; i < n_blocks; i += 256) {{
+        float v = sc_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if (bits == thresh) {{
+          unsigned int eq_p = atomicAdd(&sh_eq_cnt, 1u);
+          if ((int)eq_p < need_eq) {{
+            out_sb[gt_cnt + (int)eq_p] = i;
+          }}
+        }}
+      }}
+    }}
+  }}
+  if (tid == 0) {{
+    out_sm[0] = k_pick;
+    out_sm[1] = n_blocks * CR;
+  }}
+}}
+"""
+
+
+_QSA_FLASH_ATTN_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ kv_k_cache,
+    const __half* __restrict__ kv_v_cache,
+    const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_meta,
+    const int* __restrict__ pos_buf) {{
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int GQA = H_Q / H_KV;
+  constexpr int HD = {HD};
+  constexpr int DPL = HD / 32;
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int CR = {CR};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int t = blockIdx.y;
+  if (t >= pos_buf[1]) return;
+  int hq = blockIdx.x;
+  int hkv = hq / GQA;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  int end_pos = pos_buf[0] + t + 1;
+  const int* sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+  const int* sm = sel_meta + (unsigned long long)t * 2;
+  int n_sel = sm[0];
+  int tail_start = sm[1];
+  int total_toks = (n_sel < 0) ? end_pos : (n_sel * CR + (end_pos - tail_start));
+
+  const float* qh = q + ((unsigned long long)t * H_Q + hq) * HD;
+  float q_reg[DPL];
+  float acc[DPL];
+  #pragma unroll
+  for (int j = 0; j < DPL; ++j) {{
+    q_reg[j] = qh[lane + j * 32] * INV_SQRT;
+    acc[j] = 0.0f;
+  }}
+
+  const __half* k_base = kv_k_cache + (unsigned long long)hkv * MAX_CTX * HD;
+  const __half* v_base = kv_v_cache + (unsigned long long)hkv * MAX_CTX * HD;
+
+  float m_w = -3.402823466e+38f;
+  float l_w = 0.0f;
+
+  for (int idx = warp; idx < total_toks; idx += 8) {{
+    int p;
+    if (n_sel < 0) {{
+      p = idx;
+    }} else if (idx < n_sel * CR) {{
+      p = sb[idx / CR] * CR + (idx % CR);
+    }} else {{
+      p = tail_start + (idx - n_sel * CR);
+    }}
+    const __half* kp = k_base + (unsigned long long)p * HD;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j) dot = fmaf(q_reg[j], __half2float(kp[lane + j * 32]), dot);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+
+    float m_new = fmaxf(m_w, dot);
+    float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+    float p_exp = expf(dot - m_new);
+    l_w = l_w * alpha + p_exp;
+    const __half* vp = v_base + (unsigned long long)p * HD;
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j) {{
+      acc[j] = fmaf(p_exp, __half2float(vp[lane + j * 32]), acc[j] * alpha);
+    }}
+    m_w = m_new;
+  }}
+
+  __shared__ float sh_m[8];
+  __shared__ float sh_l[8];
+  __shared__ float sh_acc[8][HD];
+  if (lane == 0) {{
+    sh_m[warp] = m_w;
+    sh_l[warp] = l_w;
+  }}
+  #pragma unroll
+  for (int j = 0; j < DPL; ++j) sh_acc[warp][lane + j * 32] = acc[j];
+  __syncthreads();
+
+  if (tid < HD) {{
+    float m_all = -3.402823466e+38f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {{
+      if (sh_l[w] > 0.0f && sh_m[w] > m_all) m_all = sh_m[w];
+    }}
+    float l_all = 0.0f;
+    float num = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {{
+      if (sh_l[w] > 0.0f) {{
+        float sc = expf(sh_m[w] - m_all);
+        l_all += sh_l[w] * sc;
+        num += sh_acc[w][tid] * sc;
+      }}
+    }}
+    unsigned long long out_off = ((unsigned long long)t * H_Q + hq) * HD + tid;
+    float gv = gate[out_off];
+    float sig = 1.0f / (1.0f + expf(-gv));
+    out[out_off] = (num / fmaxf(l_all, 1e-30f)) * sig;
+  }}
+}}
+"""
+
+
+_QSA_FLASH_PREFILL_GQA_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ kv_k_cache,
+    const __half* __restrict__ kv_v_cache,
+    const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_meta,
+    const int* __restrict__ pos_buf) {{
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int GQA = {GQA};
+  constexpr int HD = {HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int CR = {CR};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int t = blockIdx.y;
+  if (t >= pos_buf[1]) return;
+  int hkv = blockIdx.x;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int hq = hkv * GQA + warp;
+
+  int end_pos = pos_buf[0] + t + 1;
+  const int* sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+  const int* sm = sel_meta + (unsigned long long)t * 2;
+  int n_sel = sm[0];
+  int tail_start = sm[1];
+  int total_toks = (n_sel < 0) ? end_pos : (n_sel * CR + (end_pos - tail_start));
+
+  unsigned long long q_off = ((unsigned long long)t * H_Q + hq) * HD + lane * 8;
+  const float4* q4 = reinterpret_cast<const float4*>(q + q_off);
+  float4 qa = q4[0], qb = q4[1];
+  qa.x *= INV_SQRT; qa.y *= INV_SQRT; qa.z *= INV_SQRT; qa.w *= INV_SQRT;
+  qb.x *= INV_SQRT; qb.y *= INV_SQRT; qb.z *= INV_SQRT; qb.w *= INV_SQRT;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float m_w = -3.402823466e+38f;
+  float l_w = 0.0f;
+
+  const uint4* k_base = reinterpret_cast<const uint4*>(kv_k_cache + (unsigned long long)hkv * MAX_CTX * HD);
+  const uint4* v_base = reinterpret_cast<const uint4*>(kv_v_cache + (unsigned long long)hkv * MAX_CTX * HD);
+
+  __shared__ __align__(16) uint4 sh_k[4][32];
+  __shared__ __align__(16) uint4 sh_v[4][32];
+
+  for (int base_idx = 0; base_idx < total_toks; base_idx += 4) {{
+    int cnt = total_toks - base_idx;
+    if (cnt > 4) cnt = 4;
+    for (int w = warp; w < 8; w += GQA) {{
+      int ti = w & 3;
+      if (ti < cnt) {{
+        int idx = base_idx + ti;
+        int p = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sb[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));
+        if (w < 4) sh_k[ti][lane] = k_base[(unsigned long long)p * 32ULL + lane];
+        else       sh_v[ti][lane] = v_base[(unsigned long long)p * 32ULL + lane];
+      }}
+    }}
+    __syncthreads();
+    for (int ti = 0; ti < cnt; ++ti) {{
+      uint4 kv = sh_k[ti][lane];
+      float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+      float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+      float2 k2 = __half22float2(*reinterpret_cast<const __half2*>(&kv.z));
+      float2 k3 = __half22float2(*reinterpret_cast<const __half2*>(&kv.w));
+      float dot = fmaf(qa.x, k0.x, fmaf(qa.y, k0.y, fmaf(qa.z, k1.x, fmaf(qa.w, k1.y,
+                  fmaf(qb.x, k2.x, fmaf(qb.y, k2.y, fmaf(qb.z, k3.x, qb.w * k3.y)))))));
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      float m_new = fmaxf(m_w, dot);
+      float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      float p_exp = expf(dot - m_new);
+      l_w = l_w * alpha + p_exp;
+      m_w = m_new;
+      uint4 vv = sh_v[ti][lane];
+      float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vv.x));
+      float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vv.y));
+      float2 v2 = __half22float2(*reinterpret_cast<const __half2*>(&vv.z));
+      float2 v3 = __half22float2(*reinterpret_cast<const __half2*>(&vv.w));
+      a0 = fmaf(p_exp, v0.x, a0 * alpha); a1 = fmaf(p_exp, v0.y, a1 * alpha);
+      a2 = fmaf(p_exp, v1.x, a2 * alpha); a3 = fmaf(p_exp, v1.y, a3 * alpha);
+      a4 = fmaf(p_exp, v2.x, a4 * alpha); a5 = fmaf(p_exp, v2.y, a5 * alpha);
+      a6 = fmaf(p_exp, v3.x, a6 * alpha); a7 = fmaf(p_exp, v3.y, a7 * alpha);
+    }}
+    __syncthreads();
+  }}
+
+  float inv_l = 1.0f / fmaxf(l_w, 1e-30f);
+  const float4* g4 = reinterpret_cast<const float4*>(gate + q_off);
+  float4 ga = g4[0], gb = g4[1];
+  float* o = out + q_off;
+  *reinterpret_cast<float4*>(o) = make_float4(
+      (a0 * inv_l) / (1.0f + expf(-ga.x)),
+      (a1 * inv_l) / (1.0f + expf(-ga.y)),
+      (a2 * inv_l) / (1.0f + expf(-ga.z)),
+      (a3 * inv_l) / (1.0f + expf(-ga.w)));
+  *reinterpret_cast<float4*>(o + 4) = make_float4(
+      (a4 * inv_l) / (1.0f + expf(-gb.x)),
+      (a5 * inv_l) / (1.0f + expf(-gb.y)),
+      (a6 * inv_l) / (1.0f + expf(-gb.z)),
+      (a7 * inv_l) / (1.0f + expf(-gb.w)));
+}}
+"""
+
+
+_QSA_FLASH_PREFILL_GQA_TC_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ q,
+    const float* __restrict__ gate,
+    const __half* __restrict__ kv_k_cache,
+    const __half* __restrict__ kv_v_cache,
+    const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_meta,
+    const int* __restrict__ pos_buf) {{
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int GQA = {GQA};
+  constexpr int HD = 256;
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int CR = {CR};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int t = blockIdx.x;
+  if (t >= pos_buf[1]) return;
+  int hkv = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  int end_pos = pos_buf[0] + t + 1;
+  const int* sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+  const int* sm = sel_meta + (unsigned long long)t * 2;
+  int n_sel = sm[0];
+  int tail_start = sm[1];
+  int total_toks = (n_sel < 0) ? end_pos : (n_sel * CR + (end_pos - tail_start));
+
+  __shared__ __align__(16) __half sh_q[16][264];    // 8.4 KiB
+  __shared__ __align__(16) union {{
+    __half k[32][264];                              // 16.9 KiB
+    __half vt[256][34];                             // 17.4 KiB（4-byte 對齊、無 bank conflict）
+  }} sh_kv;
+  __shared__ float sh_s[16][32];                    // 2.0 KiB
+  __shared__ __align__(16) __half sh_p[16][40];     // 1.3 KiB
+
+  // 一次載入 Q[0..GQA-1, 0..255] * INV_SQRT 轉為 FP16（行 GQA..15 清零）
+  for (int q_i = tid; q_i < 16 * 64; q_i += 128) {{
+    int r = q_i >> 6;
+    int d4 = (q_i & 63) * 4;
+    if (r < GQA) {{
+      int hq = hkv * GQA + r;
+      float4 qv = *reinterpret_cast<const float4*>(q + ((unsigned long long)t * H_Q + hq) * HD + d4);
+      __half2* dst = reinterpret_cast<__half2*>(&sh_q[r][d4]);
+      dst[0] = __floats2half2_rn(qv.x * INV_SQRT, qv.y * INV_SQRT);
+      dst[1] = __floats2half2_rn(qv.z * INV_SQRT, qv.w * INV_SQRT);
+    }} else {{
+      *reinterpret_cast<uint2*>(&sh_q[r][d4]) = make_uint2(0u, 0u);
+    }}
+  }}
+  __syncthreads();
+
+  float o_acc[8][4];
+  #pragma unroll
+  for (int ni = 0; ni < 8; ++ni) o_acc[ni][0] = o_acc[ni][1] = o_acc[ni][2] = o_acc[ni][3] = 0.0f;
+  float m0 = -3.402823466e+38f, m1 = -3.402823466e+38f;
+  float l0 = 0.0f, l1 = 0.0f;
+
+  const uint4* k_base = reinterpret_cast<const uint4*>(kv_k_cache + (unsigned long long)hkv * MAX_CTX * HD);
+  const uint4* v_base = reinterpret_cast<const uint4*>(kv_v_cache + (unsigned long long)hkv * MAX_CTX * HD);
+
+  for (int base_idx = 0; base_idx < total_toks; base_idx += 32) {{
+    int cnt = total_toks - base_idx;
+    if (cnt > 32) cnt = 32;
+
+    // 1. Coalesced uint4 載入無損 FP16 K 至 sh_kv.k[32][264]
+    for (int ti = warp; ti < 32; ti += 4) {{
+      if (ti < cnt) {{
+        int idx = base_idx + ti;
+        int p = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sb[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));
+        *reinterpret_cast<uint4*>(&sh_kv.k[ti][lane * 8]) = k_base[(unsigned long long)p * 32ULL + lane];
+      }} else {{
+        *reinterpret_cast<uint4*>(&sh_kv.k[ti][lane * 8]) = make_uint4(0u, 0u, 0u, 0u);
+      }}
+    }}
+    __syncthreads();
+
+    // 2. S = Q @ K^T ([16, 256] @ [32, 256]^T)：每 warp 算 8 欄 (warp*8 .. warp*8+7)
+    float s_acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    #pragma unroll
+    for (int k = 0; k < 256; k += 16) {{
+      const unsigned int* q0 = reinterpret_cast<const unsigned int*>(&sh_q[gq][k]);
+      const unsigned int* q1 = reinterpret_cast<const unsigned int*>(&sh_q[gq + 8][k]);
+      const unsigned int* kb = reinterpret_cast<const unsigned int*>(&sh_kv.k[warp * 8 + gq][k]);
+      tc_mma_m16n8k16_f16(s_acc, q0[lt], q1[lt], q0[4 + lt], q1[4 + lt], kb[lt], kb[4 + lt]);
+    }}
+    int sc0 = warp * 8 + 2 * lt;
+    sh_s[gq][sc0]         = (sc0 < cnt)     ? s_acc[0] : -1e30f;
+    sh_s[gq][sc0 + 1]     = (sc0 + 1 < cnt) ? s_acc[1] : -1e30f;
+    sh_s[gq + 8][sc0]     = (sc0 < cnt)     ? s_acc[2] : -1e30f;
+    sh_s[gq + 8][sc0 + 1] = (sc0 + 1 < cnt) ? s_acc[3] : -1e30f;
+    __syncthreads();
+
+    // 3. Online Softmax（r0 = gq, r1 = gq + 8；4 lanes 分擔 32 cols，shfl_xor 歸約）
+    float sv0[8], sv1[8];
+    float lm0 = -3.402823466e+38f, lm1 = -3.402823466e+38f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {{
+      sv0[j] = sh_s[gq][lt * 8 + j];
+      sv1[j] = sh_s[gq + 8][lt * 8 + j];
+      lm0 = fmaxf(lm0, sv0[j]);
+      lm1 = fmaxf(lm1, sv1[j]);
+    }}
+    lm0 = fmaxf(lm0, __shfl_xor_sync(0xffffffffu, lm0, 1));
+    lm0 = fmaxf(lm0, __shfl_xor_sync(0xffffffffu, lm0, 2));
+    lm1 = fmaxf(lm1, __shfl_xor_sync(0xffffffffu, lm1, 1));
+    lm1 = fmaxf(lm1, __shfl_xor_sync(0xffffffffu, lm1, 2));
+
+    float m0_new = fmaxf(m0, lm0);
+    float m1_new = fmaxf(m1, lm1);
+    float alpha0 = (l0 > 0.0f) ? expf(m0 - m0_new) : 0.0f;
+    float alpha1 = (l1 > 0.0f) ? expf(m1 - m1_new) : 0.0f;
+    float ls0 = 0.0f, ls1 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {{
+      int c = lt * 8 + j;
+      float p0 = (c < cnt) ? expf(sv0[j] - m0_new) : 0.0f;
+      float p1 = (c < cnt) ? expf(sv1[j] - m1_new) : 0.0f;
+      ls0 += p0;
+      ls1 += p1;
+      if (warp == 0) {{
+        sh_p[gq][c] = __float2half_rn(p0);
+        sh_p[gq + 8][c] = __float2half_rn(p1);
+      }}
+    }}
+    ls0 += __shfl_xor_sync(0xffffffffu, ls0, 1);
+    ls0 += __shfl_xor_sync(0xffffffffu, ls0, 2);
+    ls1 += __shfl_xor_sync(0xffffffffu, ls1, 1);
+    ls1 += __shfl_xor_sync(0xffffffffu, ls1, 2);
+    l0 = l0 * alpha0 + ls0;
+    l1 = l1 * alpha1 + ls1;
+    m0 = m0_new;
+    m1 = m1_new;
+
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {{
+      o_acc[ni][0] *= alpha0; o_acc[ni][1] *= alpha0;
+      o_acc[ni][2] *= alpha1; o_acc[ni][3] *= alpha1;
+    }}
+    // 同步確保 sh_kv.k 已讀完與 sh_p 已寫完
+    __syncthreads();
+
+    // 4. 載入無損 FP16 V 並轉置寫入 sh_kv.vt[256][34]
+    for (int ti = warp; ti < 32; ti += 4) {{
+      if (ti < cnt) {{
+        int idx = base_idx + ti;
+        int p = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sb[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));
+        uint4 vv = v_base[(unsigned long long)p * 32ULL + lane];
+        const __half* vh = reinterpret_cast<const __half*>(&vv);
+        int d0 = lane * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sh_kv.vt[d0 + j][ti] = vh[j];
+      }} else {{
+        int d0 = lane * 8;
+        __half hz = __float2half_rn(0.0f);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sh_kv.vt[d0 + j][ti] = hz;
+      }}
+    }}
+    __syncthreads();
+
+    // 5. O_acc += P @ V：每 warp 負責 64 輸出欄 (d_base = warp*64, ni=0..7)
+    int d_base = warp * 64;
+    #pragma unroll
+    for (int k = 0; k < 32; k += 16) {{
+      const unsigned int* p0 = reinterpret_cast<const unsigned int*>(&sh_p[gq][k]);
+      const unsigned int* p1 = reinterpret_cast<const unsigned int*>(&sh_p[gq + 8][k]);
+      unsigned int a0 = p0[lt], a1 = p1[lt], a2 = p0[4 + lt], a3 = p1[4 + lt];
+      #pragma unroll
+      for (int ni = 0; ni < 8; ++ni) {{
+        int n_col = d_base + ni * 8 + gq;
+        unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sh_kv.vt[n_col][k + 2 * lt]);
+        unsigned int b1 = *reinterpret_cast<const unsigned int*>(&sh_kv.vt[n_col][k + 8 + 2 * lt]);
+        tc_mma_m16n8k16_f16(o_acc[ni], a0, a1, a2, a3, b0, b1);
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  float inv_l0 = 1.0f / fmaxf(l0, 1e-30f);
+  float inv_l1 = 1.0f / fmaxf(l1, 1e-30f);
+  int d_base = warp * 64;
+  int r0 = gq;
+  int r1 = gq + 8;
+  #pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {{
+    int col = d_base + ni * 8 + 2 * lt;
+    if (r0 < GQA) {{
+      unsigned long long off0 = ((unsigned long long)t * H_Q + (hkv * GQA + r0)) * HD + col;
+      float2 gv0 = *reinterpret_cast<const float2*>(gate + off0);
+      *reinterpret_cast<float2*>(out + off0) = make_float2(
+        (o_acc[ni][0] * inv_l0) / (1.0f + expf(-gv0.x)),
+        (o_acc[ni][1] * inv_l0) / (1.0f + expf(-gv0.y)));
+    }}
+    if (r1 < GQA) {{
+      unsigned long long off1 = ((unsigned long long)t * H_Q + (hkv * GQA + r1)) * HD + col;
+      float2 gv1 = *reinterpret_cast<const float2*>(gate + off1);
+      *reinterpret_cast<float2*>(out + off1) = make_float2(
+        (o_acc[ni][2] * inv_l1) / (1.0f + expf(-gv1.x)),
+        (o_acc[ni][3] * inv_l1) / (1.0f + expf(-gv1.y)));
+    }}
+  }}
+}}
+"""
+
+
+_QSA_FLASH_DECODE_GQA_S1_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ part_out,
+    float* __restrict__ part_ml,
+    const float* __restrict__ q,
+    const __half* __restrict__ kv_k_cache,
+    const __half* __restrict__ kv_v_cache,
+    const int* __restrict__ sel_blocks,
+    const int* __restrict__ sel_meta,
+    const int* __restrict__ pos_buf) {{
+  constexpr int H_KV = {H_KV};
+  constexpr int GQA = {GQA};
+  constexpr int HD = {HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int CR = {CR};
+  constexpr int SPLIT_K = {SPLIT_K};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int hkv = blockIdx.x;
+  int sk = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int hq = hkv * GQA + warp;
+
+  int end_pos = pos_buf[0] + 1;
+  int n_sel = sel_meta[0];
+  int tail_start = sel_meta[1];
+  int total_toks = (n_sel < 0) ? end_pos : (n_sel * CR + (end_pos - tail_start));
+
+  const float4* q4 = reinterpret_cast<const float4*>(q + (unsigned long long)hq * HD + lane * 8);
+  float4 qa = q4[0], qb = q4[1];
+  qa.x *= INV_SQRT; qa.y *= INV_SQRT; qa.z *= INV_SQRT; qa.w *= INV_SQRT;
+  qb.x *= INV_SQRT; qb.y *= INV_SQRT; qb.z *= INV_SQRT; qb.w *= INV_SQRT;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  float m_w = -3.402823466e+38f;
+  float l_w = 0.0f;
+
+  const uint4* k_base = reinterpret_cast<const uint4*>(kv_k_cache + (unsigned long long)hkv * MAX_CTX * HD);
+  const uint4* v_base = reinterpret_cast<const uint4*>(kv_v_cache + (unsigned long long)hkv * MAX_CTX * HD);
+
+  __shared__ __align__(16) uint4 sh_k[4][32];
+  __shared__ __align__(16) uint4 sh_v[4][32];
+
+  for (int base_idx = sk * 4; base_idx < total_toks; base_idx += SPLIT_K * 4) {{
+    int cnt = total_toks - base_idx;
+    if (cnt > 4) cnt = 4;
+    for (int w = warp; w < 8; w += GQA) {{
+      int ti = w & 3;
+      if (ti < cnt) {{
+        int idx = base_idx + ti;
+        int p = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sel_blocks[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));
+        if (w < 4) sh_k[ti][lane] = k_base[(unsigned long long)p * 32ULL + lane];
+        else       sh_v[ti][lane] = v_base[(unsigned long long)p * 32ULL + lane];
+      }}
+    }}
+    __syncthreads();
+    for (int ti = 0; ti < cnt; ++ti) {{
+      uint4 kv = sh_k[ti][lane];
+      float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+      float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
+      float2 k2 = __half22float2(*reinterpret_cast<const __half2*>(&kv.z));
+      float2 k3 = __half22float2(*reinterpret_cast<const __half2*>(&kv.w));
+      float dot = fmaf(qa.x, k0.x, fmaf(qa.y, k0.y, fmaf(qa.z, k1.x, fmaf(qa.w, k1.y,
+                  fmaf(qb.x, k2.x, fmaf(qb.y, k2.y, fmaf(qb.z, k3.x, qb.w * k3.y)))))));
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      float m_new = fmaxf(m_w, dot);
+      float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      float p_exp = expf(dot - m_new);
+      l_w = l_w * alpha + p_exp;
+      m_w = m_new;
+      uint4 vv = sh_v[ti][lane];
+      float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vv.x));
+      float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vv.y));
+      float2 v2 = __half22float2(*reinterpret_cast<const __half2*>(&vv.z));
+      float2 v3 = __half22float2(*reinterpret_cast<const __half2*>(&vv.w));
+      a0 = fmaf(p_exp, v0.x, a0 * alpha); a1 = fmaf(p_exp, v0.y, a1 * alpha);
+      a2 = fmaf(p_exp, v1.x, a2 * alpha); a3 = fmaf(p_exp, v1.y, a3 * alpha);
+      a4 = fmaf(p_exp, v2.x, a4 * alpha); a5 = fmaf(p_exp, v2.y, a5 * alpha);
+      a6 = fmaf(p_exp, v3.x, a6 * alpha); a7 = fmaf(p_exp, v3.y, a7 * alpha);
+    }}
+    __syncthreads();
+  }}
+
+  float* po = part_out + ((unsigned long long)hq * SPLIT_K + sk) * HD + lane * 8;
+  *reinterpret_cast<float4*>(po)     = make_float4(a0, a1, a2, a3);
+  *reinterpret_cast<float4*>(po + 4) = make_float4(a4, a5, a6, a7);
+  if (lane == 0) {{
+    part_ml[(hq * SPLIT_K + sk) * 2 + 0] = m_w;
+    part_ml[(hq * SPLIT_K + sk) * 2 + 1] = l_w;
+  }}
+}}
+"""
+
+
+_QSA_FLASH_DECODE_GQA_S2_TMPL = """
+extern "C" __global__ void __launch_bounds__({HD}) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_ml,
+    const float* __restrict__ gate) {{
+  constexpr int HD = {HD};
+  constexpr int SPLIT_K = {SPLIT_K};
+  int hq = blockIdx.x;
+  int d = threadIdx.x;
+
+  float m_all = -3.402823466e+38f;
+  #pragma unroll
+  for (int s = 0; s < SPLIT_K; ++s) {{
+    float l = part_ml[(hq * SPLIT_K + s) * 2 + 1];
+    float m = part_ml[(hq * SPLIT_K + s) * 2 + 0];
+    if (l > 0.0f && m > m_all) m_all = m;
+  }}
+  float l_all = 0.0f;
+  float num = 0.0f;
+  #pragma unroll
+  for (int s = 0; s < SPLIT_K; ++s) {{
+    float l = part_ml[(hq * SPLIT_K + s) * 2 + 1];
+    if (l > 0.0f) {{
+      float sc = expf(part_ml[(hq * SPLIT_K + s) * 2 + 0] - m_all);
+      l_all += l * sc;
+      num += part_out[((unsigned long long)hq * SPLIT_K + s) * HD + d] * sc;
+    }}
+  }}
+  int off = hq * HD + d;
+  float sig = 1.0f / (1.0f + expf(-gate[off]));
+  out[off] = (num / fmaxf(l_all, 1e-30f)) * sig;
+}}
+"""
+
+
+_ARGMAX_STAGE1_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ part_v,
+    int* __restrict__ part_i,
+    float* __restrict__ logits_copy,
+    const float* __restrict__ logits) {{
+  constexpr int V = {V};
+  constexpr int NBLK = 256;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int stride = NBLK * 256;
+
+  float bv = -3.402823466e+38f;
+  int bi = V;
+  for (int idx = blockIdx.x * 256 + tid; idx < V; idx += stride) {{
+    float v = logits[idx];
+    logits_copy[idx] = v;
+    if (v > bv || (v == bv && idx < bi)) {{
+      bv = v;
+      bi = idx;
+    }}
+  }}
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {{
+      bv = ov;
+      bi = oi;
+    }}
+  }}
+  __shared__ float sh_v[8];
+  __shared__ int sh_i[8];
+  if (lane == 0) {{
+    sh_v[warp] = bv;
+    sh_i[warp] = bi;
+  }}
+  __syncthreads();
+  if (warp == 0) {{
+    float wv = (lane < 8) ? sh_v[lane] : -3.402823466e+38f;
+    int wi = (lane < 8) ? sh_i[lane] : V;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {{
+      float ov = __shfl_down_sync(0xffffffffu, wv, off);
+      int oi = __shfl_down_sync(0xffffffffu, wi, off);
+      if (ov > wv || (ov == wv && oi < wi)) {{
+        wv = ov;
+        wi = oi;
+      }}
+    }}
+    if (lane == 0) {{
+      part_v[blockIdx.x] = wv;
+      part_i[blockIdx.x] = wi;
+    }}
+  }}
+}}
+"""
+
+
+_ARGMAX_STAGE2_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ out_tok,
+    const float* __restrict__ part_v,
+    const int* __restrict__ part_i) {{
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  float bv = part_v[tid];
+  int bi = part_i[tid];
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {{
+    float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) {{
+      bv = ov;
+      bi = oi;
+    }}
+  }}
+  __shared__ float sh_v[8];
+  __shared__ int sh_i[8];
+  if (lane == 0) {{
+    sh_v[warp] = bv;
+    sh_i[warp] = bi;
+  }}
+  __syncthreads();
+  if (warp == 0) {{
+    float wv = (lane < 8) ? sh_v[lane] : -3.402823466e+38f;
+    int wi = (lane < 8) ? sh_i[lane] : 0x7fffffff;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {{
+      float ov = __shfl_down_sync(0xffffffffu, wv, off);
+      int oi = __shfl_down_sync(0xffffffffu, wi, off);
+      if (ov > wv || (ov == wv && oi < wi)) {{
+        wv = ov;
+        wi = oi;
+      }}
+    }}
+    if (lane == 0) out_tok[0] = wi;
+  }}
+}}
+"""
+
+
+# =====================================================================
+# Source Builders
+# =====================================================================
+
+_ACT_MAP = {"none": 0, "silu": 1, "sigmoid": 2, "sigmoid2": 3}
+
+
+def build_nvfp4_sep_gemv_src(O: int, I: int, x_share: int, routed: bool, use_hw: bool) -> tuple[str, str]:
+  name = f"q38_nvfp4_sep_gemv_{O}_{I}_{x_share}_{int(routed)}_{int(use_hw)}"
+  dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
+  sel_param = ",\n    const int* __restrict__ sel" if routed else ""
+  eid_expr = "sel[r]" if routed else "0"
+  src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_SEP_GEMV_TMPL.format(
+    name=name, O=O, I=I, x_share=x_share, sel_param=sel_param, eid_expr=eid_expr
+  )
+  return name, src
+
+
+def build_nvfp4_moe_gate_up_silu_src(O: int, I: int, x_share: int, use_hw: bool) -> tuple[str, str]:
+  name = f"q38_nvfp4_moe_gu_{O}_{I}_{x_share}_{int(use_hw)}"
+  dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
+  src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_MOE_GATE_UP_SILU_TMPL.format(
+    name=name, O=O, I=I, x_share=x_share
+  )
+  return name, src
+
+
+def build_nvfp4_moe_grouped_gu_src(O: int, I: int, K: int, use_hw: bool) -> tuple[str, str]:
+  name = f"q38_nvfp4_grp_gu_{O}_{I}_{K}_{int(use_hw)}"
+  dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
+  src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_MOE_GROUPED_GATE_UP_SILU_TMPL.format(
+    name=name, O=O, I=I, K=K
+  )
+  return name, src
+
+
+def build_nvfp4_moe_grouped_down_src(O: int, I: int, use_hw: bool) -> tuple[str, str]:
+  name = f"q38_nvfp4_grp_dn_{O}_{I}_{int(use_hw)}"
+  dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
+  src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_MOE_GROUPED_DOWN_TMPL.format(
+    name=name, O=O, I=I
+  )
+  return name, src
+
+
+def build_nvfp4_moe_grouped_tc_gu_src(O: int, I: int, K: int) -> tuple[str, str]:
+  assert O % 64 == 0 and I % 128 == 0
+  name = f"q38_nvfp4_grp_tc_gu_{O}_{I}_{K}"
+  src = (
+    _COMMON_DECODE_HELPERS + _TC_MMA_HELPER + _HW_FP4_HELPER + _NVFP4_TC_HELPER
+    + _NVFP4_MOE_GROUPED_TC_GU_TMPL.format(name=name, O=O, I=I, K=K)
+  )
+  return name, src
+
+
+def build_nvfp4_moe_grouped_tc_down_src(O: int, I: int) -> tuple[str, str]:
+  assert O % 64 == 0 and I % 128 == 0
+  name = f"q38_nvfp4_grp_tc_dn_{O}_{I}"
+  src = (
+    _COMMON_DECODE_HELPERS + _TC_MMA_HELPER + _HW_FP4_HELPER + _NVFP4_TC_HELPER
+    + _NVFP4_MOE_GROUPED_TC_DOWN_TMPL.format(name=name, O=O, I=I)
+  )
+  return name, src
+
+
+def build_mxfp8_dense_gemv_src(O: int, I: int) -> tuple[str, str]:
+  name = f"q38_mxfp8_dense_gemv_{O}_{I}"
+  src = _COMMON_DECODE_HELPERS + _MXFP8_GEMV_TMPL.format(name=name, O=O, I=I)
+  return name, src
+
+
+def build_mxfp8_gate_up_silu_src(O: int, I: int) -> tuple[str, str]:
+  name = f"q38_mxfp8_gu_silu_{O}_{I}"
+  src = _COMMON_DECODE_HELPERS + _MXFP8_GATE_UP_SILU_TMPL.format(name=name, O=O, I=I)
+  return name, src
+
+
+def build_mxfp8_dense_gemm_bm8_src(M: int, O: int, I: int) -> tuple[str, str]:
+  name = f"q38_mxfp8_gemm_bm8_{M}_{O}_{I}"
+  src = _COMMON_DECODE_HELPERS + _MXFP8_GEMM_BM8_TMPL.format(name=name, M=M, O=O, I=I)
+  return name, src
+
+
+def build_mxfp8_dense_gemm_tc_src(M: int, O: int, I: int, has_pb: bool) -> tuple[str, str, int]:
+  MT = 1 if M <= 16 else (2 if M <= 32 else 4)
+  name = f"q38_mxfp8_gemm_tc_{M}_{O}_{I}_mt{MT}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
+  src = _COMMON_DECODE_HELPERS + _TC_MMA_HELPER + _MXFP8_GEMM_TC_TMPL.format(
+    name=name, pb_param=pb_param, m_eff_expr=m_eff_expr, M=M, O=O, I=I, MT=MT
+  )
+  return name, src, MT
+
+
+def build_quant_mxfp8_src(m_rows: int, I: int, rows_per_tok: int, has_pb: bool) -> tuple[str, str]:
+  m_tok = m_rows // rows_per_tok
+  name = f"q38_quant_mxfp8_{m_rows}_{I}_{rows_per_tok}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = f"min({m_tok}, pos_buf[1]) * ROWS_PER_TOK" if has_pb else "M_ROWS"
+  src = _QUANT_MXFP8_TMPL.format(
+    name=name, m_rows=m_rows, I=I, rows_per_tok=rows_per_tok,
+    pb_param=pb_param, m_eff_expr=m_eff_expr,
+  )
+  return name, src
+
+
+def build_mxfp8_dense_gemm_128x128_hw_src(M: int, O: int, I: int, has_pb: bool) -> tuple[str, str]:
+  name = f"q38_mxfp8_hw128_{M}_{O}_{I}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
+  src = _SM121_TC_HELPERS + _MXFP8_GEMM_128x128_HW_TMPL.format(
+    name=name, pb_param=pb_param, m_eff_expr=m_eff_expr, M=M, O=O, I=I,
+  )
+  return name, src
+
+
+def build_quant_nvfp4_src(m_rows: int, I: int, rows_per_tok: int, has_pb: bool) -> tuple[str, str]:
+  m_tok = m_rows // rows_per_tok
+  name = f"q38_quant_nvfp4_{m_rows}_{I}_{rows_per_tok}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = f"min({m_tok}, pos_buf[1]) * ROWS_PER_TOK" if has_pb else "M_ROWS"
+  src = _COMMON_DECODE_HELPERS + _SM121_TC_HELPERS + _QUANT_NVFP4_TMPL.format(
+    name=name, m_rows=m_rows, I=I, rows_per_tok=rows_per_tok,
+    pb_param=pb_param, m_eff_expr=m_eff_expr,
+  )
+  return name, src
+
+
+def build_moe_group_sort_tiles_src(E: int, K: int, M: int, tile_m: int = 64) -> tuple[str, str]:
+  name = f"q38_moe_gsort_tiles_{E}_{K}_{M}_{tile_m}"
+  src = _MOE_GROUP_SORT_TILES_TMPL.format(name=name, E=E, K=K, M=M, tile_m=tile_m)
+  return name, src
+
+
+def build_moe_init_shared_out_src(D: int, sh_gate_stride: int, sh_gate_offset: int, has_pb: bool) -> tuple[str, str]:
+  name = f"q38_moe_init_sh_{D}_{sh_gate_stride}_{sh_gate_offset}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _MOE_INIT_SHARED_OUT_TMPL.format(
+    name=name, d4=D // 4, sg_stride=sh_gate_stride, sg_off=sh_gate_offset,
+    pb_param=pb_param, pb_guard=pb_guard,
+  )
+  return name, src
+
+
+def build_nvfp4_moe_grouped_fp4tc_gu_src(O: int, I: int, K: int) -> tuple[str, str]:
+  name = f"q38_nvfp4_moe_fp4tc_gu_{O}_{I}_{K}"
+  src = _LDG_NC_HELPERS + _SM121_TC_HELPERS + _NVFP4_MOE_GROUPED_FP4TC_GU_TMPL.format(name=name, O=O, I=I, K=K)
+  return name, src
+
+
+def build_nvfp4_moe_grouped_fp4tc_down_src(O: int, I: int, K: int) -> tuple[str, str]:
+  name = f"q38_nvfp4_moe_fp4tc_dn_{O}_{I}_{K}"
+  src = _LDG_NC_HELPERS + _SM121_TC_HELPERS + _NVFP4_MOE_GROUPED_FP4TC_DOWN_TMPL.format(name=name, O=O, I=I, K=K)
+  return name, src
+
+
+def build_bf16_gemv_src(O: int, I: int, scale: float, act: str) -> tuple[str, str]:
+  act_id = _ACT_MAP[act]
+  rpw = 1 if O <= 512 else 2
+  sc_tag = f"{scale:.6g}".replace(".", "p").replace("-", "m")
+  name = f"q38_bf16_gemv_{O}_{I}_{rpw}_{sc_tag}_{act_id}"
+  src = _BF16_DOT_HELPER + _BF16_GEMV_TMPL.format(name=name, O=O, I=I, rpw=rpw, scale=repr(float(scale)), act=act_id)
+  return name, src
+
+
+def build_bf16_gemm_bm8_src(M: int, O: int, I: int, scale: float, act: str, has_pb: bool = False) -> tuple[str, str]:
+  act_id = _ACT_MAP[act]
+  sc_tag = f"{scale:.6g}".replace(".", "p").replace("-", "m")
+  name = f"q38_bf16_gemm_bm8_{M}_{O}_{I}_{sc_tag}_{act_id}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
+  src = _BF16_DOT_HELPER + _BF16_GEMM_BM8_TMPL.format(
+    name=name, pb_param=pb_param, m_eff_expr=m_eff_expr,
+    M=M, O=O, I=I, scale=repr(float(scale)), act=act_id,
+  )
+  return name, src
+
+
+def build_bf16_hc_mix_src(D: int, HC: int, LR: int) -> tuple[str, str]:
+  name = f"q38_bf16_hc_mix_{D}_{HC}_{LR}"
+  src = _BF16_DOT_HELPER + _BF16_HC_MIX_TMPL.format(name=name, D=D, HC=HC, LR=LR)
+  return name, src
+
+
+def build_ple_nvfp4_decode_src(n_rows: int, rows_per_tok: int = 16, has_pb: bool = False,
+                               row_dim: int = 128) -> tuple[str, str]:
+  assert row_dim % 16 == 0
+  name = f"q4_ple_nvfp4_decode_{n_rows}_{rows_per_tok}_{row_dim}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  row_lim_expr = "min(N_ROWS, pos_buf[1] * ROWS_PER_TOK)" if has_pb else "N_ROWS"
+  src = _COMMON_DECODE_HELPERS + _HW_FP4_HELPER + _PLE_NVFP4_DECODE_TMPL.format(
+    name=name, threads=row_dim, n_rows=n_rows, rows_per_tok=rows_per_tok,
+    row_dim=row_dim, pb_param=pb_param, row_lim_expr=row_lim_expr,
+  )
+  return name, src
+
+
+def build_ple_mxfp8_decode_src(n_rows: int, rows_per_tok: int = 16, has_pb: bool = False,
+                               row_dim: int = 128) -> tuple[str, str]:
+  assert row_dim % 32 == 0
+  name = f"q4_ple_mxfp8_decode_{n_rows}_{rows_per_tok}_{row_dim}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  row_lim_expr = "min(N_ROWS, pos_buf[1] * ROWS_PER_TOK)" if has_pb else "N_ROWS"
+  src = _COMMON_DECODE_HELPERS + _PLE_MXFP8_DECODE_TMPL.format(
+    name=name, n_rows=n_rows, rows_per_tok=rows_per_tok,
+    row_dim=row_dim, pb_param=pb_param, row_lim_expr=row_lim_expr,
+  )
+  return name, src
+
+
+def build_ple_bf16_decode_src(n_rows: int, rows_per_tok: int = 16, has_pb: bool = False,
+                              row_dim: int = 128) -> tuple[str, str]:
+  name = f"q4_ple_bf16_decode_{n_rows}_{rows_per_tok}_{row_dim}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  row_lim_expr = "min(N_ROWS, pos_buf[1] * ROWS_PER_TOK)" if has_pb else "N_ROWS"
+  src = _PLE_BF16_DECODE_TMPL.format(
+    name=name, n_rows=n_rows, rows_per_tok=rows_per_tok,
+    row_dim=row_dim, pb_param=pb_param, row_lim_expr=row_lim_expr,
+  )
+  return name, src
+
+
+def build_gdn_recurrence_src(T: int, H_K: int, H_V: int, reset: bool) -> tuple[str, str]:
+  name = f"q38_gdn_recur_{T}_{H_K}_{H_V}_{int(reset)}"
+  src = _GDN_RECURRENCE_TMPL.format(name=name, T=T, H_K=H_K, H_V=H_V, reset=int(reset))
+  return name, src
+
+
+def build_gdn_recurrence_fused_inplace_src(T: int, H_K: int, H_V: int, ba_stride: int, b_off: int, a_off: int) -> tuple[str, str]:
+  name = f"q38_gdn_fused_ip_{T}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}"
+  src = _GDN_RECURRENCE_FUSED_INPLACE_TMPL.format(
+    name=name, T=T, H_K=H_K, H_V=H_V, ba_stride=ba_stride, b_off=b_off, a_off=a_off
+  )
+  return name, src
+
+
+def build_gdn_chunkwise_srcs(T: int, H_K: int, H_V: int, ba_stride: int, b_off: int, a_off: int) -> tuple[str, str, str, str]:
+  assert T >= 64 and T % 64 == 0
+  n1 = f"q38_gdn_chunk_prep_{T}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}"
+  s1 = _SM121_TC_HELPERS + _GDN_CHUNK_PREP_WY_TMPL.format(
+    name=n1, T=T, H_K=H_K, H_V=H_V, ba_stride=ba_stride, b_off=b_off, a_off=a_off,
+  )
+  n2 = f"q38_gdn_chunk_state_{T}_{H_V}"
+  s2 = _SM121_TC_HELPERS + _GDN_CHUNK_STATE_TF32_TMPL.format(name=n2, T=T, H_V=H_V)
+  return n1, s1, n2, s2
+
+
+def build_causal_conv1d_silu_src(B: int, T: int, C: int, K: int, D: int, reset: bool) -> tuple[str, str]:
+  name = f"q38_conv1d_silu_{B}_{T}_{C}_{K}_{D}_{int(reset)}"
+  src = _CAUSAL_CONV1D_SILU_TMPL.format(name=name, B=B, T=T, C=C, K=K, D=D, reset=int(reset))
+  return name, src
+
+
+def build_causal_conv1d_silu_inplace_src(B: int, T: int, C: int, K: int, D: int, x_stride: int) -> tuple[str, str]:
+  name = f"q38_conv1d_silu_ip_{B}_{T}_{C}_{K}_{D}_{x_stride}"
+  src = _CAUSAL_CONV1D_SILU_INPLACE_TMPL.format(name=name, B=B, T=T, C=C, K=K, D=D, x_stride=x_stride)
+  return name, src
+
+
+def build_router_topk_src(E: int, stride: int, K: int, norm_topk: bool, has_pb: bool) -> tuple[str, str]:
+  name = f"q38_router_topk_{E}_{stride}_{K}_{int(norm_topk)}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _ROUTER_TOPK_TMPL.format(name=name, E=E, stride=stride, K=K, norm=int(norm_topk), pb_param=pb_param, pb_guard=pb_guard)
+  return name, src
+
+
+def build_qsa_prep_cache_fused_src(T: int, H_Q: int, H_KV: int, HD: int, ROPE_DIM: int,
+                                   IDX_H: int, IDX_HD: int, MAX_CTX: int, RING_SIZE: int, eps: float) -> tuple[str, str]:
+  threads = max(HD, IDX_HD)
+  name = f"q38_qsa_prep_f_{T}_{H_Q}_{H_KV}_{HD}_{ROPE_DIM}_{IDX_H}_{IDX_HD}_{MAX_CTX}_r{RING_SIZE}"
+  src = _QSA_PREP_CACHE_FUSED_TMPL.format(
+    name=name, T=T, H_Q=H_Q, H_KV=H_KV, HD=HD, ROPE_DIM=ROPE_DIM,
+    IDX_H=IDX_H, IDX_HD=IDX_HD, MAX_CTX=MAX_CTX, RING_SIZE=RING_SIZE,
+    threads=threads, eps=repr(float(eps)),
+  )
+  return name, src
+
+
+def build_qsa_update_idx_blks_src(T: int, CR: int, IDX_HD: int, ROPE_DIM: int,
+                                  MAX_BLKS: int, RING_SIZE: int, eps: float) -> tuple[str, str]:
+  name = f"q38_qsa_idx_blks_{T}_{CR}_{IDX_HD}_{ROPE_DIM}_{MAX_BLKS}_r{RING_SIZE}"
+  src = _QSA_UPDATE_IDX_BLKS_TMPL.format(
+    name=name, T=T, CR=CR, IDX_HD=IDX_HD, ROPE_DIM=ROPE_DIM,
+    MAX_BLKS=MAX_BLKS, RING_SIZE=RING_SIZE, eps=repr(float(eps)),
+  )
+  return name, src
+
+
+def build_qsa_idx_score_src(BUDGET: int, CR: int, IDX_H: int, IDX_HD: int, MAX_BLKS: int, BT: int = 1) -> tuple[str, str]:
+  is_dpl4 = 1 if (IDX_HD == 128) else 0
+  name = f"q38_qsa_idx_score_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{MAX_BLKS}_bt{BT}"
+  src = _QSA_IDX_SCORE_TMPL.format(
+    name=name, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, MAX_BLKS=MAX_BLKS,
+    BT=BT, IS_DPL4=is_dpl4, inv_sqrt=repr(float(IDX_HD ** -0.5)),
+  )
+  return name, src
+
+
+def build_qsa_idx_score_tc_src(BUDGET: int, CR: int, IDX_H: int, MAX_BLKS: int, T_SUB_OFF: int = 0) -> tuple[str, str]:
+  name = f"q38_qsa_idx_score_tc_{BUDGET}_{CR}_{IDX_H}_{MAX_BLKS}_off{T_SUB_OFF}"
+  src = _SM121_TC_HELPERS + _QSA_IDX_SCORE_TC_TMPL.format(
+    name=name, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, MAX_BLKS=MAX_BLKS, T_SUB_OFF=T_SUB_OFF,
+    inv_sqrt=repr(float(128 ** -0.5)),
+  )
+  return name, src
+
+
+def build_qsa_idx_radix_topk_src(BUDGET: int, CR: int, MAX_BLKS: int, T_SUB_OFF: int = 0) -> tuple[str, str]:
+  name = f"q38_qsa_idx_topk_{BUDGET}_{CR}_{MAX_BLKS}_off{T_SUB_OFF}"
+  src = _QSA_IDX_RADIX_TOPK_TMPL.format(
+    name=name, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, T_SUB_OFF=T_SUB_OFF,
+  )
+  return name, src
+
+
+def build_qsa_flash_attn_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, BLOCK_TOPK: int) -> tuple[str, str]:
+  name = f"q38_qsa_flash_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_{BLOCK_TOPK}"
+  src = _QSA_FLASH_ATTN_TMPL.format(
+    name=name, H_Q=H_Q, H_KV=H_KV, HD=HD, MAX_CTX=MAX_CTX, CR=CR, BLOCK_TOPK=BLOCK_TOPK,
+    inv_sqrt=repr(float(HD ** -0.5)),
+  )
+  return name, src
+
+
+def build_qsa_flash_prefill_gqa_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, BLOCK_TOPK: int) -> tuple[str, str, int]:
+  assert HD == 256 and H_Q % H_KV == 0
+  GQA = H_Q // H_KV
+  threads = GQA * 32
+  name = f"q38_qsa_fp_gqa_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_{BLOCK_TOPK}"
+  src = _QSA_FLASH_PREFILL_GQA_TMPL.format(
+    name=name, H_Q=H_Q, H_KV=H_KV, GQA=GQA, HD=HD, MAX_CTX=MAX_CTX, CR=CR, BLOCK_TOPK=BLOCK_TOPK,
+    threads=threads, inv_sqrt=repr(float(HD ** -0.5)),
+  )
+  return name, src, threads
+
+
+def build_qsa_flash_prefill_gqa_tc_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, BLOCK_TOPK: int) -> tuple[str, str]:
+  assert HD == 256 and H_Q % H_KV == 0 and 1 <= (H_Q // H_KV) <= 16
+  GQA = H_Q // H_KV
+  name = f"q38_qsa_fp_gqa_tc_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_{BLOCK_TOPK}"
+  src = _SM121_TC_HELPERS + _QSA_FLASH_PREFILL_GQA_TC_TMPL.format(
+    name=name, H_Q=H_Q, H_KV=H_KV, GQA=GQA, MAX_CTX=MAX_CTX, CR=CR, BLOCK_TOPK=BLOCK_TOPK,
+    inv_sqrt=repr(float(HD ** -0.5)),
+  )
+  return name, src
+
+
+def build_qsa_flash_decode_gqa_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, SPLIT_K: int = 24) -> tuple[str, str, str, str, int]:
+  assert HD == 256 and H_Q % H_KV == 0
+  GQA = H_Q // H_KV
+  threads = GQA * 32
+  n1 = f"q38_qsa_fd_s1_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_sk{SPLIT_K}"
+  s1 = _QSA_FLASH_DECODE_GQA_S1_TMPL.format(
+    name=n1, H_KV=H_KV, GQA=GQA, HD=HD, MAX_CTX=MAX_CTX, CR=CR, SPLIT_K=SPLIT_K,
+    threads=threads, inv_sqrt=repr(float(HD ** -0.5)),
+  )
+  n2 = f"q38_qsa_fd_s2_{H_Q}_{HD}_sk{SPLIT_K}"
+  s2 = _QSA_FLASH_DECODE_GQA_S2_TMPL.format(name=n2, HD=HD, SPLIT_K=SPLIT_K)
+  return n1, s1, n2, s2, threads
+
+
+# =====================================================================
+# Python Launchers
+# =====================================================================
+
+def cuda_nvfp4_sep_gemv(w_u8: Tensor, w_scale_u8: Tensor, w_scale2_f32: Tensor, x: Tensor,
+                        sel: Tensor | None = None, x_share: int = 1) -> Tensor:
+  """執行分離式 NVFP4 GEMV（支援單矩陣 [O, I//2] 與路由 MoE [E, O, I//2]）。"""
+  dev = w_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  routed = sel is not None
+  if routed:
+    assert w_u8.ndim == 3 and w_scale_u8.ndim == 3
+    E, O, I_half = (int(d) for d in w_u8.shape)
+    R = int(sel.numel())
+  else:
+    assert w_u8.ndim == 2 and w_scale_u8.ndim == 2
+    E = 1
+    O, I_half = (int(d) for d in w_u8.shape)
+    R = int(x.shape[0])
+    x_share = 1
+  I = I_half * 2
+  assert I % 16 == 0 and int(w_scale_u8.shape[-1]) == I // 16
+  assert int(x.shape[-1]) == I and R <= 65535
+
+  use_hw = _supports_hw_fp4(dev)
+  name, src = build_nvfp4_sep_gemv_src(O, I, x_share, routed, use_hw)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  s_c = _as_contig(w_scale_u8, dtypes.uint8)
+  s2_c = _as_contig(w_scale2_f32, dtypes.float32)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((R, O), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [_as_contig(sel, dtypes.int32)] if routed and sel is not None else []
+
+  g0 = ceildiv(O, 8)
+  est = Estimates(ops=R * O * I * 2, mem=R * (O * (I // 2 + I // 16) + O * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(R, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, s_c, s2_c, x_c, *extra, fxn=fxn)[0]
+
+
+def cuda_nvfp4_moe_gate_up_silu(wg_u8: Tensor, sg_u8: Tensor, s2g: Tensor,
+                                wu_u8: Tensor, su_u8: Tensor, s2u: Tensor,
+                                x: Tensor, sel: Tensor, x_share: int = 10) -> Tensor:
+  """融合 MoE NVFP4 gate_proj + up_proj + SiLU(g)*u（單次啟動、x 只讀一次、L1::no_allocate）。"""
+  dev = wg_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  E, O, I_half = (int(d) for d in wg_u8.shape)
+  I = I_half * 2
+  R = int(sel.numel())
+  assert I % 16 == 0 and int(x.shape[-1]) == I
+
+  use_hw = _supports_hw_fp4(dev)
+  name, src = build_nvfp4_moe_gate_up_silu_src(O, I, x_share, use_hw)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  sel_c = _as_contig(sel, dtypes.int32)
+  out = Tensor.empty((R, O), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(O, 4)
+  est = Estimates(ops=R * O * I * 4, mem=R * (2 * O * (I // 2 + I // 16) + O * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(R, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(wg_u8, sg_u8, s2g, wu_u8, su_u8, s2u, x_c, sel_c, fxn=fxn)[0]
+
+
+def cuda_moe_group_sort(sel: Tensor, pos_buf: Tensor,
+                        expert_offsets_buf: Tensor | None = None,
+                        sorted_pairs_buf: Tensor | None = None,
+                        E: int = 0, K: int = 0, M: int = 0) -> tuple[Tensor, Tensor]:
+  """GPU 端依 expert_id 計數排序前 pos_buf[1]*K 筆路由對，輸出 (expert_offsets_after, sorted_pairs_after)。"""
+  dev = sel.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  if expert_offsets_buf is None:
+    expert_offsets_buf = Tensor.empty((E + 1,), dtype=dtypes.int32, device=dev)
+  if sorted_pairs_buf is None:
+    sorted_pairs_buf = Tensor.empty((M * K,), dtype=dtypes.int32, device=dev)
+  name = f"q38_moe_gsort_{E}_{K}_{M}"
+  src = _MOE_GROUP_SORT_TMPL.format(name=name, E=E, K=K, M=M)
+  lib = _compile_cuda(dev, name, src)
+  sel_c = _as_contig(sel, dtypes.int32)
+  est = Estimates(ops=M * K * 4 + E * 2, mem=(M * K * 2 + E) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = expert_offsets_buf.custom_kernel(sorted_pairs_buf, sel_c, pos_buf, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_nvfp4_moe_grouped_gate_up_silu(wg_u8: Tensor, sg_u8: Tensor, s2g: Tensor,
+                                        wu_u8: Tensor, su_u8: Tensor, s2u: Tensor,
+                                        x: Tensor, expert_offsets_after: Tensor,
+                                        sorted_pairs_after: Tensor, E: int, K: int, M: int) -> Tensor:
+  """靜態格點 Grouped NVFP4 MoE Prefill（支援 8-warp BM=16 BF16 Tensor Core 與 BM=4 SIMT 後備）。"""
+  dev = wg_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  E_w, O, I_half = (int(d) for d in wg_u8.shape)
+  assert E_w == E
+  I = I_half * 2
+
+  use_hw = _supports_hw_fp4(dev)
+  use_tc = use_hw and (O % 64 == 0) and (I % 128 == 0)
+  if use_tc:
+    name, src = build_nvfp4_moe_grouped_tc_gu_src(O, I, K)
+    g0 = O // 64
+    threads = 256
+  else:
+    name, src = build_nvfp4_moe_grouped_gu_src(O, I, K, use_hw)
+    g0 = ceildiv(O, 4)
+    threads = 128
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M * K, O), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=M * K * O * I * 4, mem=E * O * (I + I // 8))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(threads, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(E, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(wg_u8, sg_u8, s2g, wu_u8, su_u8, s2u, x_c, expert_offsets_after, sorted_pairs_after, fxn=fxn)[0]
+
+
+def cuda_nvfp4_moe_grouped_down(wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
+                                mid: Tensor, expert_offsets_after: Tensor,
+                                sorted_pairs_after: Tensor, E: int, K: int, M: int) -> Tensor:
+  """靜態格點 Grouped NVFP4 MoE Prefill down_proj（支援 8-warp BM=16 BF16 Tensor Core 與 BM=4 SIMT 後備）。"""
+  dev = wd_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  E_w, O, I_half = (int(d) for d in wd_u8.shape)
+  assert E_w == E
+  I = I_half * 2
+
+  use_hw = _supports_hw_fp4(dev)
+  use_tc = use_hw and (O % 64 == 0) and (I % 128 == 0)
+  if use_tc:
+    name, src = build_nvfp4_moe_grouped_tc_down_src(O, I)
+    g0 = O // 64
+    threads = 256
+  else:
+    name, src = build_nvfp4_moe_grouped_down_src(O, I, use_hw)
+    g0 = ceildiv(O, 4)
+    threads = 128
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  m_c = _as_contig(mid, dtypes.float32)
+  out = Tensor.empty((M * K, O), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=M * K * O * I * 2, mem=E * O * (I // 2 + I // 16))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(threads, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(E, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(wd_u8, sd_u8, s2d, m_c, expert_offsets_after, sorted_pairs_after, fxn=fxn)[0]
+
+
+def cuda_quant_nvfp4(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int = 1) -> tuple[Tensor, Tensor, Tensor]:
+  """動態將 FP32 活化量化為 NVFP4（per-row 動態 row_s2 + block-16 UE4M3 + E2M1x2），供 sm_121a m16n8k64 TC 使用。"""
+  I = int(x.shape[-1])
+  assert I % 64 == 0
+  m_rows = int(x.numel()) // I
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  has_pb = pos_buf is not None
+  name, src = build_quant_nvfp4_src(m_rows, I, rows_per_tok, has_pb)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  out_q = Tensor.empty((m_rows, I // 2), dtype=dtypes.uint8, device=dev)
+  out_sc = Tensor.empty((m_rows, I // 16), dtype=dtypes.uint8, device=dev)
+  out_s2 = Tensor.empty((m_rows,), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=m_rows * I * 6, mem=m_rows * (I * 4 + I // 2 + I // 16 + 4))
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(m_rows, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out_q.custom_kernel(out_sc, out_s2, x_c, *extra, fxn=fxn)
+  return res[0], res[1], res[2]
+
+
+def cuda_moe_group_sort_tiles(sel: Tensor, pos_buf: Tensor, E: int, K: int, M: int,
+                              tile_m: int = 128) -> tuple[Tensor, Tensor, Tensor]:
+  """GPU 計數排序並依 TILE_M 切片產生負載均衡的 tile_meta [max_tiles, 3] = (eid, start, cnt)。"""
+  dev = sel.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  max_tiles = (M * K) // tile_m + E
+  name, src = build_moe_group_sort_tiles_src(E, K, M, tile_m)
+  lib = _compile_cuda(dev, name, src)
+
+  sel_c = _as_contig(sel, dtypes.int32)
+  sorted_pairs = Tensor.empty((M * K,), dtype=dtypes.int32, device=dev)
+  tile_meta = Tensor.empty((max_tiles, 3), dtype=dtypes.int32, device=dev)
+  tile_count = Tensor.empty((1,), dtype=dtypes.int32, device=dev)
+  est = Estimates(ops=M * K * 4 + E * 2, mem=M * K * 8 + max_tiles * 12)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = sorted_pairs.custom_kernel(tile_meta, tile_count, sel_c, pos_buf, fxn=fxn)
+  return res[0], res[1], res[2]
+
+
+def cuda_moe_init_shared_out(sh_out: Tensor, sh_gate: Tensor,
+                             sh_gate_stride: int = 1, sh_gate_offset: int = 0,
+                             pos_buf: Tensor | None = None) -> Tensor:
+  """以 sh_out * sigmoid(sh_gate) 初始化 [M, D] 輸出緩衝，供後續 NVFP4 FP4TC Down atomicAdd 累加。"""
+  dev = sh_out.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  M, D = int(sh_out.shape[0]), int(sh_out.shape[1])
+  assert D % 4 == 0
+  has_pb = pos_buf is not None
+  name, src = build_moe_init_shared_out_src(D, sh_gate_stride, sh_gate_offset, has_pb)
+  lib = _compile_cuda(dev, name, src)
+
+  sh_c = _as_contig(sh_out, dtypes.float32)
+  sg_c = _as_contig(sh_gate, dtypes.float32)
+  out = Tensor.empty((M, D), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(D // 4, 256)
+  est = Estimates(ops=M * D * 2, mem=M * D * 8)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(sh_c, sg_c, *extra, fxn=fxn)[0]
+
+
+def cuda_nvfp4_moe_grouped_fp4tc_gu(
+    wg_u8: Tensor, sg_u8: Tensor, s2g: Tensor,
+    wu_u8: Tensor, su_u8: Tensor, s2u: Tensor,
+    x_q: Tensor, x_sc: Tensor, x_s2: Tensor,
+    sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
+    E: int, K: int, M: int,
+) -> Tensor:
+  """Blackwell sm_121a 原生 m16n8k64 NVFP4 TC 分組融合 gate+up+SiLU，輸出 rank-ordered [M*K, O] FP32。"""
+  dev = wg_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O = int(wg_u8.shape[1])
+  I = int(wg_u8.shape[2]) * 2
+  assert I % 64 == 0 and O % 64 == 0
+  max_tiles = int(tile_meta.shape[0])
+  name, src = build_nvfp4_moe_grouped_fp4tc_gu_src(O, I, K)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  mid_rank = Tensor.empty((M * K, O), dtype=dtypes.float32, device=dev)
+  g0 = O // 64
+  est = Estimates(ops=M * K * O * I * 4, mem=E * O * (I + I // 8) + M * K * O * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(max_tiles, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return mid_rank.custom_kernel(
+    wg_u8, sg_u8, s2g, wu_u8, su_u8, s2u, x_q, x_sc, x_s2, sorted_pairs, tile_meta, tile_count, fxn=fxn
+  )[0]
+
+
+def cuda_nvfp4_moe_grouped_fp4tc_down_add(
+    out_buf: Tensor,
+    wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
+    mid_q: Tensor, mid_sc: Tensor, mid_s2: Tensor,
+    weights: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
+    E: int, K: int, M: int,
+) -> Tensor:
+  """Blackwell sm_121a 原生 m16n8k64 NVFP4 TC 分組 down_proj + 權重融合 atomicAdd 至 out_buf [M, O]。"""
+  dev = wd_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O = int(wd_u8.shape[1])
+  I = int(wd_u8.shape[2]) * 2
+  assert I % 64 == 0 and O % 128 == 0
+  max_tiles = int(tile_meta.shape[0])
+  name, src = build_nvfp4_moe_grouped_fp4tc_down_src(O, I, K)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(weights, dtypes.float32)
+  g1 = O // 128
+  est = Estimates(ops=M * K * O * I * 2, mem=E * O * (I // 2 + I // 16) + M * O * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(max_tiles, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out_buf.custom_kernel(
+    wd_u8, sd_u8, s2d, mid_q, mid_sc, mid_s2, w_c, sorted_pairs, tile_meta, tile_count, fxn=fxn
+  )[0]
+
+
+def cuda_mxfp8_dense_gemv(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor) -> Tensor:
+  """執行原生 MXFP8 Dense GEMV（w_u8 [O, I] E4M3FN + w_scale_u8 [O, I//32] UE8M0，L1::no_allocate）。"""
+  dev = w_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  assert w_u8.ndim == 2 and w_scale_u8.ndim == 2
+  O, I = (int(d) for d in w_u8.shape)
+  M = int(x.shape[0])
+  assert I % 32 == 0 and int(w_scale_u8.shape[0]) == O and int(w_scale_u8.shape[1]) == I // 32
+  assert int(x.shape[-1]) == I and M <= 65535
+
+  name, src = build_mxfp8_dense_gemv_src(O, I)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  s_c = _as_contig(w_scale_u8, dtypes.uint8)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(O, 8)
+  est = Estimates(ops=M * O * I * 2, mem=O * (I + I // 32) + M * (I + O) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, s_c, x_c, fxn=fxn)[0]
+
+
+def cuda_mxfp8_gate_up_silu(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+  """融合 Shared Expert MXFP8 gate+up+SiLU（M < 16 單核融合；M >= 16 走 Tensor Core + packed SiLU）。"""
+  M = int(x.shape[0])
+  O2, I = (int(d) for d in w_gu_u8.shape)
+  assert O2 % 2 == 0 and I % 32 == 0
+  O = O2 // 2
+  if M >= 16:
+    gu = cuda_mxfp8_dense_gemm(w_gu_u8, s_gu_u8, x, pos_buf=pos_buf)
+    return cuda_silu_mul_packed(gu, pos_buf=pos_buf)
+  dev = w_gu_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  name, src = build_mxfp8_gate_up_silu_src(O, I)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(O, 4)
+  est = Estimates(ops=M * O2 * I * 2, mem=O2 * (I + I // 32) + M * (I + O) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_gu_u8, s_gu_u8, x_c, fxn=fxn)[0]
+
+
+def cuda_quant_mxfp8(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int = 1) -> tuple[Tensor, Tensor]:
+  """動態將 FP32 活化量化為 MXFP8（E4M3FN + block-32 UE8M0 尺度），供 sm_121a m16n8k32 硬體 TC 使用。"""
+  I = int(x.shape[-1])
+  assert I % 64 == 0
+  m_rows = int(x.numel()) // I
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  has_pb = pos_buf is not None
+  name, src = build_quant_mxfp8_src(m_rows, I, rows_per_tok, has_pb)
+  lib = _compile_cuda(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  out_q = Tensor.empty((m_rows, I), dtype=dtypes.uint8, device=dev)
+  out_sc = Tensor.empty((m_rows, I // 32), dtype=dtypes.uint8, device=dev)
+  g1 = ceildiv(I // 32, 32)
+  est = Estimates(ops=m_rows * I * 4, mem=m_rows * (I * 5 + I // 32))
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(m_rows, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out_q.custom_kernel(out_sc, x_c, *extra, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_mxfp8_dense_gemm_128x128_hw(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor,
+                                     pos_buf: Tensor | None = None) -> Tensor:
+  """Blackwell sm_121a 原生 m16n8k32.kind::mxf8f6f4 128x128 雙緩衝 L2-Swizzle Dense GEMM（支援原生 w_scale 與非 128 倍數 O）。"""
+  dev = w_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O, I = (int(d) for d in w_u8.shape)
+  M = int(x.shape[0])
+  assert I % 64 == 0 and O % 2 == 0 and int(x.shape[-1]) == I
+  has_pb = pos_buf is not None
+
+  x_q, x_sc = cuda_quant_mxfp8(x, pos_buf=pos_buf)
+  name, src = build_mxfp8_dense_gemm_128x128_hw_src(M, O, I, has_pb)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  ws_c = _as_contig(w_scale_u8, dtypes.uint8)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+  g0 = ceildiv(O, 128)
+  g1 = ceildiv(M, 128)
+  est = Estimates(ops=M * O * I * 2, mem=O * (I + I // 32) + M * (I + I // 32 + O * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, ws_c, x_q, x_sc, *extra, fxn=fxn)[0]
+
+
+def cuda_mxfp8_dense_gemm_tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+  """Blackwell BF16 Tensor Core MXFP8 Prefill GEMM（M < 128 後備，支援 pos_buf[1] 遮罩）。"""
+  dev = w_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O, I = (int(d) for d in w_u8.shape)
+  M = int(x.shape[0])
+  assert I % 32 == 0 and int(x.shape[-1]) == I
+  has_pb = pos_buf is not None
+
+  name, src, MT = build_mxfp8_dense_gemm_tc_src(M, O, I, has_pb)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  s_c = _as_contig(w_scale_u8, dtypes.uint8)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  g0 = ceildiv(O, 64)  # 4 warps * NT=2 * 8 cols = 64 cols/block
+  g1 = ceildiv(M, MT * 16)
+  est = Estimates(ops=M * O * I * 2, mem=g1 * O * (I + I // 32) + M * (I + O) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, s_c, x_c, *extra, fxn=fxn)[0]
+
+
+def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+  """MXFP8 投影：M < 4 走 GEMV，4 <= M < 16 走 BM=8，16 <= M < 128 走 BF16 TC，M >= 128 走 sm_121a 原生 MXFP8 128x128 TC。"""
+  M = int(x.shape[0])
+  if M < 4:
+    return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
+  dev = w_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O, I = (int(d) for d in w_u8.shape)
+  if M >= 128 and I % 64 == 0 and O % 2 == 0 and _supports_hw_fp4(dev):
+    return cuda_mxfp8_dense_gemm_128x128_hw(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+  if M >= 16:
+    return cuda_mxfp8_dense_gemm_tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+  assert I % 32 == 0 and int(w_scale_u8.shape[0]) == O and int(w_scale_u8.shape[1]) == I // 32
+  assert int(x.shape[-1]) == I
+
+  name, src = build_mxfp8_dense_gemm_bm8_src(M, O, I)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  s_c = _as_contig(w_scale_u8, dtypes.uint8)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(O, 4)
+  g1 = ceildiv(M, 8)
+  est = Estimates(ops=M * O * I * 2, mem=g1 * O * (I + I // 32) + M * (I + O) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, s_c, x_c, fxn=fxn)[0]
+
+
+def cuda_bf16_gemv(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none") -> Tensor:
+  """BF16 權重 x FP32 輸入的精確向量化 GEMV（L1::no_allocate）。"""
+  dev = w_bf16.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O, I = (int(d) for d in w_bf16.shape)
+  M = int(x.shape[0])
+  assert I % 8 == 0 and int(x.shape[-1]) == I
+
+  name, src = build_bf16_gemv_src(O, I, scale, act)
+  lib = _compile_cuda(dev, name, src)
+
+  w_c = _as_contig(w_bf16, dtypes.bfloat16)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
+  rpw = 1 if O <= 512 else 2
+  g0 = ceildiv(O, 4 * rpw)
+  est = Estimates(ops=M * O * I * 2, mem=M * (O * I * 2 + (I + O) * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, x_c, fxn=fxn)[0]
+
+
+def cuda_bf16_gemm_bm8(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none",
+                       pos_buf: Tensor | None = None) -> Tensor:
+  """BF16 權重 x FP32 輸入的 BM=8 暫存器分塊 prefill GEMM（可選 pos_buf[1] 跳過 padding 列）。"""
+  dev = w_bf16.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  O, I = (int(d) for d in w_bf16.shape)
+  M = int(x.shape[0])
+  assert I % 8 == 0 and int(x.shape[-1]) == I
+
+  has_pb = pos_buf is not None
+  name, src = build_bf16_gemm_bm8_src(M, O, I, scale, act, has_pb=has_pb)
+  lib = _compile_cuda(dev, name, src)
+
+  w_c = _as_contig(w_bf16, dtypes.bfloat16)
+  x_c = _as_contig(x, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(O, 4)
+  g1 = ceildiv(M, 8)
+  est = Estimates(ops=M * O * I * 2, mem=g1 * O * I * 2 + M * (I + O) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  if pos_buf is not None:
+    return out.custom_kernel(w_c, x_c, pos_buf, fxn=fxn)[0]
+  return out.custom_kernel(w_c, x_c, fxn=fxn)[0]
+
+
+def cuda_bf16_linear(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none",
+                     pos_buf: Tensor | None = None) -> Tensor:
+  """BF16 線性投影入口：M < 4 走 GEMV，M >= 4 走 BM=8 GEMM。"""
+  orig = x.shape[:-1]
+  x2 = x.reshape(-1, int(x.shape[-1]))
+  M = int(x2.shape[0])
+  if M >= 4:
+    y = cuda_bf16_gemm_bm8(w_bf16, x2, scale=scale, act=act, pos_buf=pos_buf)
+  else:
+    y = cuda_bf16_gemv(w_bf16, x2, scale=scale, act=act)
+  return y.reshape(*orig, int(w_bf16.shape[0]))
+
+
+def cuda_bf16_gemv_hc_mix(up_w: Tensor, mix_mid: Tensor, xn: Tensor, hc_count: int = 4) -> Tensor:
+  """融合 GatedResidual up_w + sigmoid + 乘 xn + hc_count 流平均（BF16 後備版本）。"""
+  dev = up_w.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  HC_D, LR = (int(d) for d in up_w.shape)
+  assert HC_D % hc_count == 0 and LR % 8 == 0
+  D = HC_D // hc_count
+  M = int(mix_mid.shape[0])
+  assert int(mix_mid.shape[1]) == LR and int(xn.shape[0]) == M and int(xn.shape[1]) == HC_D
+
+  name, src = build_bf16_hc_mix_src(D, hc_count, LR)
+  lib = _compile_cuda(dev, name, src)
+
+  w_c = _as_contig(up_w, dtypes.bfloat16)
+  m_c = _as_contig(mix_mid, dtypes.float32)
+  xn_c = _as_contig(xn, dtypes.float32)
+  out = Tensor.empty((M, D), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(D, 4)
+  est = Estimates(ops=M * HC_D * LR * 2, mem=M * (HC_D * LR * 2 + (HC_D + LR + D) * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(w_c, m_c, xn_c, fxn=fxn)[0]
+
+
+def cuda_grouped_rmsnorm(x: Tensor, w: Tensor, count: int, dim: int, eps: float = 1e-6,
+                         pos_buf: Tensor | None = None, out_bf16: bool = False) -> Tensor:
+  """分組 RMSNorm：x [..., count*dim] f32, w [count*dim] f32 -> f32（或 out_bf16=True 輸出 uint16 BF16，支援 pos_buf[1] 遮罩）。"""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA") and dim % 4 == 0
+  orig = x.shape[:-1]
+  x2 = x.reshape(-1, count * dim)
+  M = int(x2.shape[0])
+  has_pb = pos_buf is not None
+
+  name = f"q38_grp_rmsnorm_{count}_{dim}_{int(out_bf16)}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  if out_bf16:
+    out_ct = "unsigned short"
+    out_ptr_decl = "uint2* o4 = reinterpret_cast<uint2*>(out) + base4;"
+    out_store_stmt = (
+      "__nv_bfloat162 b0 = __floats2bfloat162_rn(y0, y1);\n"
+      "    __nv_bfloat162 b1 = __floats2bfloat162_rn(y2, y3);\n"
+      "    o4[i] = make_uint2(*reinterpret_cast<unsigned int*>(&b0), *reinterpret_cast<unsigned int*>(&b1));"
+    )
+    out_dt = dtypes.uint16
+    mem_b = M * count * dim * 6 + count * dim * 4
+  else:
+    out_ct = "float"
+    out_ptr_decl = "float4* o4 = reinterpret_cast<float4*>(out) + base4;"
+    out_store_stmt = "o4[i] = make_float4(y0, y1, y2, y3);"
+    out_dt = dtypes.float32
+    mem_b = M * count * dim * 8 + count * dim * 4
+
+  src = _GROUPED_RMSNORM_TMPL.format(
+    name=name, out_ct=out_ct, pb_param=pb_param, pb_guard=pb_guard,
+    out_ptr_decl=out_ptr_decl, out_store_stmt=out_store_stmt,
+    count=count, dim=dim, eps=repr(float(eps)),
+  )
+  lib = _compile_cuda(dev, name, src)
+
+  x_c = _as_contig(x2, dtypes.float32)
+  w_c = _as_contig(w, dtypes.float32)
+  out = Tensor.empty((M, count * dim), dtype=out_dt, device=dev)
+  est = Estimates(ops=M * count * dim * 4, mem=mem_b)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(count, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(x_c, w_c, *extra, fxn=fxn)[0].reshape(*orig, count * dim)
+
+
+def cuda_grouped_rmsnorm_bf16(x: Tensor, w: Tensor, count: int, dim: int, eps: float = 1e-6,
+                              pos_buf: Tensor | None = None) -> Tensor:
+  """分組 RMSNorm 並直接輸出 BF16 (uint16)，將 Prefill GatedResidual 中繼頻寬減半。"""
+  return cuda_grouped_rmsnorm(x, w, count, dim, eps=eps, pos_buf=pos_buf, out_bf16=True)
+
+
+def cuda_hc_inject_add(hyper_x: Tensor, sub_out: Tensor, inj_w: Tensor, hc_count: int = 4,
+                       pos_buf: Tensor | None = None) -> Tensor:
+  """融合 hyper_x + sub_out * inj_w（[M, HC*D]，支援 pos_buf[1] 遮罩）。"""
+  dev = hyper_x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  orig = hyper_x.shape[:-1]
+  hc_d = int(hyper_x.shape[-1])
+  D = hc_d // hc_count
+  assert D % 4 == 0
+  M = int(hyper_x.numel()) // hc_d
+  has_pb = pos_buf is not None
+
+  name = f"q38_hc_inject_{hc_count}_{D}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _HC_INJECT_ADD_TMPL.format(name=name, hc=hc_count, d4=D // 4, pb_param=pb_param, pb_guard=pb_guard)
+  lib = _compile_cuda(dev, name, src)
+
+  h_c = _as_contig(hyper_x, dtypes.float32)
+  s_c = _as_contig(sub_out, dtypes.float32)
+  i_c = _as_contig(inj_w, dtypes.float32)
+  out = Tensor.empty((M, hc_d), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(hc_count * (D // 4), 256)
+  est = Estimates(ops=M * hc_d * 2, mem=M * (hc_d * 2 + D + hc_count) * 4)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(h_c, s_c, i_c, *extra, fxn=fxn)[0].reshape(*orig, hc_d)
+
+
+def cuda_expand_hyper_x(emb: Tensor, hc_count: int = 4, pos_buf: Tensor | None = None) -> Tensor:
+  """將 [1, T, D] 嵌入展開成 [1, T, HC*D]（支援 pos_buf[1] 遮罩，避免短提示拷貝整個 T_CHUNK）。"""
+  dev = emb.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, D = (int(d) for d in emb.shape)
+  assert B == 1 and D % 4 == 0
+  has_pb = pos_buf is not None
+  name = f"q38_expand_hx_{hc_count}_{D}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _EXPAND_HYPER_X_TMPL.format(name=name, hc=hc_count, d4=D // 4, pb_param=pb_param, pb_guard=pb_guard)
+  lib = _compile_cuda(dev, name, src)
+
+  e_c = _as_contig(emb, dtypes.float32)
+  out = Tensor.empty((1, T, hc_count * D), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(hc_count * (D // 4), 256)
+  est = Estimates(ops=T * hc_count * D, mem=T * (hc_count + 1) * D * 4)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(T, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(e_c, *extra, fxn=fxn)[0]
+
+
+def cuda_router_topk(logits: Tensor, k: int = 10, norm_topk: bool = True,
+                     num_experts: int | None = None, pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
+  """GPU 端 FP32 Softmax + 精確 Top-K（支援 logits=[M, E+1] 融合 shared_gate 與 pos_buf[1] 遮罩）。"""
+  dev = logits.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  M, stride = int(logits.shape[0]), int(logits.shape[1])
+  E = stride if num_experts is None else int(num_experts)
+  assert E <= 1024 and k <= 32 and k <= E and E <= stride
+  has_pb = pos_buf is not None
+
+  name, src = build_router_topk_src(E, stride, k, norm_topk, has_pb)
+  lib = _compile_cuda(dev, name, src)
+
+  l_c = _as_contig(logits, dtypes.float32)
+  out_sel = Tensor.empty((M * k,), dtype=dtypes.int32, device=dev)
+  out_w = Tensor.empty((M, k), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+  est = Estimates(ops=M * E * (k + 4), mem=M * (E * 4 + k * 8))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(M, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out_sel.custom_kernel(out_w, l_c, *extra, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_silu_mul(g: Tensor, u: Tensor) -> Tensor:
+  """向量化 float4 SiLU(g) * u。"""
+  dev = g.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  n = int(g.numel())
+  assert n == int(u.numel()) and n % 4 == 0
+  n4 = n // 4
+
+  name = f"q38_silu_mul_{n4}"
+  src = _SILU_MUL_TMPL.format(name=name, n4=n4)
+  lib = _compile_cuda(dev, name, src)
+
+  g_c = _as_contig(g, dtypes.float32)
+  u_c = _as_contig(u, dtypes.float32)
+  out = Tensor.empty(g.shape, dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(n4, 256)
+  est = Estimates(ops=n * 4, mem=n * 12)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(g_c, u_c, fxn=fxn)[0]
+
+
+def cuda_silu_mul_packed(gu: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+  """對合併張量 [M, 2*O] 執行 SiLU(gu[:, :O]) * gu[:, O:] -> [M, O]（支援 pos_buf[1] 遮罩）。"""
+  dev = gu.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  M, O2 = int(gu.shape[0]), int(gu.shape[1])
+  assert O2 % 8 == 0
+  O = O2 // 2
+  o4 = O // 4
+  has_pb = pos_buf is not None
+
+  name = f"q38_silu_mul_pk_{o4}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _SILU_MUL_PACKED_TMPL.format(name=name, o4=o4, pb_param=pb_param, pb_guard=pb_guard)
+  lib = _compile_cuda(dev, name, src)
+
+  gu_c = _as_contig(gu, dtypes.float32)
+  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(o4, 256)
+  est = Estimates(ops=M * O * 4, mem=M * O * 12)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(gu_c, *extra, fxn=fxn)[0]
+
+
+def cuda_add3(a: Tensor, b: Tensor, c: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+  """向量化 float4 a + b + c（支援 pos_buf[1] 遮罩）。"""
+  dev = a.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  n = int(a.numel())
+  assert n == int(b.numel()) == int(c.numel()) and n % 4 == 0
+  row_w = int(a.shape[-1])
+  assert row_w % 4 == 0
+  M = n // row_w
+  row4 = row_w // 4
+  has_pb = pos_buf is not None
+
+  name = f"q38_add3_{row4}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _ADD3_TMPL.format(name=name, row4=row4, pb_param=pb_param, pb_guard=pb_guard)
+  lib = _compile_cuda(dev, name, src)
+
+  a_c = _as_contig(a, dtypes.float32)
+  b_c = _as_contig(b, dtypes.float32)
+  c_c = _as_contig(c, dtypes.float32)
+  out = Tensor.empty(a.shape, dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(row4, 256)
+  est = Estimates(ops=n * 2, mem=n * 16)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(a_c, b_c, c_c, *extra, fxn=fxn)[0]
+
+
+def cuda_gather_last_row(x: Tensor, pos_buf: Tensor, out_last_buf: Tensor) -> Tensor:
+  """複製 x[0, pos_buf[1] - 1, :] 至 out_last_buf[0, 0, :]（用於靜態 T_CHUNK prefill 結尾）。"""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  C = int(x.shape[-1])
+  assert C % 4 == 0
+  c4 = C // 4
+  name = f"q38_gather_last_{c4}"
+  src = _GATHER_LAST_ROW_TMPL.format(name=name, c4=c4)
+  lib = _compile_cuda(dev, name, src)
+  x_c = _as_contig(x, dtypes.float32)
+  g0 = ceildiv(c4, 256)
+  est = Estimates(ops=C, mem=C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out_last_buf.custom_kernel(x_c, pos_buf, fxn=fxn)[0]
+
+
+def cuda_moe_weighted_sum_add(d: Tensor, weights: Tensor, sh_out: Tensor, sh_gate: Tensor,
+                              k: int = 10, sh_gate_stride: int = 1, sh_gate_offset: int = 0,
+                              pos_buf: Tensor | None = None) -> Tensor:
+  """融合 MoE top-k 加權加總與 shared expert sigmoid gate 殘差加總。"""
+  dev = d.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  M, D = int(sh_out.shape[0]), int(sh_out.shape[1])
+  assert D % 4 == 0 and int(d.shape[0]) == M * k and int(d.shape[1]) == D
+  has_pb = pos_buf is not None
+
+  name = f"q38_moe_wsum_add_{k}_{D}_{sh_gate_stride}_{sh_gate_offset}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _MOE_WEIGHTED_SUM_ADD_TMPL.format(
+    name=name, K=k, d4=D // 4, sg_stride=sh_gate_stride, sg_off=sh_gate_offset,
+    pb_param=pb_param, pb_guard=pb_guard,
+  )
+  lib = _compile_cuda(dev, name, src)
+
+  d_c = _as_contig(d, dtypes.float32)
+  w_c = _as_contig(weights, dtypes.float32)
+  s_c = _as_contig(sh_out, dtypes.float32)
+  g_c = _as_contig(sh_gate, dtypes.float32)
+  out = Tensor.empty((M, D), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  g0 = ceildiv(D // 4, 256)
+  est = Estimates(ops=M * D * (2 * k + 3), mem=M * ((k + 2) * D + k + 1) * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(d_c, w_c, s_c, g_c, *extra, fxn=fxn)[0]
+
+
+def cuda_nvfp4_ple_decode(raw_rows_u8: Tensor, scale2_f32: Tensor,
+                          pos_buf: Tensor | None = None, rows_per_tok: int = 16,
+                          row_dim: int = 128) -> Tensor:
+  """GPU decode [N_ROWS, row_dim//2 + row_dim//16] uint8 NVFP4 PLE rows to [N_ROWS, row_dim] float32."""
+  dev = raw_rows_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  row_bytes = row_dim // 2 + row_dim // 16
+  assert raw_rows_u8.ndim == 2 and int(raw_rows_u8.shape[1]) == row_bytes, f"expected {row_bytes}, got {raw_rows_u8.shape}"
+  n_rows = int(raw_rows_u8.shape[0])
+  assert n_rows > 0
+  has_pb = pos_buf is not None
+
+  name, src = build_ple_nvfp4_decode_src(n_rows, rows_per_tok=rows_per_tok, has_pb=has_pb, row_dim=row_dim)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  r_c = _as_contig(raw_rows_u8, dtypes.uint8)
+  s2_c = _as_contig(scale2_f32, dtypes.float32)
+  out = Tensor.empty((n_rows, row_dim), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  g0 = ceildiv(n_rows, 2)
+  est = Estimates(ops=n_rows * row_dim * 2, mem=n_rows * (row_bytes + row_dim * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(row_dim, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(r_c, s2_c, *extra, fxn=fxn)[0]
+
+
+def cuda_mxfp8_ple_decode(raw_rows_u8: Tensor, pos_buf: Tensor | None = None,
+                          rows_per_tok: int = 16, row_dim: int = 128) -> Tensor:
+  """GPU decode [N_ROWS, row_dim + row_dim//32] uint8 MXFP8 PLE rows to [N_ROWS, row_dim] float32."""
+  dev = raw_rows_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  row_bytes = row_dim + row_dim // 32
+  assert raw_rows_u8.ndim == 2 and int(raw_rows_u8.shape[1]) == row_bytes, f"expected {row_bytes}, got {raw_rows_u8.shape}"
+  n_rows = int(raw_rows_u8.shape[0])
+  assert n_rows > 0
+  has_pb = pos_buf is not None
+
+  name, src = build_ple_mxfp8_decode_src(n_rows, rows_per_tok=rows_per_tok, has_pb=has_pb, row_dim=row_dim)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  r_c = _as_contig(raw_rows_u8, dtypes.uint8)
+  out = Tensor.empty((n_rows, row_dim), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  est = Estimates(ops=n_rows * row_dim * 2, mem=n_rows * (row_bytes + row_dim * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(row_dim, "lidx0")
+    gidx0 = UOp.special(n_rows, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(r_c, *extra, fxn=fxn)[0]
+
+
+def cuda_bf16_ple_decode(raw_rows_u8: Tensor, pos_buf: Tensor | None = None,
+                         rows_per_tok: int = 16, row_dim: int = 128) -> Tensor:
+  """GPU decode [N_ROWS, row_dim * 2] uint8 BF16 PLE rows to [N_ROWS, row_dim] float32."""
+  dev = raw_rows_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  row_bytes = row_dim * 2
+  assert raw_rows_u8.ndim == 2 and int(raw_rows_u8.shape[1]) == row_bytes, f"expected {row_bytes}, got {raw_rows_u8.shape}"
+  n_rows = int(raw_rows_u8.shape[0])
+  assert n_rows > 0
+  has_pb = pos_buf is not None
+
+  name, src = build_ple_bf16_decode_src(n_rows, rows_per_tok=rows_per_tok, has_pb=has_pb, row_dim=row_dim)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  r_c = _as_contig(raw_rows_u8, dtypes.uint8)
+  out = Tensor.empty((n_rows, row_dim), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  est = Estimates(ops=n_rows * row_dim, mem=n_rows * (row_bytes + row_dim * 4))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(row_dim, "lidx0")
+    gidx0 = UOp.special(n_rows, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(r_c, *extra, fxn=fxn)[0]
+
+
+def cuda_ple_gate_and_norm(k: Tensor, v: Tensor, q: Tensor, norm_conv_w: Tensor,
+                           hc_count: int = 4, eps: float = 1e-6,
+                           pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
+  """融合 PLE 閘控計算與 norm_conv 分組 RMSNorm，回傳 (gated, conv_in)（支援 pos_buf[1] 遮罩）。"""
+  dev = k.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, hc_d = (int(d) for d in k.shape)
+  D = hc_d // hc_count
+  assert D % 4 == 0
+  M = B * T
+  has_pb = pos_buf is not None
+
+  name = f"q38_ple_gate_norm_{hc_count}_{D}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _PLE_GATE_AND_NORM_TMPL.format(
+    name=name, hc=hc_count, dim=D, inv_sqrt_d=repr(float(D ** -0.5)), eps=repr(float(eps)),
+    pb_param=pb_param, pb_guard=pb_guard,
+  )
+  lib = _compile_cuda(dev, name, src)
+
+  k_c = _as_contig(k, dtypes.float32)
+  v_c = _as_contig(v, dtypes.float32)
+  q_c = _as_contig(q, dtypes.float32)
+  w_c = _as_contig(norm_conv_w, dtypes.float32)
+  gated = Tensor.empty((B, T, hc_d), dtype=dtypes.float32, device=dev)
+  conv_in = Tensor.empty((B, T, hc_d), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=M * hc_d * 8, mem=M * (hc_d * 4 + D) * 4)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(hc_count, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = gated.custom_kernel(conv_in, k_c, v_c, q_c, w_c, *extra, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_gdn_recurrence(q: Tensor, k: Tensor, v: Tensor, beta: Tensor, g: Tensor,
+                        state: Tensor, reset: bool = False) -> tuple[Tensor, Tensor]:
+  """Gated DeltaNet 遞迴更新（M0b 非原地版本，保留相容性）。"""
+  dev = q.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, H_K, K_DIM = (int(d) for d in q.shape)
+  H_V = int(v.shape[2])
+  assert K_DIM == 128 and int(v.shape[3]) == 128 and H_V % H_K == 0
+  assert tuple(int(d) for d in state.shape) == (B, H_V, 128, 128)
+
+  name, src = build_gdn_recurrence_src(T, H_K, H_V, reset)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  q_c = _as_contig(q, dtypes.float32)
+  k_c = _as_contig(k, dtypes.float32)
+  v_c = _as_contig(v, dtypes.float32)
+  b_c = _as_contig(beta, dtypes.float32)
+  g_c = _as_contig(g, dtypes.float32)
+  s_c = _as_contig(state, dtypes.float32)
+  out = Tensor.empty((B, T, H_V, 128), dtype=dtypes.float32, device=dev)
+  state_out = Tensor.empty((B, H_V, 128, 128), dtype=dtypes.float32, device=dev)
+
+  est = Estimates(ops=B * T * H_V * 128 * 128 * 4, mem=B * H_V * 128 * 128 * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(B * H_V, "gidx0")
+    gidx1 = UOp.special(32, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(state_out, q_c, k_c, v_c, b_c, g_c, s_c, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_gdn_recurrence_chunkwise_inplace(
+    conv_out: Tensor, b_raw: Tensor, a_raw: Tensor,
+    neg_exp_a: Tensor, dt_bias: Tensor,
+    state: Tensor, pos_buf: Tensor,
+    h_k: int, h_v: int,
+    ba_stride: int | None = None, b_offset: int = 0, a_offset: int = 0,
+) -> Tensor:
+  """分塊並行 WY-Transform GDN 遞迴（C=64 TF32 Tensor Core + 精確 FP32 狀態，支援尾塊遮罩與續接）。"""
+  dev = conv_out.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, C = (int(d) for d in conv_out.shape)
+  assert T >= 64 and T % 64 == 0 and C == h_k * 256 + h_v * 128 and h_v % h_k == 0
+  assert tuple(int(d) for d in state.shape) == (B, h_v, 128, 128)
+  stride_use = h_v if ba_stride is None else int(ba_stride)
+  n_chunks = T // 64
+
+  n1, s1, n2, s2 = build_gdn_chunkwise_srcs(T, h_k, h_v, stride_use, b_offset, a_offset)
+  lib1 = _compile_cuda_fp4(dev, n1, s1)
+  lib2 = _compile_cuda_fp4(dev, n2, s2)
+
+  c_c = _as_contig(conv_out, dtypes.float32)
+  b_c = _as_contig(b_raw, dtypes.float32)
+  a_c = b_c if a_raw is b_raw else _as_contig(a_raw, dtypes.float32)
+  na_c = _as_contig(neg_exp_a, dtypes.float32)
+  dt_c = _as_contig(dt_bias, dtypes.float32)
+
+  w_buf = Tensor.empty((B, h_v, T, 128), dtype=dtypes.float32, device=dev)
+  u_pre_buf = Tensor.empty((B, h_v, T, 128), dtype=dtypes.float32, device=dev)
+  q_g_buf = Tensor.empty((B, h_v, T, 128), dtype=dtypes.float32, device=dev)
+  k_g_buf = Tensor.empty((B, h_v, T, 128), dtype=dtypes.float32, device=dev)
+  m_attn_buf = Tensor.empty((B, h_v, n_chunks, 64, 64), dtype=dtypes.float32, device=dev)
+  g_last_buf = Tensor.empty((B, h_v, n_chunks), dtype=dtypes.float32, device=dev)
+  est1 = Estimates(ops=B * h_v * T * 128 * 128, mem=B * h_v * T * 128 * 20)
+
+  def fxn1(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(n_chunks, "gidx0")
+    gidx1 = UOp.special(B * h_v, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=n1, estimates=est1))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s1), UOp(Ops.BINARY, arg=lib1)))
+
+  r1 = w_buf.custom_kernel(
+    u_pre_buf, q_g_buf, k_g_buf, m_attn_buf, g_last_buf,
+    c_c, b_c, a_c, na_c, dt_c, pos_buf, fxn=fxn1,
+  )
+
+  out = Tensor.empty((B, T, h_v, 128), dtype=dtypes.float32, device=dev)
+  est2 = Estimates(ops=B * h_v * T * 128 * 128 * 4, mem=B * h_v * T * 128 * 20)
+
+  def fxn2(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(B * h_v, "gidx0")
+    gidx1 = UOp.special(4, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=n2, estimates=est2))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s2), UOp(Ops.BINARY, arg=lib2)))
+
+  return out.custom_kernel(state, r1[0], r1[1], r1[2], r1[3], r1[4], r1[5], pos_buf, fxn=fxn2)[0]
+
+
+def cuda_gdn_recurrence_fused_inplace(conv_out: Tensor, b_raw: Tensor, a_raw: Tensor,
+                                      neg_exp_a: Tensor, dt_bias: Tensor,
+                                      state: Tensor, pos_buf: Tensor,
+                                      h_k: int, h_v: int,
+                                      ba_stride: int | None = None, b_offset: int = 0, a_offset: int = 0,
+                                      force_sequential: bool = False) -> Tensor:
+  """原地融合 GDN 遞迴更新（T >= 64 且為 64 倍數時走分塊並行 WY TF32 TC；其餘走串列核）。"""
+  dev = conv_out.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, C = (int(d) for d in conv_out.shape)
+  if (not force_sequential) and T >= 64 and T % 64 == 0:
+    return cuda_gdn_recurrence_chunkwise_inplace(
+      conv_out, b_raw, a_raw, neg_exp_a, dt_bias, state, pos_buf,
+      h_k=h_k, h_v=h_v, ba_stride=ba_stride, b_offset=b_offset, a_offset=a_offset,
+    )
+  assert C == h_k * 256 + h_v * 128 and h_v % h_k == 0
+  assert tuple(int(d) for d in state.shape) == (B, h_v, 128, 128)
+  stride_use = h_v if ba_stride is None else int(ba_stride)
+
+  name, src = build_gdn_recurrence_fused_inplace_src(T, h_k, h_v, stride_use, b_offset, a_offset)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  c_c = _as_contig(conv_out, dtypes.float32)
+  b_c = _as_contig(b_raw, dtypes.float32)
+  a_c = b_c if a_raw is b_raw else _as_contig(a_raw, dtypes.float32)
+  na_c = _as_contig(neg_exp_a, dtypes.float32)
+  dt_c = _as_contig(dt_bias, dtypes.float32)
+  out = Tensor.empty((B, T, h_v, 128), dtype=dtypes.float32, device=dev)
+
+  est = Estimates(ops=B * T * h_v * 128 * 128 * 4, mem=B * h_v * 128 * 128 * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(B * h_v, "gidx0")
+    gidx1 = UOp.special(32, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(state, c_c, b_c, a_c, na_c, dt_c, pos_buf, fxn=fxn)[0]
+
+
+def cuda_rmsnorm_gated_sigmoid(core: Tensor, z: Tensor, norm_w: Tensor, eps: float = 1e-6,
+                               z_stride: int | None = None, z_offset: int = 0,
+                               pos_buf: Tensor | None = None) -> Tensor:
+  """融合 GDN 輸出 RMSNorm（直接權重，不加 1）x sigmoid(z)，支援偏移直讀合併 qkvza 與 pos_buf[1] 遮罩。"""
+  dev = core.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, H_V, D = (int(d) for d in core.shape)
+  assert D == 128 and int(norm_w.numel()) == 128
+  M = B * T
+  zs = (H_V * 128) if z_stride is None else int(z_stride)
+  assert zs % 4 == 0 and z_offset % 4 == 0
+  has_pb = pos_buf is not None
+
+  name = f"q38_rmsnorm_gated_sig_{H_V}_{zs // 4}_{z_offset // 4}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
+  src = _RMSNORM_GATED_SIGMOID_TMPL.format(
+    name=name, H_V=H_V, z_stride4=zs // 4, z_off4=z_offset // 4, eps=repr(float(eps)),
+    pb_param=pb_param, pb_guard=pb_guard,
+  )
+  lib = _compile_cuda(dev, name, src)
+
+  c_c = _as_contig(core, dtypes.float32)
+  z_c = _as_contig(z, dtypes.float32)
+  w_c = _as_contig(norm_w, dtypes.float32)
+  out = Tensor.empty((B, T, H_V * 128), dtype=dtypes.float32, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+
+  g0 = ceildiv(H_V, 4)
+  est = Estimates(ops=M * H_V * 128 * 6, mem=M * H_V * 128 * 12)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(M, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(c_c, z_c, w_c, *extra, fxn=fxn)[0]
+
+
+def cuda_causal_conv1d_silu(x: Tensor, weight: Tensor, state: Tensor, dilation: int = 1,
+                            reset: bool = False) -> tuple[Tensor, Tensor]:
+  """因果 depthwise conv1d + SiLU（M0b 非原地版本，保留相容性）。"""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T, C = (int(d) for d in x.shape)
+  C_w, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  assert C_w == C and tuple(int(d) for d in state.shape) == (B, s_len, C)
+
+  name, src = build_causal_conv1d_silu_src(B, T, C, K, dilation, reset)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  s_c = _as_contig(state, dtypes.float32)
+  out = Tensor.empty((B, T, C), dtype=dtypes.float32, device=dev)
+  state_out = Tensor.empty((B, s_len, C), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T * C * K * 2, mem=B * (T + s_len) * C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(state_out, x_c, w_c, s_c, fxn=fxn)
+  return res[0], res[1]
+
+
+def cuda_causal_conv1d_silu_inplace(x: Tensor, weight: Tensor, state: Tensor, pos_buf: Tensor,
+                                    dilation: int = 1, x_stride: int | None = None) -> Tensor:
+  """原地更新靜態快取的因果 depthwise conv1d + SiLU（支援偏移步距直讀與 pos_buf[1] 遮罩）。"""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T = int(x.shape[0]), int(x.shape[1])
+  C, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  xs = int(x.shape[2]) if x_stride is None else int(x_stride)
+  assert xs >= C and tuple(int(d) for d in state.shape) == (B, s_len, C)
+
+  name, src = build_causal_conv1d_silu_inplace_src(B, T, C, K, dilation, xs)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  out = Tensor.empty((B, T, C), dtype=dtypes.float32, device=dev)
+
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T * C * K * 2, mem=B * (T + s_len) * C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(state, x_c, w_c, pos_buf, fxn=fxn)[0]
+
+
+def cuda_qsa_prep_and_cache_update_fused(
+    fused_qkvi: Tensor, q_norm: Tensor, k_norm: Tensor, idx_q_norm: Tensor,
+    rope_cos: Tensor, rope_sin: Tensor,
+    kv_k_cache: Tensor, kv_v_cache: Tensor, idx_k_ring: Tensor,
+    pos_buf: Tensor,
+    h_q: int, h_kv: int, head_dim: int, rope_dim: int,
+    idx_n_heads: int, idx_head_dim: int, eps: float = 1e-6,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+  """從合併的 fused_qkvi 直讀 Q/gate/K/V/idx_qk，執行 RMSNorm+RoPE、無損 FP16 KV 與環形 idx_k 快取更新。"""
+  dev = fused_qkvi.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T = int(fused_qkvi.shape[0]), int(fused_qkvi.shape[1])
+  max_ctx = int(kv_k_cache.shape[2])
+  ring_size = int(idx_k_ring.shape[1])
+  threads = max(head_dim, idx_head_dim)
+  assert threads <= 256 and head_dim % 32 == 0 and idx_head_dim % 32 == 0
+
+  name, src = build_qsa_prep_cache_fused_src(
+    T, h_q, h_kv, head_dim, rope_dim, idx_n_heads, idx_head_dim, max_ctx, ring_size, eps
+  )
+  lib = _compile_cuda(dev, name, src)
+
+  qkvi_c = _as_contig(fused_qkvi, dtypes.float32)
+  q_out = Tensor.empty((B, T, h_q, head_dim), dtype=dtypes.float32, device=dev)
+  gate_out = Tensor.empty((B, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+  iq_out = Tensor.empty((B, T, idx_n_heads, idx_head_dim), dtype=dtypes.float32, device=dev)
+
+  g0 = h_q + h_kv + idx_n_heads + 1
+  g1 = B * T
+  est = Estimates(ops=B * T * (h_q + h_kv) * head_dim * 8, mem=B * T * (h_q * 3 + h_kv * 3) * head_dim * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(threads, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(g1, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = q_out.custom_kernel(
+    gate_out, iq_out, kv_k_cache, kv_v_cache, idx_k_ring,
+    qkvi_c, q_norm, k_norm, idx_q_norm, rope_cos, rope_sin, pos_buf,
+    fxn=fxn,
+  )
+  return res[0], res[1], res[2], res[3], res[4], res[5]
+
+
+def cuda_qsa_update_idx_blocks(
+    idx_k_ring_after: Tensor, idx_k_blk_cache: Tensor,
+    idx_k_norm: Tensor, rope_cos: Tensor, rope_sin: Tensor, pos_buf: Tensor,
+    T: int, compress_ratio: int, idx_head_dim: int, rope_dim: int, eps: float = 1e-6,
+) -> Tensor:
+  """從環形 idx_k_ring 彙整已湊滿 compress_ratio token 的無損 FP16 QSA indexer 區塊鍵，回傳 AFTER 句柄。"""
+  dev = idx_k_blk_cache.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B = int(idx_k_blk_cache.shape[0])
+  max_blocks = int(idx_k_blk_cache.shape[1])
+  ring_size = int(idx_k_ring_after.shape[1])
+
+  name, src = build_qsa_update_idx_blks_src(T, compress_ratio, idx_head_dim, rope_dim, max_blocks, ring_size, eps)
+  lib = _compile_cuda(dev, name, src)
+
+  g0 = ceildiv(T, compress_ratio) + 1
+  est = Estimates(ops=B * g0 * idx_head_dim * 12, mem=B * g0 * (compress_ratio + 1) * idx_head_dim * 2)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(idx_head_dim, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return idx_k_blk_cache.custom_kernel(idx_k_ring_after, idx_k_norm, rope_cos, rope_sin, pos_buf, fxn=fxn)[0]
+
+
+def cuda_qsa_indexer_topk(
+    iq: Tensor, idx_k_blk_after: Tensor,
+    pos_buf: Tensor, indexer_budget: int, compress_ratio: int,
+    idx_n_heads: int, idx_head_dim: int,
+    idx_scores_buf: Tensor | None = None,
+    sel_blocks_buf: Tensor | None = None,
+    sel_meta_buf: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+  """靜態形狀 GPU 無損 FP16 QSA Indexer（T>=64 走 FP16 TC 64x64 + T_SUB=512 子分塊）+ 3-pass (11+10+10) Radix-Select Top-K。"""
+  dev = iq.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  T = int(iq.shape[1])
+  max_blocks = int(idx_k_blk_after.shape[1])
+  block_topk = indexer_budget // compress_ratio
+  if sel_blocks_buf is None:
+    sel_blocks_buf = Tensor.empty((T, block_topk), dtype=dtypes.int32, device=dev)
+  if sel_meta_buf is None:
+    sel_meta_buf = Tensor.empty((T, 2), dtype=dtypes.int32, device=dev)
+
+  iq_c = _as_contig(iq, dtypes.float32)
+
+  if T >= 64 and idx_head_dim == 128:
+    t_sub_max = 512
+    sb_cur = sel_blocks_buf
+    sm_cur = sel_meta_buf
+    for t_sub_off in range(0, T, t_sub_max):
+      t_sub = min(t_sub_max, T - t_sub_off)
+      sc_buf = (
+        idx_scores_buf
+        if (idx_scores_buf is not None and T <= t_sub_max and t_sub_off == 0)
+        else Tensor.empty((t_sub, max_blocks), dtype=dtypes.float32, device=dev)
+      )
+      name_s, src_s = build_qsa_idx_score_tc_src(indexer_budget, compress_ratio, idx_n_heads, max_blocks, T_SUB_OFF=t_sub_off)
+      lib_s = _compile_cuda_fp4(dev, name_s, src_s)
+      g0_s = ceildiv(max_blocks, 64)
+      g1_s = ceildiv(t_sub, 64)
+      est_s = Estimates(ops=t_sub * max_blocks * idx_n_heads * 256, mem=g1_s * max_blocks * 256)
+
+      def _make_fxn_s(nm: str, sc: str, lb: bytes, g0: int, g1: int, es: Estimates):
+        def fxn_s(*uops: UOp) -> UOp:
+          lidx = UOp.special(256, "lidx0")
+          gidx0 = UOp.special(g0, "gidx0")
+          gidx1 = UOp.special(g1, "gidx1")
+          sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=nm, estimates=es))
+          return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sc), UOp(Ops.BINARY, arg=lb)))
+        return fxn_s
+
+      scores_after = sc_buf.custom_kernel(
+        iq_c, idx_k_blk_after, pos_buf, fxn=_make_fxn_s(name_s, src_s, lib_s, g0_s, g1_s, est_s)
+      )[0]
+
+      name_t, src_t = build_qsa_idx_radix_topk_src(indexer_budget, compress_ratio, max_blocks, T_SUB_OFF=t_sub_off)
+      lib_t = _compile_cuda(dev, name_t, src_t)
+      est_t = Estimates(ops=t_sub * max_blocks * 12, mem=t_sub * max_blocks * 16)
+
+      def _make_fxn_t(nm: str, sc: str, lb: bytes, ts: int, es: Estimates):
+        def fxn_t(*uops: UOp) -> UOp:
+          lidx = UOp.special(256, "lidx0")
+          gidx0 = UOp.special(1, "gidx0")
+          gidx1 = UOp.special(ts, "gidx1")
+          sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=nm, estimates=es))
+          return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sc), UOp(Ops.BINARY, arg=lb)))
+        return fxn_t
+
+      res_t = sb_cur.custom_kernel(sm_cur, scores_after, pos_buf, fxn=_make_fxn_t(name_t, src_t, lib_t, t_sub, est_t))
+      sb_cur, sm_cur = res_t[0], res_t[1]
+    return sb_cur, sm_cur
+
+  if idx_scores_buf is None:
+    idx_scores_buf = Tensor.empty((T, max_blocks), dtype=dtypes.float32, device=dev)
+
+  bt = 1 if T == 1 else 8
+  name_s, src_s = build_qsa_idx_score_src(indexer_budget, compress_ratio, idx_n_heads, idx_head_dim, max_blocks, BT=bt)
+  lib_s = _compile_cuda(dev, name_s, src_s)
+  g0_s = ceildiv(max_blocks, 4)
+  g1_s = ceildiv(T, bt)
+  est_s = Estimates(ops=T * max_blocks * idx_n_heads * idx_head_dim * 2, mem=g1_s * max_blocks * idx_head_dim * 2)
+
+  def fxn_s(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0_s, "gidx0")
+    gidx1 = UOp.special(g1_s, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_s, estimates=est_s))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_s), UOp(Ops.BINARY, arg=lib_s)))
+
+  scores_after = idx_scores_buf.custom_kernel(iq_c, idx_k_blk_after, pos_buf, fxn=fxn_s)[0]
+
+  name_t, src_t = build_qsa_idx_radix_topk_src(indexer_budget, compress_ratio, max_blocks, T_SUB_OFF=0)
+  lib_t = _compile_cuda(dev, name_t, src_t)
+  est_t = Estimates(ops=T * max_blocks * 12, mem=T * max_blocks * 16)
+
+  def fxn_t(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    gidx1 = UOp.special(T, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_t, estimates=est_t))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_t), UOp(Ops.BINARY, arg=lib_t)))
+
+  res_t = sel_blocks_buf.custom_kernel(sel_meta_buf, scores_after, pos_buf, fxn=fxn_t)
+  return res_t[0], res_t[1]
+
+
+# 向後相容別名
+cuda_qsa_indexer_topk_decode = cuda_qsa_indexer_topk
+
+
+def cuda_qsa_flash_attn(
+    q: Tensor, gate: Tensor,
+    kv_k_after: Tensor, kv_v_after: Tensor,
+    sel_blocks_after: Tensor, sel_meta_after: Tensor, pos_buf: Tensor,
+    h_q: int, h_kv: int, head_dim: int, compress_ratio: int, block_topk: int,
+) -> Tensor:
+  """靜態形狀 B=1 無損 FP16 QSA FlashAttention（HD=256 走 GQA uint4 FlashDecoding/FlashPrefill；其餘走通用後備）。"""
+  dev = q.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  T = int(q.shape[1])
+  max_ctx = int(kv_k_after.shape[2])
+  assert head_dim <= 256 and head_dim % 32 == 0
+
+  q_c = _as_contig(q, dtypes.float32)
+  g_c = _as_contig(gate, dtypes.float32)
+
+  if T == 1 and head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
+    split_k = 24
+    n1, s1, n2, s2, threads1 = build_qsa_flash_decode_gqa_src(h_q, h_kv, head_dim, max_ctx, compress_ratio, split_k)
+    lib1 = _compile_cuda(dev, n1, s1)
+    lib2 = _compile_cuda(dev, n2, s2)
+    part_out = Tensor.empty((h_q, split_k, head_dim), dtype=dtypes.float32, device=dev)
+    part_ml = Tensor.empty((h_q, split_k, 2), dtype=dtypes.float32, device=dev)
+    est1 = Estimates(ops=h_q * 2048 * head_dim * 4, mem=h_kv * 2048 * head_dim * 4)
+
+    def fxn1(*uops: UOp) -> UOp:
+      lidx = UOp.special(threads1, "lidx0")
+      gidx0 = UOp.special(h_kv, "gidx0")
+      gidx1 = UOp.special(split_k, "gidx1")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=n1, estimates=est1))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s1), UOp(Ops.BINARY, arg=lib1)))
+
+    res1 = part_out.custom_kernel(
+      part_ml, q_c, kv_k_after, kv_v_after, sel_blocks_after, sel_meta_after, pos_buf, fxn=fxn1,
+    )
+    out = Tensor.empty((1, 1, h_q * head_dim), dtype=dtypes.float32, device=dev)
+    est2 = Estimates(ops=h_q * split_k * head_dim * 2, mem=h_q * split_k * head_dim * 4)
+
+    def fxn2(*uops: UOp) -> UOp:
+      lidx = UOp.special(head_dim, "lidx0")
+      gidx0 = UOp.special(h_q, "gidx0")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=n2, estimates=est2))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s2), UOp(Ops.BINARY, arg=lib2)))
+
+    return out.custom_kernel(res1[0], res1[1], g_c, fxn=fxn2)[0]
+
+  if T > 1 and head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
+    name, src = build_qsa_flash_prefill_gqa_tc_src(h_q, h_kv, head_dim, max_ctx, compress_ratio, block_topk)
+    lib = _compile_cuda_fp4(dev, name, src)
+    out = Tensor.empty((1, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+    est = Estimates(ops=T * h_q * 2048 * head_dim * 4, mem=T * h_kv * 2048 * head_dim * 4)
+
+    def fxn_pf(*uops: UOp) -> UOp:
+      lidx = UOp.special(128, "lidx0")
+      gidx0 = UOp.special(T, "gidx0")
+      gidx1 = UOp.special(h_kv, "gidx1")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+    return out.custom_kernel(
+      q_c, g_c, kv_k_after, kv_v_after, sel_blocks_after, sel_meta_after, pos_buf, fxn=fxn_pf,
+    )[0]
+
+  name, src = build_qsa_flash_attn_src(h_q, h_kv, head_dim, max_ctx, compress_ratio, block_topk)
+  lib = _compile_cuda(dev, name, src)
+  out = Tensor.empty((1, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=T * h_q * 2048 * head_dim * 4, mem=T * h_kv * 2048 * head_dim * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(h_q, "gidx0")
+    gidx1 = UOp.special(T, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(
+    q_c, g_c, kv_k_after, kv_v_after, sel_blocks_after, sel_meta_after, pos_buf, fxn=fxn,
+  )[0]
+
+
+def cuda_qsa_flash_attn_decode(
+    q: Tensor, gate: Tensor,
+    kv_k_after: Tensor, kv_v_after: Tensor,
+    sel_blocks_after: Tensor, sel_meta_after: Tensor, pos_buf: Tensor,
+    h_q: int, h_kv: int, head_dim: int, compress_ratio: int,
+) -> Tensor:
+  block_topk = int(sel_blocks_after.shape[-1])
+  return cuda_qsa_flash_attn(
+    q, gate, kv_k_after, kv_v_after, sel_blocks_after, sel_meta_after, pos_buf,
+    h_q=h_q, h_kv=h_kv, head_dim=head_dim, compress_ratio=compress_ratio, block_topk=block_topk,
+  )
+
+
+def cuda_argmax_f32(logits: Tensor, out_tok_buf: Tensor, logits_buf: Tensor) -> tuple[Tensor, Tensor]:
+  """兩階段 argmax 並同步將 logits 複製至 logits_buf，回傳 (out_tok_after, logits_buf_after)。"""
+  dev = logits.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  V = int(logits.numel())
+  assert int(logits_buf.numel()) == V
+
+  name1 = f"q38_argmax_s1_{V}"
+  src1 = _ARGMAX_STAGE1_TMPL.format(name=name1, V=V)
+  lib1 = _compile_cuda(dev, name1, src1)
+  l_c = _as_contig(logits, dtypes.float32)
+  part_v = Tensor.empty((256,), dtype=dtypes.float32, device=dev)
+  part_i = Tensor.empty((256,), dtype=dtypes.int32, device=dev)
+  est1 = Estimates(ops=V * 2, mem=V * 8)
+
+  def fxn1(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(256, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name1, estimates=est1))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src1), UOp(Ops.BINARY, arg=lib1)))
+
+  res1 = part_v.custom_kernel(part_i, logits_buf, l_c, fxn=fxn1)
+
+  name2 = "q38_argmax_s2"
+  src2 = _ARGMAX_STAGE2_TMPL.format(name=name2)
+  lib2 = _compile_cuda(dev, name2, src2)
+  est2 = Estimates(ops=512, mem=2048)
+
+  def fxn2(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name2, estimates=est2))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src2), UOp(Ops.BINARY, arg=lib2)))
+
+  tok_after = out_tok_buf.custom_kernel(res1[0], res1[1], fxn=fxn2)[0]
+  return tok_after, res1[2]
+
+
+def get_kernel_sources() -> dict[str, str]:
+  """回傳 Qwen4-35B-A3B 供 nvcc -arch=sm_121a --ptxas-options=-v 稽核 spill 的所有代表性 kernel 原始碼。"""
+  _, s_nv_single = build_nvfp4_sep_gemv_src(512, 2048, 1, False, True)
+  _, s_nv_routed = build_nvfp4_sep_gemv_src(2048, 512, 8, True, True)
+  _, s_nv_gu = build_nvfp4_moe_gate_up_silu_src(512, 2048, 8, True)
+  _, s_nv_grp_gu = build_nvfp4_moe_grouped_gu_src(512, 2048, 8, True)
+  _, s_nv_grp_dn = build_nvfp4_moe_grouped_down_src(2048, 512, True)
+  _, s_nv_grp_tc_gu = build_nvfp4_moe_grouped_tc_gu_src(512, 2048, 8)
+  _, s_nv_grp_tc_dn = build_nvfp4_moe_grouped_tc_down_src(2048, 512)
+  _, s_mx_qkv = build_mxfp8_dense_gemv_src(12352, 2048)
+  _, s_mx_gu = build_mxfp8_gate_up_silu_src(512, 2048)
+  _, s_mx_bm8 = build_mxfp8_dense_gemm_bm8_src(8, 12352, 2048)
+  _, s_mx_tc, _ = build_mxfp8_dense_gemm_tc_src(256, 12352, 2048, True)
+  _, s_quant_mx = build_quant_mxfp8_src(256, 2048, 1, True)
+  _, s_mx_hw128 = build_mxfp8_dense_gemm_128x128_hw_src(256, 12352, 2048, True)
+  _, s_quant_fp4 = build_quant_nvfp4_src(256, 2048, 1, True)
+  _, s_gsort_tiles = build_moe_group_sort_tiles_src(256, 8, 256, 128)
+  _, s_init_sh = build_moe_init_shared_out_src(2048, 257, 256, True)
+  _, s_fp4tc_gu = build_nvfp4_moe_grouped_fp4tc_gu_src(512, 2048, 8)
+  _, s_fp4tc_dn = build_nvfp4_moe_grouped_fp4tc_down_src(2048, 512, 8)
+  _, s_bf16_rt = build_bf16_gemv_src(257, 2048, 1.0, "none")
+  _, s_bf16_bm8 = build_bf16_gemm_bm8_src(256, 257, 2048, 1.0, "none", True)
+  _, s_router = build_router_topk_src(256, 257, 8, True, True)
+  _, s_ple_fp4 = build_ple_nvfp4_decode_src(16, row_dim=128)
+  _, s_ple_fp8 = build_ple_mxfp8_decode_src(16, row_dim=128)
+  _, s_ple_bf16 = build_ple_bf16_decode_src(16, row_dim=128)
+  _, s_gdn_fused = build_gdn_recurrence_fused_inplace_src(1, 16, 32, 12352, 12288, 12320)
+  _, s_gdn_fused_pf = build_gdn_recurrence_fused_inplace_src(256, 16, 32, 12352, 12288, 12320)
+  _, s_gdn_cprep, _, s_gdn_cstate = build_gdn_chunkwise_srcs(256, 16, 32, 12352, 12288, 12320)
+  _, s_conv_d1 = build_causal_conv1d_silu_inplace_src(1, 1, 8192, 4, 1, 12352)
+  _, s_conv_d3 = build_causal_conv1d_silu_inplace_src(1, 1, 8192, 4, 3, 8192)
+  _, s_qsa_prep = build_qsa_prep_cache_fused_src(1, 16, 2, 256, 64, 4, 128, 262144, 272, 1e-6)
+  _, s_qsa_blks = build_qsa_update_idx_blks_src(256, 4, 128, 64, 65536, 272, 1e-6)
+  _, s_qsa_score_bt1 = build_qsa_idx_score_src(2048, 4, 4, 128, 65536, 1)
+  _, s_qsa_score_bt8 = build_qsa_idx_score_src(2048, 4, 4, 128, 65536, 8)
+  _, s_qsa_score_tc = build_qsa_idx_score_tc_src(2048, 4, 4, 65536, 0)
+  _, s_qsa_topk = build_qsa_idx_radix_topk_src(2048, 4, 65536, 0)
+  _, s_qsa_flash = build_qsa_flash_attn_src(16, 2, 256, 262144, 4, 512)
+  _, s_qsa_fp_gqa, _ = build_qsa_flash_prefill_gqa_src(16, 2, 256, 262144, 4, 512)
+  _, s_qsa_fp_gqa_tc = build_qsa_flash_prefill_gqa_tc_src(16, 2, 256, 262144, 4, 512)
+  _, s_qsa_fd_s1, _, s_qsa_fd_s2, _ = build_qsa_flash_decode_gqa_src(16, 2, 256, 262144, 4, 24)
+  s_gsort = _MOE_GROUP_SORT_TMPL.format(name="q4_moe_gsort_256_8_256", E=256, K=8, M=256)
+  s_grp_rms = _GROUPED_RMSNORM_TMPL.format(
+    name="q4_grp_rmsnorm_4_2048_0_1", out_ct="float",
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+    out_ptr_decl="float4* o4 = reinterpret_cast<float4*>(out) + base4;",
+    out_store_stmt="o4[i] = make_float4(y0, y1, y2, y3);",
+    count=4, dim=2048, eps="1e-06",
+  )
+  s_grp_rms_bf16 = _GROUPED_RMSNORM_TMPL.format(
+    name="q4_grp_rmsnorm_4_2048_1_1", out_ct="unsigned short",
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+    out_ptr_decl="uint2* o4 = reinterpret_cast<uint2*>(out) + base4;",
+    out_store_stmt=(
+      "__nv_bfloat162 b0 = __floats2bfloat162_rn(y0, y1);\n"
+      "    __nv_bfloat162 b1 = __floats2bfloat162_rn(y2, y3);\n"
+      "    o4[i] = make_uint2(*reinterpret_cast<unsigned int*>(&b0), *reinterpret_cast<unsigned int*>(&b1));"
+    ),
+    count=4, dim=2048, eps="1e-06",
+  )
+  s_hc_inj = _HC_INJECT_ADD_TMPL.format(
+    name="q4_hc_inject_4_2048_1", hc=4, d4=512,
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_expand_hx = _EXPAND_HYPER_X_TMPL.format(
+    name="q4_expand_hx_4_2048_1", hc=4, d4=512,
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_silu_pk = _SILU_MUL_PACKED_TMPL.format(
+    name="q4_silu_mul_pk_128_1", o4=128,
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_moe_wsum = _MOE_WEIGHTED_SUM_ADD_TMPL.format(
+    name="q4_moe_wsum_add_8_2048_257_256_1", K=8, d4=512, sg_stride=257, sg_off=256,
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_gdn_norm = _RMSNORM_GATED_SIGMOID_TMPL.format(
+    name="q4_rmsnorm_gated_sig_32_3088_2048_1", H_V=32, z_stride4=3088, z_off4=2048, eps="1e-06",
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_ple_gn = _PLE_GATE_AND_NORM_TMPL.format(
+    name="q4_ple_gate_norm_4_2048_1", hc=4, dim=2048, inv_sqrt_d=repr(2048 ** -0.5), eps="1e-06",
+    pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
+  )
+  s_gather = _GATHER_LAST_ROW_TMPL.format(name="q4_gather_last_2048", c4=2048)
+  s_argmax1 = _ARGMAX_STAGE1_TMPL.format(name="q4_argmax_s1_248320", V=248320)
+  s_argmax2 = _ARGMAX_STAGE2_TMPL.format(name="q4_argmax_s2")
+  out = {
+    "nvfp4_sep_single_512x2048": s_nv_single,
+    "nvfp4_sep_routed_2048x512": s_nv_routed,
+    "nvfp4_moe_gu_silu_512x2048": s_nv_gu,
+    "nvfp4_grp_gu_512x2048": s_nv_grp_gu,
+    "nvfp4_grp_dn_2048x512": s_nv_grp_dn,
+    "nvfp4_grp_tc_gu_512x2048": s_nv_grp_tc_gu,
+    "nvfp4_grp_tc_dn_2048x512": s_nv_grp_tc_dn,
+    "moe_gsort_256_8_256": s_gsort,
+    "mxfp8_dense_12352x2048": s_mx_qkv,
+    "mxfp8_gu_silu_512x2048": s_mx_gu,
+    "mxfp8_gemm_bm8_8x12352x2048": s_mx_bm8,
+    "mxfp8_gemm_tc_256x12352x2048": s_mx_tc,
+    "quant_mxfp8_256x2048": s_quant_mx,
+    "mxfp8_hw128_256x12352x2048": s_mx_hw128,
+    "quant_nvfp4_256x2048": s_quant_fp4,
+    "moe_gsort_tiles_256_8_256": s_gsort_tiles,
+    "moe_init_sh_2048": s_init_sh,
+    "nvfp4_fp4tc_gu_512x2048": s_fp4tc_gu,
+    "nvfp4_fp4tc_dn_2048x512": s_fp4tc_dn,
+    "bf16_gemv_router_257x2048": s_bf16_rt,
+    "bf16_gemm_bm8_256x257x2048": s_bf16_bm8,
+    "grp_rmsnorm_4x2048": s_grp_rms,
+    "grp_rmsnorm_bf16_4x2048": s_grp_rms_bf16,
+    "hc_inject_4x2048": s_hc_inj,
+    "expand_hx_4x2048": s_expand_hx,
+    "router_topk_256_k8": s_router,
+    "silu_mul_packed_512": s_silu_pk,
+    "moe_wsum_add_k8_2048": s_moe_wsum,
+    "ple_nvfp4_decode_16x128": s_ple_fp4,
+    "ple_mxfp8_decode_16x128": s_ple_fp8,
+    "ple_bf16_decode_16x128": s_ple_bf16,
+    "ple_gate_norm_4x2048": s_ple_gn,
+    "gdn_fused_ip_t1_16k32v": s_gdn_fused,
+    "gdn_fused_ip_t256_16k32v": s_gdn_fused_pf,
+    "gdn_chunk_prep_256_16k32v": s_gdn_cprep,
+    "gdn_chunk_state_256_16k32v": s_gdn_cstate,
+    "rmsnorm_gated_sig_32": s_gdn_norm,
+    "conv1d_silu_ip_d1_8192": s_conv_d1,
+    "conv1d_silu_ip_d3_8192": s_conv_d3,
+    "qsa_prep_fused_16q2kv_256": s_qsa_prep,
+    "qsa_idx_blks_cr4_128": s_qsa_blks,
+    "qsa_idx_score_2048_bt1": s_qsa_score_bt1,
+    "qsa_idx_score_2048_bt8": s_qsa_score_bt8,
+    "qsa_idx_score_tc_2048": s_qsa_score_tc,
+    "qsa_idx_topk_2048": s_qsa_topk,
+    "qsa_flash_16q2kv_256": s_qsa_flash,
+    "qsa_fp_gqa_16q2kv_256": s_qsa_fp_gqa,
+    "qsa_fp_gqa_tc_16q2kv_256": s_qsa_fp_gqa_tc,
+    "qsa_fd_s1_16q2kv_256": s_qsa_fd_s1,
+    "qsa_fd_s2_16q2kv_256": s_qsa_fd_s2,
+    "gather_last_row_8192": s_gather,
+    "argmax_s1_248320": s_argmax1,
+    "argmax_s2": s_argmax2,
+  }
+  out.update(get_bf16x_kernel_sources())
+  return out

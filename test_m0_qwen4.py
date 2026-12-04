@@ -1,0 +1,560 @@
+"""M0 comprehensive offline unit tests and sm_121a 0-spill audit for Qwen4-35B-A3B."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import unittest
+
+import numpy as np
+from tinygrad import Device, Tensor, dtypes
+
+from bf16x_qwen4 import (
+  cuda_bf16x_hc_down_inj,
+  cuda_bf16x_hc_up_mix,
+  cuda_dense_bf16x_gemm,
+  pack_bf16_to_bf16x,
+)
+from cuda_kernels_qwen4 import (
+  cuda_bf16_linear,
+  cuda_bf16_ple_decode,
+  cuda_causal_conv1d_silu_inplace,
+  cuda_gdn_recurrence_fused_inplace,
+  cuda_grouped_rmsnorm,
+  cuda_hc_inject_add,
+  cuda_moe_group_sort_tiles,
+  cuda_moe_init_shared_out,
+  cuda_moe_weighted_sum_add,
+  cuda_mxfp8_dense_gemm,
+  cuda_mxfp8_gate_up_silu,
+  cuda_mxfp8_ple_decode,
+  cuda_nvfp4_moe_gate_up_silu,
+  cuda_nvfp4_moe_grouped_fp4tc_down_add,
+  cuda_nvfp4_moe_grouped_fp4tc_gu,
+  cuda_nvfp4_ple_decode,
+  cuda_nvfp4_sep_gemv,
+  cuda_ple_gate_and_norm,
+  cuda_qsa_flash_attn,
+  cuda_qsa_indexer_topk,
+  cuda_qsa_prep_and_cache_update_fused,
+  cuda_qsa_update_idx_blocks,
+  cuda_quant_nvfp4,
+  cuda_rmsnorm_gated_sigmoid,
+  cuda_router_topk,
+  get_kernel_sources,
+)
+from ple_nvme import (
+  PLEStorage,
+  batch_row_ids,
+  count_resident_pages,
+  decode_ple_rows_f64,
+)
+from quant_sm121 import (
+  dequant_mxfp8,
+  dequant_nvfp4,
+  get_quant_kernel_sources,
+  quantize_mxfp8_cuda,
+  quantize_mxfp8_np,
+  quantize_nvfp4_cuda,
+  quantize_nvfp4_np,
+)
+from tokenizer_qwen4 import load_qwen4_tokenizer
+
+REPO_ROOT = Path(__file__).resolve().parent
+SCRATCH = REPO_ROOT / ".test_scratch"
+
+
+def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
+  af = a.astype(np.float64).reshape(-1)
+  bf = b.astype(np.float64).reshape(-1)
+  return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-18))
+
+
+def _bf16_tensor(arr_f32: np.ndarray, device: str = "CUDA") -> Tensor:
+  u16 = (np.ascontiguousarray(arr_f32, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+  return Tensor(u16, dtype=dtypes.uint16, device=device).bitcast(dtypes.bfloat16).realize()
+
+
+def _bf16_round_f64(arr_f32: np.ndarray) -> np.ndarray:
+  u16 = (np.ascontiguousarray(arr_f32, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+  return (u16.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+class TestM0Qwen4(unittest.TestCase):
+  def test_01_quant_nvfp4_and_mxfp8(self):
+    rng = np.random.default_rng(101)
+    for shape in ((512, 2048), (2048, 512)):
+      w = (rng.standard_normal(shape) * 0.04).astype(np.float32)
+      w[0, :32] = 0.0  # zero block edge case
+
+      # NVFP4 GPU vs CPU
+      w_np, s_np, s2_np = quantize_nvfp4_np(w)
+      wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(w, device="CUDA").realize())
+      Tensor.realize(wg_t, sg_t, s2g_t)
+      dq_np = dequant_nvfp4(w_np, s_np, s2_np)
+      dq_gpu = dequant_nvfp4(wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0]))
+      self.assertLess(float(np.max(np.abs(dq_np - dq_gpu))), 1e-6, f"NVFP4 GPU vs CPU mismatch on {shape}")
+      cos4 = _cos_sim(w, dq_gpu)
+      self.assertGreater(cos4, 0.994, f"NVFP4 cos too low: {cos4}")
+
+      # MXFP8 GPU vs CPU
+      w8_np, s8_np = quantize_mxfp8_np(w)
+      w8g_t, s8g_t = quantize_mxfp8_cuda(Tensor(w, device="CUDA").realize())
+      Tensor.realize(w8g_t, s8g_t)
+      dq8_np = dequant_mxfp8(w8_np, s8_np)
+      dq8_gpu = dequant_mxfp8(w8g_t.numpy(), s8g_t.numpy())
+      self.assertLess(float(np.max(np.abs(dq8_np - dq8_gpu))), 1e-6, f"MXFP8 GPU vs CPU mismatch on {shape}")
+      cos8 = _cos_sim(w, dq8_gpu)
+      self.assertGreater(cos8, 0.999, f"MXFP8 cos too low: {cos8}")
+
+  def test_02_sm121a_zero_spill_audit(self):
+    audit_dir = SCRATCH / "ptxas_audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    sources = {}
+    sources.update(get_kernel_sources())
+    sources.update(get_quant_kernel_sources())
+    print(f"\n=== Qwen4-35B-A3B sm_121a PTXAS 0-Spill Audit ({len(sources)} kernels) ===", flush=True)
+    failures = []
+    for kname, src in sources.items():
+      cu_path = audit_dir / f"{kname}.cu"
+      ptx_path = audit_dir / f"{kname}.ptx"
+      cu_path.write_text(src, encoding="utf-8")
+      proc = subprocess.run(
+        ["nvcc", "-arch=sm_121a", "--ptxas-options=-v", "-cubin", str(cu_path), "-o", str(ptx_path)],
+        capture_output=True, text=True, check=False,
+      )
+      cu_path.unlink(missing_ok=True)
+      ptx_path.unlink(missing_ok=True)
+      if proc.returncode != 0:
+        failures.append(f"{kname}: nvcc failed: {proc.stderr[-300:]}")
+        continue
+      txt = proc.stderr + proc.stdout
+      m_reg = re.search(r"Used (\d+) registers", txt)
+      m_sp = re.search(r"(\d+) bytes spill stores,\s*(\d+) bytes spill loads", txt)
+      m_smem = re.search(r"(\d+) bytes smem", txt)
+      regs = int(m_reg.group(1)) if m_reg else -1
+      ss = int(m_sp.group(1)) if m_sp else 0
+      sl = int(m_sp.group(2)) if m_sp else 0
+      smem = int(m_smem.group(1)) if m_smem else 0
+      print(f"  [ptxas] {kname:36s}: regs={regs:3d} smem={smem:6d}B spills={ss}B/{sl}B", flush=True)
+      if ss > 0 or sl > 0:
+        failures.append(f"{kname}: spills={ss}B/{sl}B")
+    self.assertEqual(failures, [], f"Spill/compile failures: {failures}")
+
+  def test_03_gdn_qwen4_group2(self):
+    rng = np.random.default_rng(103)
+    H_K, H_V, D = 16, 32, 128  # Qwen4 GROUP = 32 // 16 = 2
+    conv_dim = H_K * 256 + H_V * 128  # 8192
+    v_dim = H_V * 128  # 4096
+    total_dim = conv_dim + v_dim + 2 * H_V  # 12352
+    T = 64
+
+    fused = (rng.standard_normal((1, T, total_dim)) * 0.15).astype(np.float32)
+    w_conv = (rng.standard_normal((conv_dim, 4)) * 0.25).astype(np.float32)
+    a_log = rng.uniform(-3.0, -0.5, size=(H_V,)).astype(np.float32)
+    neg_exp_a = (-np.exp(a_log)).astype(np.float32)
+    dt_bias = rng.uniform(-0.5, 0.5, size=(H_V,)).astype(np.float32)
+    norm_w = (rng.standard_normal((D,)) * 0.1 + 1.0).astype(np.float32)
+
+    # Exact FP64 sequential reference
+    conv_st = np.zeros((3, conv_dim), dtype=np.float64)
+    gdn_st = np.zeros((H_V, D, D), dtype=np.float64)
+    ref_out = np.zeros((T, H_V * D), dtype=np.float64)
+    for t in range(T):
+      x_t = fused[0, t, :conv_dim].astype(np.float64)
+      win = np.vstack([conv_st, x_t[None, :]])  # [4, conv_dim]
+      acc = np.sum(win * w_conv.T.astype(np.float64), axis=0)
+      c_t = acc / (1.0 + np.exp(-acc))
+      conv_st = np.vstack([conv_st[1:], x_t[None, :]])
+
+      q = c_t[:H_K * D].reshape(H_K, D)
+      k = c_t[H_K * D:2 * H_K * D].reshape(H_K, D)
+      v = c_t[2 * H_K * D:].reshape(H_V, D)
+      q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + 1e-6) / math.sqrt(D)
+      k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+      b_vec = fused[0, t, conv_dim + v_dim:conv_dim + v_dim + H_V].astype(np.float64)
+      a_vec = fused[0, t, conv_dim + v_dim + H_V:].astype(np.float64)
+      z_vec = fused[0, t, conv_dim:conv_dim + v_dim].reshape(H_V, D).astype(np.float64)
+      for hv in range(H_V):
+        hk = hv // 2
+        bt = 1.0 / (1.0 + math.exp(-b_vec[hv]))
+        av = a_vec[hv] + float(dt_bias[hv])
+        sp = math.log1p(math.exp(av)) if av < 20.0 else av
+        dec = math.exp(float(neg_exp_a[hv]) * sp)
+        gdn_st[hv] *= dec
+        kv_mem = gdn_st[hv] @ k[hk]
+        delta = (v[hv] - kv_mem) * bt
+        gdn_st[hv] += np.outer(delta, k[hk])
+        o = gdn_st[hv] @ q[hk]
+        o = o / math.sqrt(float(np.mean(o * o)) + 1e-6) * norm_w.astype(np.float64)
+        o = o / (1.0 + np.exp(-z_vec[hv]))  # output_gate_type = sigmoid
+        ref_out[t, hv * D:(hv + 1) * D] = o
+
+    # GPU incremental T=1 decode
+    w_conv_t = Tensor(w_conv, device="CUDA").realize()
+    na_t = Tensor(neg_exp_a, device="CUDA").realize()
+    dt_t = Tensor(dt_bias, device="CUDA").realize()
+    nw_t = Tensor(norm_w, device="CUDA").realize()
+    c_st_dec = Tensor.zeros((1, 3, conv_dim), dtype=dtypes.float32, device="CUDA").realize()
+    g_st_dec = Tensor.zeros((1, H_V, D, D), dtype=dtypes.float32, device="CUDA").realize()
+    dec_outs = []
+    for t in range(T):
+      pb = Tensor([t, 1, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+      f_t = Tensor(fused[:, t:t + 1, :], device="CUDA").realize()
+      co = cuda_causal_conv1d_silu_inplace(f_t, w_conv_t, c_st_dec, pb, dilation=1, x_stride=total_dim)
+      core = cuda_gdn_recurrence_fused_inplace(
+        co, f_t, f_t, na_t, dt_t, g_st_dec, pb,
+        h_k=H_K, h_v=H_V, ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + H_V,
+      )
+      gated = cuda_rmsnorm_gated_sigmoid(core, f_t, nw_t, eps=1e-6, z_stride=total_dim, z_offset=conv_dim)
+      Tensor.realize(co, core, gated)
+      dec_outs.append(gated.numpy()[0, 0])
+    dec_np = np.stack(dec_outs, axis=0)
+    self.assertLess(float(np.max(np.abs(dec_np - ref_out))), 2e-4)
+
+    # GPU chunkwise T=64 prefill
+    c_st_pf = Tensor.zeros((1, 3, conv_dim), dtype=dtypes.float32, device="CUDA").realize()
+    g_st_pf = Tensor.zeros((1, H_V, D, D), dtype=dtypes.float32, device="CUDA").realize()
+    pb_pf = Tensor([0, T, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+    f_all = Tensor(fused, device="CUDA").realize()
+    co_pf = cuda_causal_conv1d_silu_inplace(f_all, w_conv_t, c_st_pf, pb_pf, dilation=1, x_stride=total_dim)
+    core_pf = cuda_gdn_recurrence_fused_inplace(
+      co_pf, f_all, f_all, na_t, dt_t, g_st_pf, pb_pf,
+      h_k=H_K, h_v=H_V, ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + H_V,
+    )
+    gated_pf = cuda_rmsnorm_gated_sigmoid(core_pf, f_all, nw_t, eps=1e-6, z_stride=total_dim, z_offset=conv_dim, pos_buf=pb_pf)
+    Tensor.realize(co_pf, core_pf, gated_pf)
+    self.assertLess(float(np.max(np.abs(gated_pf.numpy()[0] - ref_out))), 2e-3)
+    self.assertLess(float(np.max(np.abs(g_st_pf.numpy()[0] - gdn_st))), 2e-3)
+
+  def test_04_qsa_qwen4_dims(self):
+    rng = np.random.default_rng(104)
+    H_Q, H_KV, HD, RDIM = 16, 2, 256, 64
+    IDX_H, IDX_D, CR, BUDGET = 4, 128, 4, 16
+    MAX_CTX, RING_SZ = 64, 64
+    T = 24
+    qkvi_dim = H_Q * HD * 2 + H_KV * HD * 2 + (IDX_H + 1) * IDX_D  # 9856
+
+    fused = (rng.standard_normal((1, T, qkvi_dim)) * 0.15).astype(np.float32)
+    q_norm = (rng.standard_normal((HD,)) * 0.1 + 1.0).astype(np.float32)
+    k_norm = (rng.standard_normal((HD,)) * 0.1 + 1.0).astype(np.float32)
+    iq_norm = (rng.standard_normal((IDX_D,)) * 0.1 + 1.0).astype(np.float32)
+    ik_norm = (rng.standard_normal((IDX_D,)) * 0.1 + 1.0).astype(np.float32)
+
+    inv_freq = 1.0 / (10_000_000.0 ** (np.arange(0, RDIM, 2, dtype=np.float64) / RDIM))
+    freqs = np.outer(np.arange(MAX_CTX, dtype=np.float64), inv_freq)
+    cos_t = Tensor(np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32), device="CUDA").realize()
+    sin_t = Tensor(np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32), device="CUDA").realize()
+    qn_t = Tensor(q_norm, device="CUDA").realize()
+    kn_t = Tensor(k_norm, device="CUDA").realize()
+    iqn_t = Tensor(iq_norm, device="CUDA").realize()
+    ikn_t = Tensor(ik_norm, device="CUDA").realize()
+
+    def run_seq(chunk_lens: list[int]) -> np.ndarray:
+      kv_k = Tensor.zeros((1, H_KV, MAX_CTX, HD), dtype=dtypes.float16, device="CUDA").realize()
+      kv_v = Tensor.zeros((1, H_KV, MAX_CTX, HD), dtype=dtypes.float16, device="CUDA").realize()
+      idx_r = Tensor.zeros((1, RING_SZ, IDX_D), dtype=dtypes.float16, device="CUDA").realize()
+      idx_b = Tensor.zeros((1, MAX_CTX // CR, IDX_D), dtype=dtypes.float16, device="CUDA").realize()
+      pos = 0
+      outs = []
+      for cl in chunk_lens:
+        pb = Tensor([pos, cl, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+        ft = Tensor(fused[:, pos:pos + cl, :], device="CUDA").realize()
+        q, gate, iq, kv_k, kv_v, idx_r = cuda_qsa_prep_and_cache_update_fused(
+          ft, qn_t, kn_t, iqn_t, cos_t, sin_t, kv_k, kv_v, idx_r, pb,
+          h_q=H_Q, h_kv=H_KV, head_dim=HD, rope_dim=RDIM, idx_n_heads=IDX_H, idx_head_dim=IDX_D, eps=1e-6,
+        )
+        idx_b = cuda_qsa_update_idx_blocks(
+          idx_r, idx_b, ikn_t, cos_t, sin_t, pb,
+          T=cl, compress_ratio=CR, idx_head_dim=IDX_D, rope_dim=RDIM, eps=1e-6,
+        )
+        sel_b, sel_m = cuda_qsa_indexer_topk(
+          iq, idx_b, pb, indexer_budget=BUDGET, compress_ratio=CR, idx_n_heads=IDX_H, idx_head_dim=IDX_D,
+        )
+        ao = cuda_qsa_flash_attn(
+          q, gate, kv_k, kv_v, sel_b, sel_m, pb,
+          h_q=H_Q, h_kv=H_KV, head_dim=HD, compress_ratio=CR, block_topk=BUDGET // CR,
+        )
+        Tensor.realize(ao, kv_k, kv_v, idx_r, idx_b)
+        outs.append(ao.numpy()[0])
+        pos += cl
+      return np.concatenate(outs, axis=0)
+
+    out_pf = run_seq([T])
+    out_dec = run_seq([1] * T)
+    self.assertLess(float(np.max(np.abs(out_pf - out_dec))), 2e-3)
+
+  def test_05_moe_qwen4_256e_top8(self):
+    rng = np.random.default_rng(105)
+    E, K, D, INTER = 256, 8, 2048, 512
+
+    # Build small subset of active experts + zero-rest for fast full-E=256 verification
+    x_f32 = (rng.standard_normal((1, D)) * 0.25).astype(np.float32)
+    r_sh = (rng.standard_normal((E + 1, D)) * 0.05).astype(np.float32)
+    r_sh_t = _bf16_tensor(r_sh)
+    r_sh_f64 = _bf16_round_f64(r_sh)
+
+    # Quantize 16 distinct experts and tile them across E=256 to keep unit test fast (<1s)
+    wg_sub = np.empty((16, INTER, D // 2), dtype=np.uint8)
+    sg_sub = np.empty((16, INTER, D // 16), dtype=np.uint8)
+    s2g_sub = np.empty((16,), dtype=np.float32)
+    wu_sub = np.empty((16, INTER, D // 2), dtype=np.uint8)
+    su_sub = np.empty((16, INTER, D // 16), dtype=np.uint8)
+    s2u_sub = np.empty((16,), dtype=np.float32)
+    wd_sub = np.empty((16, D, INTER // 2), dtype=np.uint8)
+    sd_sub = np.empty((16, D, INTER // 16), dtype=np.uint8)
+    s2d_sub = np.empty((16,), dtype=np.float32)
+    for e in range(16):
+      g_w = (rng.standard_normal((INTER, D)) * 0.03).astype(np.float32)
+      u_w = (rng.standard_normal((INTER, D)) * 0.03).astype(np.float32)
+      d_w = (rng.standard_normal((D, INTER)) * 0.03).astype(np.float32)
+      wg_sub[e], sg_sub[e], s2g_sub[e] = quantize_nvfp4_np(g_w)
+      wu_sub[e], su_sub[e], s2u_sub[e] = quantize_nvfp4_np(u_w)
+      wd_sub[e], sd_sub[e], s2d_sub[e] = quantize_nvfp4_np(d_w)
+
+    wg_t = Tensor(np.tile(wg_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    sg_t = Tensor(np.tile(sg_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    s2g_t = Tensor(np.tile(s2g_sub, E // 16), device="CUDA").realize()
+    wu_t = Tensor(np.tile(wu_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    su_t = Tensor(np.tile(su_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    s2u_t = Tensor(np.tile(s2u_sub, E // 16), device="CUDA").realize()
+    wd_t = Tensor(np.tile(wd_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    sd_t = Tensor(np.tile(sd_sub, (E // 16, 1, 1)), device="CUDA").realize()
+    s2d_t = Tensor(np.tile(s2d_sub, E // 16), device="CUDA").realize()
+
+    # Shared expert in MXFP8
+    sh_gu_f = (rng.standard_normal((2 * INTER, D)) * 0.03).astype(np.float32)
+    sh_dn_f = (rng.standard_normal((D, INTER)) * 0.03).astype(np.float32)
+    sh_gu_w, sh_gu_s = quantize_mxfp8_np(sh_gu_f)
+    sh_dn_w, sh_dn_s = quantize_mxfp8_np(sh_dn_f)
+    sh_gu_wt, sh_gu_st = Tensor(sh_gu_w, device="CUDA").realize(), Tensor(sh_gu_s, device="CUDA").realize()
+    sh_dn_wt, sh_dn_st = Tensor(sh_dn_w, device="CUDA").realize(), Tensor(sh_dn_s, device="CUDA").realize()
+
+    # B=1 decode path
+    x_t = Tensor(x_f32, device="CUDA").realize()
+    sh_mid = cuda_mxfp8_gate_up_silu(sh_gu_wt, sh_gu_st, x_t)
+    sh_out = cuda_mxfp8_dense_gemm(sh_dn_wt, sh_dn_st, sh_mid)
+    r_logits = cuda_bf16_linear(r_sh_t, x_t)
+    sel_t, w_t = cuda_router_topk(r_logits, k=K, norm_topk=True, num_experts=E)
+    mid = cuda_nvfp4_moe_gate_up_silu(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t, x_t, sel_t, x_share=K)
+    d_out = cuda_nvfp4_sep_gemv(wd_t, sd_t, s2d_t, mid, sel=sel_t, x_share=1)
+    out = cuda_moe_weighted_sum_add(d_out, w_t, sh_out, r_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E)
+    Tensor.realize(out, sel_t, w_t)
+
+    # Exact FP64 reference
+    x64 = x_f32[0].astype(np.float64)
+    logits64 = r_sh_f64 @ x64
+    rl = logits64[:E]
+    rl = rl - np.max(rl)
+    probs = np.exp(rl) / np.sum(np.exp(rl))
+    top_idx = np.argsort(-probs, kind="stable")[:K]
+    top_w = probs[top_idx]
+    top_w = top_w / np.sum(top_w)
+    ref = np.zeros((D,), dtype=np.float64)
+    for e_id, ew in zip(top_idx.tolist(), top_w.tolist()):
+      s_id = e_id % 16
+      g = dequant_nvfp4(wg_sub[s_id], sg_sub[s_id], float(s2g_sub[s_id])) @ x64
+      u = dequant_nvfp4(wu_sub[s_id], su_sub[s_id], float(s2u_sub[s_id])) @ x64
+      h = (g / (1.0 + np.exp(-g))) * u
+      ref += ew * (dequant_nvfp4(wd_sub[s_id], sd_sub[s_id], float(s2d_sub[s_id])) @ h)
+    sh_gu64 = dequant_mxfp8(sh_gu_w, sh_gu_s) @ x64
+    sh_h = (sh_gu64[:INTER] / (1.0 + np.exp(-sh_gu64[:INTER]))) * sh_gu64[INTER:]
+    sh_o64 = dequant_mxfp8(sh_dn_w, sh_dn_s) @ sh_h
+    sh_g = 1.0 / (1.0 + math.exp(-float(logits64[E])))
+    ref += sh_g * sh_o64
+
+    self.assertLess(float(np.max(np.abs(out.numpy()[0] - ref))), 2e-3)
+
+    # Also smoke-test M=128 FP4-TC grouped prefill path at E=256, K=8, D=2048, INTER=512
+    M = 128
+    x128 = (rng.standard_normal((M, D)) * 0.25).astype(np.float32)
+    x128_t = Tensor(x128, device="CUDA").realize()
+    pb = Tensor([0, M, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+    sh_m128 = cuda_mxfp8_gate_up_silu(sh_gu_wt, sh_gu_st, x128_t, pos_buf=pb)
+    sh_o128 = cuda_mxfp8_dense_gemm(sh_dn_wt, sh_dn_st, sh_m128, pos_buf=pb)
+    rl128 = cuda_bf16_linear(r_sh_t, x128_t, pos_buf=pb)
+    sel128, w128 = cuda_router_topk(rl128, k=K, norm_topk=True, num_experts=E, pos_buf=pb)
+    sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel128, pb, E=E, K=K, M=M, tile_m=128)
+    xq, xsc, xs2 = cuda_quant_nvfp4(x128_t, pos_buf=pb)
+    mr = cuda_nvfp4_moe_grouped_fp4tc_gu(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t, xq, xsc, xs2, sp, tmeta, tcnt, E=E, K=K, M=M)
+    mq, msc, ms2 = cuda_quant_nvfp4(mr, pos_buf=pb, rows_per_tok=K)
+    oi = cuda_moe_init_shared_out(sh_o128, rl128, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb)
+    out128 = cuda_nvfp4_moe_grouped_fp4tc_down_add(oi, wd_t, sd_t, s2d_t, mq, msc, ms2, w128, sp, tmeta, tcnt, E=E, K=K, M=M)
+    out128_np = out128.realize().numpy()
+    self.assertTrue(np.all(np.isfinite(out128_np)))
+
+  def test_06_hc_bf16x_qwen4(self):
+    rng = np.random.default_rng(106)
+    HC, D, LR = 4, 2048, 256
+    I_HC = HC * D
+    hc_norm_w = (rng.standard_normal((I_HC,)) * 0.1 + 1.0).astype(np.float32)
+    down_w = (rng.standard_normal((LR, I_HC)) * 0.04).astype(np.float32)
+    up_w = (rng.standard_normal((I_HC, LR)) * 0.04).astype(np.float32)
+    inj_w = (rng.standard_normal((HC, I_HC)) * 0.04).astype(np.float32)
+
+    di_bf16 = _bf16_tensor(np.vstack([down_w, inj_w]))
+    up_perm = up_w.reshape(HC, D, LR).transpose(1, 0, 2).reshape(I_HC, LR)
+    up_bf16 = _bf16_tensor(up_perm)
+    di_pk = pack_bf16_to_bf16x(di_bf16, LR + HC, I_HC)
+    up_pk = pack_bf16_to_bf16x(up_bf16, I_HC, LR)
+    hc_nw_t = Tensor(hc_norm_w, device="CUDA").realize()
+
+    down64 = _bf16_round_f64(down_w)
+    up64 = _bf16_round_f64(up_w)
+    inj64 = _bf16_round_f64(inj_w)
+
+    for M in (1, 64):
+      hx = (rng.standard_normal((1, M, I_HC)) * 0.3).astype(np.float32)
+      sub = (rng.standard_normal((1, M, D)) * 0.2).astype(np.float32)
+      hx_t = Tensor(hx, device="CUDA").realize()
+      sub_t = Tensor(sub, device="CUDA").realize()
+      pb = Tensor([0, M, 0, 0], dtype=dtypes.int32, device="CUDA").realize() if M > 1 else None
+
+      xn = cuda_grouped_rmsnorm(hx_t, hc_nw_t, HC, D, 1e-6, pos_buf=pb)
+      mix_mid, inj_out = cuda_bf16x_hc_down_inj(*di_pk[:4], xn.reshape(M, I_HC), M=M, LR=LR, HC=HC, I=I_HC, has_inject=True, pos_buf=pb)
+      mixed = cuda_bf16x_hc_up_mix(*up_pk[:4], mix_mid, xn.reshape(M, I_HC), M=M, D=D, LR=LR, hc_count=HC, pos_buf=pb)
+      hx_after = cuda_hc_inject_add(hx_t, sub_t, inj_out, hc_count=HC, pos_buf=pb)
+      Tensor.realize(mixed, inj_out, hx_after)
+
+      # Exact modeling_qwen4_moe.py lines 1509-1519 reference
+      hx64 = hx[0].astype(np.float64)
+      hx_g = hx64.reshape(M, HC, D)
+      xn64 = (hx_g / np.sqrt(np.mean(hx_g * hx_g, axis=-1, keepdims=True) + 1e-6)).reshape(M, I_HC) * hc_norm_w.astype(np.float64)
+      d_out = (xn64 @ down64.T) / HC
+      d_silu = d_out / (1.0 + np.exp(-d_out))
+      u_sig = 1.0 / (1.0 + np.exp(-(d_silu @ up64.T)))
+      ref_mixed = np.mean(u_sig.reshape(M, HC, D) * xn64.reshape(M, HC, D), axis=1)
+      ref_inj = 2.0 / (1.0 + np.exp(-((xn64 @ inj64.T) / HC)))
+      ref_after = hx64 + (sub[0].astype(np.float64)[:, None, :] * ref_inj[:, :, None]).reshape(M, I_HC)
+
+      self.assertLess(float(np.max(np.abs(mixed.numpy() - ref_mixed))), 2e-3, f"HC mixed M={M}")
+      self.assertLess(float(np.max(np.abs(inj_out.numpy() - ref_inj))), 2e-3, f"HC inj M={M}")
+      self.assertLess(float(np.max(np.abs(hx_after.numpy()[0] - ref_after))), 2e-3, f"HC after M={M}")
+
+  def test_07_ple_hash_decode_and_odirect_zero_pagecache(self):
+    # Real Qwen4-35B-A3B PLE metadata constants
+    eos = 248044
+    multipliers = [23703573157769, 20109073645365, 8052911324071]
+    offsets = [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+               80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747]
+    sizes = [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+             10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+
+    # Verify incremental history matches full-sequence hashing, including EOS segment reset
+    seq = [42, 73, 19, eos, 100, 200, 300]
+    full_ids = batch_row_ids([seq], [[]], eos, multipliers, sizes, offsets)[0]
+    for i in range(len(seq)):
+      step_ids = batch_row_ids([[seq[i]]], [seq[:i]], eos, multipliers, sizes, offsets)[0, 0]
+      self.assertTrue(np.array_equal(full_ids[i], step_ids), f"PLE hash mismatch at pos {i}")
+    # Immediately after EOS (index 4, token 100), history must behave identically to fresh sequence [100]
+    fresh_100 = batch_row_ids([[100]], [[]], eos, multipliers, sizes, offsets)[0, 0]
+    self.assertTrue(np.array_equal(full_ids[4], fresh_100), "EOS did not reset PLE window")
+
+    # Verify all 3 GPU PLE decoders (NVFP4 72B, MXFP8 132B, BF16 256B) at row_dim=128 vs FP64
+    rng = np.random.default_rng(107)
+    n_rows = 32
+    vals = (rng.standard_normal((n_rows, 128)) * 0.25).astype(np.float32)
+
+    w4, s4, s2 = quantize_nvfp4_np(vals)
+    raw72 = np.concatenate([w4, s4], axis=-1)
+    out4 = cuda_nvfp4_ple_decode(Tensor(raw72, device="CUDA").realize(), Tensor([s2], dtype=dtypes.float32, device="CUDA").realize(), row_dim=128).realize().numpy()
+    self.assertLess(float(np.max(np.abs(out4 - decode_ple_rows_f64(raw72, fmt="nvfp4", scale2=s2)))), 1e-6)
+
+    w8, s8 = quantize_mxfp8_np(vals)
+    raw132 = np.concatenate([w8, s8], axis=-1)
+    out8 = cuda_mxfp8_ple_decode(Tensor(raw132, device="CUDA").realize(), row_dim=128).realize().numpy()
+    self.assertLess(float(np.max(np.abs(out8 - decode_ple_rows_f64(raw132, fmt="mxfp8")))), 1e-6)
+
+    u16 = (vals.view(np.uint32) >> 16).astype(np.uint16)
+    raw256 = u16.view(np.uint8).reshape(n_rows, 256)
+    out16 = cuda_bf16_ple_decode(Tensor(raw256, device="CUDA").realize(), row_dim=128).realize().numpy()
+    self.assertLess(float(np.max(np.abs(out16 - decode_ple_rows_f64(raw256, fmt="bf16")))), 1e-7)
+
+    # Verify cuda_ple_gate_and_norm at Qwen4 dims (hc=4, D=2048) vs modeling_qwen4_moe.py lines 978-985
+    HC, D = 4, 2048
+    k_np = (rng.standard_normal((1, 4, HC * D)) * 0.2).astype(np.float32)
+    q_np = (rng.standard_normal((1, 4, HC * D)) * 0.2).astype(np.float32)
+    v_np = (rng.standard_normal((1, 4, D)) * 0.2).astype(np.float32)
+    nc_w = (rng.standard_normal((HC * D,)) * 0.1 + 1.0).astype(np.float32)
+    g_t, c_t = cuda_ple_gate_and_norm(
+      Tensor(k_np, device="CUDA"), Tensor(v_np, device="CUDA"),
+      Tensor(q_np, device="CUDA"), Tensor(nc_w, device="CUDA"),
+      hc_count=HC, eps=1e-6,
+    )
+    Tensor.realize(g_t, c_t)
+    k64 = k_np[0].reshape(4, HC, D).astype(np.float64)
+    q64 = q_np[0].reshape(4, HC, D).astype(np.float64)
+    v64 = v_np[0].astype(np.float64)
+    dot = np.sum(k64 * q64, axis=-1, keepdims=True) / math.sqrt(D)
+    g_val = np.sqrt(np.maximum(np.abs(dot), 1e-6)) * np.sign(dot)
+    ref_g = (1.0 / (1.0 + np.exp(-g_val))) * v64[:, None, :]
+    ref_c = (ref_g / np.sqrt(np.mean(ref_g * ref_g, axis=-1, keepdims=True) + 1e-6)).reshape(4, HC * D) * nc_w.astype(np.float64)
+    self.assertLess(float(np.max(np.abs(g_t.numpy()[0] - ref_g.reshape(4, HC * D)))), 1e-5)
+    self.assertLess(float(np.max(np.abs(c_t.numpy()[0] - ref_c))), 1e-5)
+
+    # Verify O_DIRECT + io_uring 0 OS page-cache pages via mincore
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    test_bin = SCRATCH / "ple_odirect_test.bin"
+    total_rows = 4096
+    row_bytes = 132
+    payload = rng.integers(0, 255, size=(total_rows, row_bytes), dtype=np.uint8)
+    # Pad to 4096-byte multiple for O_DIRECT
+    raw_bytes = payload.tobytes()
+    pad = (-len(raw_bytes)) % 4096
+    test_bin.write_bytes(raw_bytes + b"\x00" * pad)
+    # Drop write-back page cache before O_DIRECT test
+    fd_ev = os.open(str(test_bin), os.O_RDONLY)
+    try:
+      os.fsync(fd_ev)
+      os.posix_fadvise(fd_ev, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+      os.close(fd_ev)
+    self.assertEqual(count_resident_pages(test_bin), 0, "Expected 0 resident pages before O_DIRECT read")
+
+    st = PLEStorage.from_flat_file(test_bin, total_rows=total_rows, fmt="mxfp8", max_cache_bytes=16384, use_o_direct=True)
+    try:
+      self.assertTrue(st.o_direct_active, "O_DIRECT must be active on local NVMe")
+      q_ids = rng.integers(0, total_rows, size=(2, 16), dtype=np.int64)
+      got = st.lookup_rows_raw(q_ids)
+      self.assertTrue(np.array_equal(got, payload[q_ids]))
+      self.assertEqual(count_resident_pages(test_bin), 0, "O_DIRECT read must leave 0 resident OS page-cache pages")
+    finally:
+      st.close()
+      test_bin.unlink(missing_ok=True)
+
+  def test_08_tokenizer_qwen4_golden(self):
+    tok_dir = SCRATCH / "tok"
+    self.assertTrue((tok_dir / "tiktoken.model").is_file(), "Missing .test_scratch/tok/tiktoken.model")
+    tok = load_qwen4_tokenizer(tok_dir)
+    self.assertEqual(tok.vocab_size, 248320)
+
+    # Exact official golden trace from Qwen/Qwen4-35B-A3B README-tokenizer.md
+    msgs = [{"role": "user", "content": "Write a Python function to merge two sorted linked lists. <think>"}]
+    ids = tok.render_messages(msgs, tools=[], add_generation_prompt=True, reasoning_effort="high", preserve_thinking=True)
+    golden_prefix = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 12654]
+    self.assertEqual(ids[:len(golden_prefix)], golden_prefix, f"Golden prefix mismatch: got {ids[:len(golden_prefix)]}")
+
+    # Literal "<think>" inside user content MUST NOT be encoded as special token!
+    think_special_id = tok._special_tokens.get("<think>")
+    if think_special_id is not None:
+      user_start = ids.index(846)  # 'user'
+      user_end = ids.index(248046, user_start)
+      self.assertNotIn(think_special_id, ids[user_start:user_end], "User '<think>' leaked as special token!")
+
+    # Single-digit rule (\p{N}) + English + Traditional Chinese + code round-trip
+    num_ids = tok.encode("123456", allow_special=False)
+    self.assertEqual(len(num_ids), 6, f"Expected 6 single-digit tokens for '123456', got {num_ids}")
+    for sample in (
+      "繁體中文測試：DGX Spark 統一記憶體架構！",
+      "def merge_lists(a, b):\n    return sorted(a + b)\n",
+      "Mixed 2026-12-04 Qwen4-35B-A3B <think> literal",
+    ):
+      enc = tok.encode(sample, allow_special=False)
+      self.assertEqual(tok.decode(enc), sample)
+
+
+if __name__ == "__main__":
+  unittest.main()

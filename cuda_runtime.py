@@ -389,7 +389,7 @@ class Qwen4PrefillGraphRunner:
     self.num_stripped_nodes = 0
 
   def stage_slot(self, slot: int, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
-                 start_pos: int, n_valid: int) -> None:
+                 start_pos: int, n_valid: int, slot_id: int = 0) -> None:
     """填入指定的頁鎖定槽位（若該槽位前次 H2D 尚未完成，先同步該槽位事件）。"""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -415,7 +415,7 @@ class Qwen4PrefillGraphRunner:
     hpos = self._h_pos[slot]
     hpos[0] = int(start_pos)
     hpos[1] = int(n_valid)
-    hpos[2] = 0
+    hpos[2] = int(slot_id)
     hpos[3] = 0
 
   def launch_slot(self, jit_fn, slot: int) -> None:
@@ -476,8 +476,8 @@ class Qwen4PrefillGraphRunner:
     return self.last_hx_buf
 
   def run_chunk(self, jit_fn, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
-                start_pos: int, n_valid: int) -> Tensor:
-    self.stage_slot(0, emb_f32_np, ple_raw_u8_np, start_pos, n_valid)
+                start_pos: int, n_valid: int, slot_id: int = 0) -> Tensor:
+    self.stage_slot(0, emb_f32_np, ple_raw_u8_np, start_pos, n_valid, slot_id=slot_id)
     self.launch_slot(jit_fn, 0)
     return self.sync()
 
@@ -715,3 +715,168 @@ class Qwen4MTPGraphRunner:
     for _, p in self._h_step_pos:
       _free_pinned_ptr(self.dev, p)
     self._h_step_pos.clear()
+
+
+class Qwen4BatchDecodeGraphRunner:
+  """捕獲靜態 B>=1 T=1 多路異質位置解碼步為單一或雙段重疊 CUDA Graph（Layer 0 與多路 NVMe PLE 平行）。"""
+
+  def __init__(self, device: str, batch_size: int, hidden_size: int, vocab_size: int, hc_count: int = 4,
+               num_ple_heads: int = 16, ple_row_bytes: int = 72):
+    self.device = device
+    self.batch_size = int(batch_size)
+    assert self.batch_size >= 1
+    self.hidden_size = int(hidden_size)
+    self.vocab_size = int(vocab_size)
+    self.hc_count = int(hc_count)
+    self.num_ple_heads = int(num_ple_heads)
+    self.ple_row_bytes = int(ple_row_bytes)
+    self.dev = Device[device]
+    self.stream = self.dev.streams[0]
+
+    ple_rows = self.batch_size * max(self.num_ple_heads, 1)
+    pos_len = max(self.batch_size, 4)
+    self.emb_buf = Tensor.zeros((self.batch_size, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
+    self.mid_hx_buf = Tensor.zeros((self.batch_size, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
+    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+    self.pos_buf = Tensor.zeros((pos_len,), dtype=dtypes.int32, device=device).realize()
+    self.logits_buf = Tensor.zeros((self.batch_size, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+    self.out_toks_buf = Tensor.zeros((self.batch_size,), dtype=dtypes.int32, device=device).realize()
+
+    self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (self.batch_size, 1, self.hidden_size), np.float32)
+    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+    self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (pos_len,), np.int32)
+    self._h_out, self._p_out = _alloc_pinned_np(self.dev, (self.batch_size,), np.int32)
+
+    self.gexec = None
+    self.gexec_pre = None
+    self.gexec_post = None
+    self.warmup_calls = 0
+    self.num_graph_nodes = 0
+    self.num_graph_nodes_pre = 0
+    self.num_graph_nodes_post = 0
+    self.num_stripped_nodes = 0
+
+  @property
+  def is_captured(self) -> bool:
+    return (self.gexec is not None) or (self.gexec_pre is not None and self.gexec_post is not None)
+
+  def _upload_emb_pos(self, emb_f32_np: np.ndarray, slot_positions: list[int]) -> None:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    assert len(slot_positions) == self.batch_size
+    check(cuda.cuCtxSetCurrent(self.dev.context))
+    np.copyto(self._h_emb, emb_f32_np.reshape(self.batch_size, 1, self.hidden_size))
+    check(cuda.cuMemcpyHtoDAsync_v2(self.emb_buf.uop.buffer._buf, self._h_emb.ctypes.data, self._h_emb.nbytes, self.stream))
+    self._h_pos.fill(0)
+    for b, p in enumerate(slot_positions):
+      self._h_pos[b] = int(p)
+    check(cuda.cuMemcpyHtoDAsync_v2(self.pos_buf.uop.buffer._buf, self._h_pos.ctypes.data, self._h_pos.nbytes, self.stream))
+
+  def _upload_ple(self, ple_raw_u8_np: np.ndarray | None) -> None:
+    if ple_raw_u8_np is None or self.num_ple_heads <= 0:
+      return
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+    np.copyto(self._h_ple, ple_raw_u8_np.reshape(self.batch_size * self.num_ple_heads, self.ple_row_bytes))
+    check(cuda.cuMemcpyHtoDAsync_v2(self.ple_raw_buf.uop.buffer._buf, self._h_ple.ctypes.data, self._h_ple.nbytes, self.stream))
+
+  def step(self, jit_fn, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
+           slot_positions: list[int], return_logits: bool = False) -> tuple[list[int], np.ndarray | None]:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    self._upload_emb_pos(emb_f32_np, slot_positions)
+    self._upload_ple(ple_raw_u8_np)
+    if self.gexec is None:
+      if self.warmup_calls < 2:
+        jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf)
+        self.dev.synchronize()
+        self.warmup_calls += 1
+      else:
+        self.gexec, self.num_graph_nodes, self.num_stripped_nodes = _capture_strip_and_instantiate(
+          self.dev, self.stream,
+          lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf),
+        )
+        check(cuda.cuGraphLaunch(self.gexec, self.stream))
+    else:
+      check(cuda.cuGraphLaunch(self.gexec, self.stream))
+
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_toks_buf.uop.buffer._buf, self._h_out.nbytes, self.stream))
+    check(cuda.cuStreamSynchronize(self.stream))
+    toks = [int(self._h_out[b]) for b in range(self.batch_size)]
+    if return_logits:
+      return toks, self.logits_buf.numpy()
+    return toks, None
+
+  def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
+                      slot_positions: list[int], return_logits: bool = False) -> tuple[list[int], np.ndarray | None, float, float]:
+    """雙段重疊多路解碼：先送出 Graph A (Layer 0) 並立即刷 doorbell，同時於 CPU 跑多路 io_uring NVMe PLE，再送 Graph B。"""
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    self._upload_emb_pos(emb_f32_np, slot_positions)
+    if self.gexec_pre is None or self.gexec_post is None:
+      if self.warmup_calls < 2:
+        jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf)
+        t_p0 = time.perf_counter()
+        ple_raw_np = ple_fetch_cb()
+        t_p1 = time.perf_counter()
+        self._upload_ple(ple_raw_np)
+        jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf)
+        self.dev.synchronize()
+        self.warmup_calls += 1
+      else:
+        self.gexec_pre, n_pre, s_pre = _capture_strip_and_instantiate(
+          self.dev, self.stream,
+          lambda: jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf),
+        )
+        check(cuda.cuGraphLaunch(self.gexec_pre, self.stream))
+        cuda.cuStreamQuery(self.stream)
+        t_p0 = time.perf_counter()
+        ple_raw_np = ple_fetch_cb()
+        t_p1 = time.perf_counter()
+        self._upload_ple(ple_raw_np)
+        self.gexec_post, n_post, s_post = _capture_strip_and_instantiate(
+          self.dev, self.stream,
+          lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf),
+        )
+        self.num_graph_nodes_pre = n_pre
+        self.num_graph_nodes_post = n_post
+        self.num_graph_nodes = n_pre + n_post
+        self.num_stripped_nodes = s_pre + s_post
+        check(cuda.cuGraphLaunch(self.gexec_post, self.stream))
+    else:
+      check(cuda.cuGraphLaunch(self.gexec_pre, self.stream))
+      cuda.cuStreamQuery(self.stream)
+      t_p0 = time.perf_counter()
+      ple_raw_np = ple_fetch_cb()
+      t_p1 = time.perf_counter()
+      self._upload_ple(ple_raw_np)
+      check(cuda.cuGraphLaunch(self.gexec_post, self.stream))
+
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_toks_buf.uop.buffer._buf, self._h_out.nbytes, self.stream))
+    check(cuda.cuStreamSynchronize(self.stream))
+    t_end = time.perf_counter()
+    toks = [int(self._h_out[b]) for b in range(self.batch_size)]
+    if return_logits:
+      return toks, self.logits_buf.numpy(), (t_p1 - t_p0), (t_end - t_p1)
+    return toks, None, (t_p1 - t_p0), (t_end - t_p1)
+
+  def close(self) -> None:
+    from tinygrad.runtime.autogen import cuda
+    for attr in ("gexec", "gexec_pre", "gexec_post"):
+      g = getattr(self, attr, None)
+      if g is not None:
+        try:
+          cuda.cuCtxSetCurrent(self.dev.context)
+          cuda.cuGraphExecDestroy(g)
+        except Exception:
+          pass
+        setattr(self, attr, None)
+    self._h_emb = None
+    self._h_ple = None
+    self._h_pos = None
+    self._h_out = None
+    for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_out"):
+      _free_pinned_ptr(self.dev, getattr(self, attr, None))
+      setattr(self, attr, None)

@@ -1,0 +1,391 @@
+"""Multi-way (B>1) heterogeneous batched decode, slot-targeted prefill, and 1M QSA parity tests."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import unittest
+
+import numpy as np
+from tinygrad import Tensor, dtypes
+
+from bf16x_qwen4 import pack_bf16_to_bf16x
+from cuda_kernels_qwen4 import cuda_qsa_flash_attn, cuda_qsa_indexer_topk
+from model_qwen4 import (
+  DecoderLayerWeights,
+  GDNWeights,
+  GatedResidualWeights,
+  MXFP8Weight,
+  MoEWeights,
+  NVFP4ExpertStack,
+  PLEWeights,
+  QSAWeights,
+  Qwen4Config,
+  Qwen4TinygradModel,
+)
+from ple_nvme import PLEStorage, count_resident_pages
+from quant_sm121 import quantize_mxfp8_np, quantize_nvfp4_np
+
+SCRATCH = Path(__file__).resolve().parent / ".test_scratch"
+
+
+def _bf16_t(arr: np.ndarray) -> Tensor:
+  u16 = (np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+  return Tensor(u16, dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+
+
+def _mxfp8_w(rng: np.random.Generator, O: int, I: int, scale: float = 0.03) -> MXFP8Weight:
+  w, s = quantize_mxfp8_np((rng.standard_normal((O, I)) * scale).astype(np.float32))
+  return MXFP8Weight(w=Tensor(w, device="CUDA").realize(), s=Tensor(s, device="CUDA").realize())
+
+
+def _nvfp4_stack_tiled(rng: np.random.Generator, E: int, O: int, I: int, tile_unique: int = 8) -> NVFP4ExpertStack:
+  w_sub = np.empty((tile_unique, O, I // 2), dtype=np.uint8)
+  s_sub = np.empty((tile_unique, O, I // 16), dtype=np.uint8)
+  s2_sub = np.empty((tile_unique,), dtype=np.float32)
+  for e in range(tile_unique):
+    w_sub[e], s_sub[e], s2_sub[e] = quantize_nvfp4_np((rng.standard_normal((O, I)) * 0.03).astype(np.float32))
+  rep = E // tile_unique
+  return NVFP4ExpertStack(
+    w=Tensor(np.tile(w_sub, (rep, 1, 1)), device="CUDA").realize(),
+    s=Tensor(np.tile(s_sub, (rep, 1, 1)), device="CUDA").realize(),
+    s2=Tensor(np.tile(s2_sub, rep), device="CUDA").realize(),
+  )
+
+
+def _hc_w(rng: np.random.Generator, hc: int, D: int, lr: int, has_inject: bool = True) -> GatedResidualWeights:
+  I_hc = hc * D
+  return GatedResidualWeights(
+    hc_norm_w=Tensor((rng.standard_normal((I_hc,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+    down_w=_bf16_t(rng.standard_normal((lr, I_hc)) * 0.03),
+    up_w=_bf16_t(rng.standard_normal((I_hc, lr)) * 0.03),
+    inject_w=_bf16_t(rng.standard_normal((hc, I_hc)) * 0.03) if has_inject else None,
+    has_inject=has_inject,
+  )
+
+
+def _cos(a: np.ndarray, b: np.ndarray) -> float:
+  af = a.astype(np.float64).ravel()
+  bf = b.astype(np.float64).ravel()
+  return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+
+def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk: int = 64) -> tuple[Qwen4TinygradModel, Path]:
+  rng = np.random.default_rng(seed)
+  cfg = Qwen4Config(
+    hidden_size=2048,
+    num_hidden_layers=4,
+    layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention"),
+    hc_count=4,
+    hc_lowrank=256,
+    num_attention_heads=16,
+    num_key_value_heads=2,
+    head_dim=256,
+    partial_rotary_factor=0.25,
+    indexer_budget=8,
+    indexer_compress_ratio=4,
+    indexer_head_dim=128,
+    indexer_kv_heads=1,
+    indexer_n_heads=4,
+    linear_conv_kernel_dim=4,
+    linear_key_head_dim=128,
+    linear_num_key_heads=16,
+    linear_num_value_heads=32,
+    linear_value_head_dim=128,
+    num_experts=256,
+    num_experts_per_tok=8,
+    moe_intermediate_size=512,
+    shared_expert_intermediate_size=512,
+    ple_layer_ids=(2,),
+    ple_conv_kernel_size=4,
+    ple_embed_dim=2048,
+    ngram_size=3,
+    vocab_size=1024,
+    eos_token_id=1023,
+    max_context=max_context,
+  )
+
+  SCRATCH.mkdir(parents=True, exist_ok=True)
+  ple_bin = SCRATCH / f"batch4l_ple_{seed}.bin"
+  sizes = [251] * 16
+  offsets = [i * 251 for i in range(16)]
+  total_rows = sum(sizes)
+  ple_vals = (rng.standard_normal((total_rows, 128)) * 0.1).astype(np.float32)
+  p8_w, p8_s = quantize_mxfp8_np(ple_vals)
+  ple_raw = np.concatenate([p8_w, p8_s], axis=-1).tobytes()
+  pad = (-len(ple_raw)) % 4096
+  ple_bin.write_bytes(ple_raw + b"\x00" * pad)
+  fd_ev = os.open(str(ple_bin), os.O_RDONLY)
+  try:
+    os.fsync(fd_ev)
+    os.posix_fadvise(fd_ev, 0, 0, os.POSIX_FADV_DONTNEED)
+  finally:
+    os.close(fd_ev)
+
+  ple_meta = {
+    "bin_file": ple_bin.name,
+    "fmt": "mxfp8",
+    "row_bytes": 132,
+    "row_dim": 128,
+    "eos": cfg.eos_token_id,
+    "multipliers": [23703573157769, 20109073645365, 8052911324071],
+    "sizes": sizes,
+    "offsets": offsets,
+    "total_rows": total_rows,
+  }
+  ple_storage = PLEStorage.from_flat_file(ple_bin, total_rows=total_rows, fmt="mxfp8", max_cache_bytes=65536, use_o_direct=True)
+
+  embed_f32 = (rng.standard_normal((cfg.vocab_size, cfg.hidden_size)) * 0.05).astype(np.float32)
+  embed_u16 = (embed_f32.view(np.uint32) >> 16).astype(np.uint16)
+
+  final_hc = _hc_w(rng, cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank, has_inject=False)
+  lm_bf16 = _bf16_t(rng.standard_normal((cfg.vocab_size, cfg.hidden_size)) * 0.03)
+  lm_bf16x = pack_bf16_to_bf16x(lm_bf16, cfg.vocab_size, cfg.hidden_size)
+
+  D = cfg.hidden_size
+  conv_dim = cfg.linear_num_key_heads * 256 + cfg.linear_num_value_heads * 128
+  v_dim = cfg.linear_num_value_heads * 128
+  h_v = cfg.linear_num_value_heads
+  layers: list[DecoderLayerWeights] = []
+  for i in range(cfg.num_hidden_layers):
+    ltype = cfg.layer_types[i]
+    attn_hc = _hc_w(rng, cfg.hc_count, D, cfg.hc_lowrank, has_inject=True)
+    mlp_hc = _hc_w(rng, cfg.hc_count, D, cfg.hc_lowrank, has_inject=True)
+    gdn_w = None
+    qsa_w = None
+    if ltype == "linear_attention":
+      gdn_w = GDNWeights(
+        in_proj_qkv=_mxfp8_w(rng, conv_dim, D),
+        in_proj_z=_mxfp8_w(rng, v_dim, D),
+        in_proj_b=_mxfp8_w(rng, h_v, D),
+        in_proj_a=_mxfp8_w(rng, h_v, D),
+        out_proj=_mxfp8_w(rng, D, v_dim),
+        conv1d=Tensor((rng.standard_normal((conv_dim, 4)) * 0.1).astype(np.float32), device="CUDA").realize(),
+        neg_exp_a=Tensor((-np.exp(rng.standard_normal((h_v,)) * 0.2 - 1.0)).astype(np.float32), device="CUDA").realize(),
+        dt_bias=Tensor((rng.standard_normal((h_v,)) * 0.1).astype(np.float32), device="CUDA").realize(),
+        norm_w=Tensor((rng.standard_normal((128,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      )
+    else:
+      qsa_w = QSAWeights(
+        q_proj=_mxfp8_w(rng, cfg.num_attention_heads * 2 * cfg.head_dim, D),
+        k_proj=_mxfp8_w(rng, cfg.num_key_value_heads * cfg.head_dim, D),
+        v_proj=_mxfp8_w(rng, cfg.num_key_value_heads * cfg.head_dim, D),
+        idx_qk_proj=_mxfp8_w(rng, (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim, D),
+        o_proj=_mxfp8_w(rng, D, cfg.num_attention_heads * cfg.head_dim),
+        q_norm=Tensor((rng.standard_normal((cfg.head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        k_norm=Tensor((rng.standard_normal((cfg.head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        idx_q_norm=Tensor((rng.standard_normal((cfg.indexer_head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        idx_k_norm=Tensor((rng.standard_normal((cfg.indexer_head_dim,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      )
+    ple_w = None
+    if (i + 1) in cfg.ple_layer_ids:
+      I_hc = cfg.hc_count * D
+      ple_w = PLEWeights(
+        key_proj=_bf16_t(rng.standard_normal((I_hc, cfg.ple_embed_dim)) * 0.03),
+        value_proj=_bf16_t(rng.standard_normal((D, cfg.ple_embed_dim)) * 0.03),
+        norm_key=Tensor((rng.standard_normal((I_hc,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        norm_query=Tensor((rng.standard_normal((I_hc,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        norm_conv=Tensor((rng.standard_normal((I_hc,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        conv1d=Tensor((rng.standard_normal((I_hc, 4)) * 0.1).astype(np.float32), device="CUDA").realize(),
+      )
+    moe_w = MoEWeights(
+      router_w=_bf16_t(rng.standard_normal((cfg.num_experts, D)) * 0.05),
+      sh_gate_inp=_bf16_t(rng.standard_normal((1, D)) * 0.05),
+      gate_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, D),
+      up_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, D),
+      down_exps=_nvfp4_stack_tiled(rng, cfg.num_experts, D, cfg.moe_intermediate_size),
+      sh_gate=_mxfp8_w(rng, cfg.shared_expert_intermediate_size, D),
+      sh_up=_mxfp8_w(rng, cfg.shared_expert_intermediate_size, D),
+      sh_down=_mxfp8_w(rng, D, cfg.shared_expert_intermediate_size),
+    )
+    layers.append(DecoderLayerWeights(
+      layer_type=ltype, attn_hc=attn_hc, mlp_hc=mlp_hc, moe=moe_w, gdn=gdn_w, qsa=qsa_w, ple=ple_w,
+    ))
+
+  model = Qwen4TinygradModel(
+    cfg=cfg,
+    embed_tokens_bf16=embed_u16,
+    layers=layers,
+    final_hc=final_hc,
+    lm_head_bf16x=lm_bf16x,
+    lm_head_bf16_fallback=None,
+    ple_storage=ple_storage,
+    ple_meta=ple_meta,
+    device="CUDA",
+    use_cuda_graph=True,
+    prefill_chunk_size=prefill_chunk,
+  )
+  return model, ple_bin
+
+
+class TestBatchMultiwayQwen4(unittest.TestCase):
+  def test_01_b4_heterogeneous_slot_prefill_and_decode_parity_vs_b1(self):
+    model, ple_bin = _build_synthetic_4l(seed=2027, max_context=128, prefill_chunk=64)
+    try:
+      # Heterogeneous lengths: < budget (5), > budget (11), multi-block (20), > chunk_size=64 (70)
+      prompts = [
+        [11, 22, 33, 44, 55],
+        [7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77],
+        [100 + i * 7 for i in range(20)],
+        [200 + (i * 13) % 700 for i in range(70)],
+      ]
+      n_dec = 10
+
+      # 1. Ground truth: B=1 independent runs (prefill + decode logits & tokens)
+      ref_pf_logits: list[np.ndarray] = []
+      ref_dec_toks: list[list[int]] = []
+      ref_dec_logits: list[list[np.ndarray]] = []
+      for p in prompts:
+        lg0 = model.forward_tokens([p], reset=True).numpy()[0].copy()
+        ref_pf_logits.append(lg0)
+        cur = int(np.argmax(lg0))
+        toks = [cur]
+        lgs = []
+        for _ in range(n_dec):
+          lg = model.forward_tokens([[cur]], reset=False).numpy()[0].copy()
+          lgs.append(lg)
+          cur = int(np.argmax(lg))
+          toks.append(cur)
+        ref_dec_toks.append(toks)
+        ref_dec_logits.append(lgs)
+
+      # 2. Multi-way B=4 slot-targeted prefill + captured overlapped B=4 batched decode
+      model.reset(batch_size=4)
+      cur_toks = []
+      for b, p in enumerate(prompts):
+        lg_b = model.prefill_slot(b, p, reset_slot=True).numpy()[0].copy()
+        cos_pf = _cos(lg_b, ref_pf_logits[b])
+        diff_pf = float(np.max(np.abs(lg_b - ref_pf_logits[b])))
+        self.assertGreaterEqual(cos_pf, 0.99999, f"slot {b} prefill cos={cos_pf} diff={diff_pf}")
+        self.assertLessEqual(diff_pf, 2e-3, f"slot {b} prefill diff={diff_pf}")
+        tok_b = int(np.argmax(lg_b))
+        self.assertEqual(tok_b, ref_dec_toks[b][0], f"slot {b} prefill argmax mismatch")
+        cur_toks.append(tok_b)
+
+      # Run 10 batched decode steps; deactivate slot 1 after step 5 to test pos_buf[b] < 0 isolation
+      for step in range(n_dec):
+        active = [True, step < 5, True, True]
+        next_toks, lgs_b = model.decode_batch_greedy(cur_toks, active_mask=active, return_logits=True)
+        assert lgs_b is not None
+        for b in range(4):
+          if not active[b]:
+            continue
+          cos_d = _cos(lgs_b[b], ref_dec_logits[b][step])
+          diff_d = float(np.max(np.abs(lgs_b[b] - ref_dec_logits[b][step])))
+          self.assertGreaterEqual(cos_d, 0.99999, f"step {step} slot {b} cos={cos_d} diff={diff_d}")
+          self.assertLessEqual(diff_d, 5e-3, f"step {step} slot {b} diff={diff_d}")
+          self.assertEqual(next_toks[b], ref_dec_toks[b][step + 1], f"step {step} slot {b} tok mismatch")
+          cur_toks[b] = next_toks[b]
+
+      # Verify dual-stage overlapped batch CUDA Graph was captured
+      assert model._batch_decode_runner is not None
+      self.assertTrue(model._batch_decode_runner.is_captured)
+      self.assertGreater(model._batch_decode_runner.num_graph_nodes_pre, 0)
+      self.assertGreater(model._batch_decode_runner.num_graph_nodes_post, 0)
+      # Verify inactive slot 1 position did not advance after step 5
+      self.assertEqual(model.seq_positions[1], len(prompts[1]) + 5)
+      self.assertEqual(model.seq_positions[0], len(prompts[0]) + n_dec)
+      self.assertEqual(model.seq_positions[3], len(prompts[3]) + n_dec)
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+  def test_02_generate_batch_greedy_b2_and_b8_exact_parity(self):
+    model, ple_bin = _build_synthetic_4l(seed=2028, max_context=96, prefill_chunk=32)
+    try:
+      prompts_8 = [
+        [3 + b * 17 + i * 5 for i in range(6 + (b * 3) % 15)]
+        for b in range(8)
+      ]
+      # Reference B=1
+      ref_seqs = []
+      for p in prompts_8:
+        r = model.generate_greedy(p, max_new_tokens=10, stop_ids=set())
+        ref_seqs.append(r["tokens"])
+
+      for B in (2, 8):
+        res = model.generate_batch_greedy(prompts_8[:B], max_new_tokens=10, ignore_eos=True)
+        self.assertEqual(res["batch_size"], B)
+        for b in range(B):
+          self.assertEqual(res["tokens"][b], ref_seqs[b], f"B={B} slot={b} token sequence mismatch")
+        self.assertGreater(res["graph_nodes_pre"], 0)
+        self.assertGreater(res["graph_nodes_post"], 0)
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+  def test_03_1m_context_qsa_batch_per_slot_pos_u64_recall(self):
+    """Verify B=2 per_slot_pos QSA indexer + FlashDecode at MAX_CTX=1,048,576 (u64 indexing > 2^31)."""
+    B = 2
+    MAX_CTX = 1_048_576
+    CR = 4
+    MAX_BLKS = MAX_CTX // CR
+    H_Q, H_KV, HD, IDX_H, IDX_HD, BUDGET = 16, 2, 256, 4, 128, 2048
+
+    rng = np.random.default_rng(99)
+    # 2 * 2 * 1M * 256 * 2B = 2 GiB each K & V -> 4 GiB total (slot 1 offsets exceed 2^30 elements!)
+    kv_k = Tensor.zeros(B, H_KV, MAX_CTX, HD, dtype=dtypes.float16, device="CUDA").realize()
+    kv_v = Tensor.zeros(B, H_KV, MAX_CTX, HD, dtype=dtypes.float16, device="CUDA").realize()
+    blks = Tensor.zeros(B, MAX_BLKS, IDX_HD, dtype=dtypes.float16, device="CUDA").realize()
+
+    blks_np = rng.normal(0.0, 0.04, size=(B, MAX_BLKS, IDX_HD)).astype(np.float16)
+    q_dirs = []
+    v_sigs = []
+    k_sigs = []
+    slot_needles = [[19, 131072, 262139], [23, 65535, 131060]]
+    slot_pos = [1_048_570, 524_280]
+    kv_k_np = np.zeros((B, H_KV, MAX_CTX, HD), dtype=np.float16)
+    kv_v_np = np.zeros((B, H_KV, MAX_CTX, HD), dtype=np.float16)
+
+    for b in range(B):
+      qd = rng.normal(0.0, 1.0, size=(IDX_HD,)).astype(np.float32)
+      qd /= np.linalg.norm(qd)
+      q_dirs.append(qd)
+      ks = rng.normal(0.0, 1.0, size=(HD,)).astype(np.float32)
+      ks /= np.linalg.norm(ks)
+      k_sigs.append(ks)
+      vs = rng.normal(0.0, 1.0, size=(HD,)).astype(np.float32)
+      v_sigs.append(vs)
+      for rank, nb in enumerate(slot_needles[b]):
+        blks_np[b, nb] = (qd * (12.0 - rank)).astype(np.float16)
+      # Place K/V signal at the deepest needle block for each slot
+      p_sig = slot_needles[b][-1] * CR
+      kv_k_np[b, :, p_sig, :] = (ks * 5.0).astype(np.float16)
+      kv_v_np[b, :, p_sig, :] = vs.astype(np.float16)
+
+    blks.assign(Tensor(blks_np, device="CUDA")).realize()
+    kv_k.assign(Tensor(kv_k_np, device="CUDA")).realize()
+    kv_v.assign(Tensor(kv_v_np, device="CUDA")).realize()
+
+    iq = Tensor(np.stack([np.tile(q_dirs[b][None, None, :], (1, IDX_H, 1)) for b in range(B)], axis=0), device="CUDA").realize()
+    q = Tensor(np.stack([np.tile(k_sigs[b][None, None, :], (1, H_Q, 1)) for b in range(B)], axis=0), device="CUDA").realize()
+    gate = Tensor.zeros(B, 1, H_Q, HD, dtype=dtypes.float32, device="CUDA").realize()
+    pb = Tensor(np.array(slot_pos, dtype=np.int32), device="CUDA").realize()
+
+    sb, sm = cuda_qsa_indexer_topk(iq, blks, pb, BUDGET, CR, IDX_H, IDX_HD, per_slot_pos=True)
+    out = cuda_qsa_flash_attn(q, gate, kv_k, kv_v, sb, sm, pb, H_Q, H_KV, HD, CR, BUDGET // CR, per_slot_pos=True)
+    Tensor.realize(sb, sm, out)
+    sb_np = sb.numpy()
+    out_np = out.numpy().reshape(B, H_Q, HD)
+
+    for b in range(B):
+      sel_set = set(sb_np[b].tolist())
+      self.assertEqual(len(sel_set), 512)
+      for nb in slot_needles[b]:
+        self.assertIn(nb, sel_set, f"slot {b} missed 1M needle blk {nb}")
+      self.assertGreater(_cos(out_np[b, 0], v_sigs[b] * 0.5), 0.9999)
+
+    # Also test inactive slot 1 (pos = -1) produces exact zeros without affecting slot 0
+    pb_inact = Tensor(np.array([slot_pos[0], -1], dtype=np.int32), device="CUDA").realize()
+    sb2, sm2 = cuda_qsa_indexer_topk(iq, blks, pb_inact, BUDGET, CR, IDX_H, IDX_HD, per_slot_pos=True)
+    out2 = cuda_qsa_flash_attn(q, gate, kv_k, kv_v, sb2, sm2, pb_inact, H_Q, H_KV, HD, CR, BUDGET // CR, per_slot_pos=True)
+    Tensor.realize(sb2, sm2, out2)
+    out2_np = out2.numpy().reshape(B, H_Q, HD)
+    self.assertGreater(_cos(out2_np[0, 0], v_sigs[0] * 0.5), 0.9999)
+    self.assertEqual(float(np.max(np.abs(out2_np[1]))), 0.0)
+
+
+if __name__ == "__main__":
+  unittest.main(verbosity=2)

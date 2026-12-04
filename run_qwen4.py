@@ -34,6 +34,8 @@ def main() -> None:
   ap.add_argument("--max-tokens", type=int, default=128)
   ap.add_argument("--prompt", type=str, default=None)
   ap.add_argument("--bench", action="store_true", default=False)
+  ap.add_argument("--bench-batch", type=str, default=None, help="Comma-separated batch sizes to benchmark (e.g. '1,2,4,8')")
+  ap.add_argument("--batch-size", type=int, default=1, help="Initial cache slot count (batch size)")
   ap.add_argument("--no-cuda-graph", action="store_true", default=False)
   ap.add_argument("--mtp", action="store_true", default=False, help="Enable built-in 1-layer Hybrid MTP speculative decoding")
   ap.add_argument("--mtp-k", type=int, default=2, help="Number of MTP draft tokens per speculative cycle")
@@ -56,6 +58,7 @@ def main() -> None:
     mtp_k=args.mtp_k,
     draft_lm_head_mode=args.draft_lm_head,
     verify_moe_grouped=(args.verify_moe == "grouped"),
+    batch_size=args.batch_size,
     verbose=True,
   )
   try:
@@ -103,6 +106,43 @@ def main() -> None:
       res_pages = count_resident_pages(ple_path) if ple_path.is_file() else -1
       mi2 = read_meminfo_gib()
       print(f"[sys] final: MemAvail={mi2.get('MemAvailable', 0):.2f} GiB | Cached={mi2.get('Cached', 0):.2f} GiB | PLE mincore_pages={res_pages}", flush=True)
+      return
+
+    if args.bench_batch is not None:
+      bsizes = [int(x.strip()) for x in args.bench_batch.split(",") if x.strip()]
+      pool_prompts = [
+        ("EN_math", "What is 17 * 23? Answer with the number and one short explanation."),
+        ("PY_code", "Write a concise Python function `is_prime(n: int) -> bool` using 6k+-1 optimization and explain why it works."),
+        ("ZHTW_dgx", "請用繁體中文簡述 NVIDIA DGX Spark 統一記憶體架構對大型語言模型推論的優勢，約 100 字。"),
+        ("GDN_arch", "Explain the key architectural differences between Gated DeltaNet and standard softmax attention in 120 words."),
+        ("MOE_rout", "Explain how top-k sparse Mixture-of-Experts routing reduces FLOPs per token compared to dense transformers."),
+        ("CUDA_grp", "Explain why CUDA Graphs reduce CPU launch overhead during autoregressive LLM decoding."),
+        ("KV_cache", "Explain how grouped-query attention (GQA) reduces KV-cache memory bandwidth during long-context decoding."),
+        ("FP4_quant", "Explain block-wise microscaling floating-point quantization (NVFP4 / MXFP8) and why shared exponents improve accuracy."),
+      ]
+      encoded_pool = [
+        tok.render_messages([{"role": "user", "content": p}], reasoning_effort=args.reasoning_effort, preserve_thinking=True)
+        for _, p in pool_prompts
+      ]
+      for B in bsizes:
+        batch_prompts = [encoded_pool[i % len(encoded_pool)] for i in range(B)]
+        res_b = model.generate_batch_greedy(batch_prompts, max_new_tokens=args.max_tokens, ignore_eos=True)
+        mi_b = read_meminfo_gib()
+        print(
+          f"\n=== [Multi-Way B={B} (max_ctx={args.max_context})] "
+          f"prompts={res_b['prompt_lens']} | prefill={res_b['prefill_tok_s']:.1f} tok/s ({res_b['prefill_s']*1e3:.1f} ms) ===\n"
+          f"  total_steady={res_b['decode_steady_total_tok_s']:.2f} tok/s | "
+          f"per_stream={res_b['decode_steady_per_stream_tok_s']:.2f} tok/s | "
+          f"step={res_b['decode_steady_step_ms']:.2f} ms (med={res_b['decode_steady_step_med_ms']:.2f} ms, "
+          f"ple={res_b['decode_steady_ple_ms']:.2f} ms, gpu={res_b['decode_steady_gpu_ms']:.2f} ms)\n"
+          f"  graphs=(pre:{res_b['graph_nodes_pre']}, post:{res_b['graph_nodes_post']}, stripped:{res_b['stripped_nodes']}) | "
+          f"MemAvail={mi_b.get('MemAvailable', 0):.2f} GiB",
+          flush=True,
+        )
+      ple_path = (args.ple_dir or args.model_dir) / (model.ple_meta["bin_file"] if model.ple_meta else "ple_packed_mxfp8.bin")
+      res_pages = count_resident_pages(ple_path) if ple_path.is_file() else -1
+      mi2 = read_meminfo_gib()
+      print(f"\n[sys] final: VRAM={_gpu_vram_mib()} | MemAvail={mi2.get('MemAvailable', 0):.2f} GiB | PLE mincore_pages={res_pages}", flush=True)
       return
 
     if args.bench:

@@ -6,10 +6,10 @@
 
 ## 執行契約與相依鎖定
 
-- **預設執行路徑（`enable_mtp=False`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊）；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）。
-- **停止詞預設契約**：`generate_greedy()` 與 `generate_mtp()` 在未指定 `stop_ids` 時，預設使用 checkpoint 定義的 `{eos_token_id, eot_token_id} = {248044, 248046}`。
+- **預設執行路徑（`enable_mtp=False`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊）；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）；多路並發則透過 `generate_batch_greedy()` / `run_qwen4.py --bench-batch 1,2,4,8` 執行異質位置雙階段重疊 `Qwen4BatchDecodeGraphRunner`（`1 <= M <= 4` 走單核融合 `down_wsum_batch`、`5 <= M <= 16` 走 `compact_grouped` MoE，切換 `batch_size` 自動釋放舊 KV 緩衝）。
+- **停止詞預設契約**：`generate_greedy()`、`generate_mtp()` 與 `generate_batch_greedy()` 在未指定 `stop_ids` 時，預設使用 checkpoint 定義的 `{eos_token_id, eot_token_id} = {248044, 248046}`。
 - **Prefill 精度與分塊預設契約**：`prefill_w4a4_moe=False`、`prefill_chunk_size=1024`（預設），`M >= 128` Prefill 採用 **W8A8 MXFP8 Dense + 無損 W4A16 BF16-TC Tiled MoE（`TILE_M=64, WN=8`，無 atomic 100% 逐位決定性）+ 融合 `hc_inject_and_grouped_rmsnorm`（BF16 輸出）+ 滿載 48-SM `bf16x` HC Prefill 核**，避免對原生 BF16 活化做 4-bit FP4 量化造成 40 層 logits 失真，並經實測 `chunk=256/512/1024` 跨分塊 logits 完全逐位一致（`cos=1.00000000, max_abs=0.00e+00`）（實驗性 W4A4 FP4-TC MoE 保留於 `prefill_w4a4_moe=True`）。
-- **上下文規格與實機驗證範圍**：模型架構規格支援 `1,048,576`（1M）上下文；目前 DGX Spark 實機已驗證無損 FP16 KV 上下文為 **`32K`（`32,768`）與 `256K`（`262,144`）**，更高長度待後續實機驗證後再行標註。
+- **上下文規格與實機驗證範圍**：模型原生 `max_position_embeddings = 1,048,576`（1M，`rope_theta = 10,000,000`、`rope_type = "default"`）；DGX Spark 實機以 **`256K`（`262,144`）無損 FP16 KV 作為日常單路／多路調校基準**（已實測 `256K` 滿窗 3/3 召回、`B=4` 異質長上下文 `[16K, 32K, 64K, 128K]` 4/4 同步召回與 `B=1..8 × 256K` 滿配擴展），同時完整驗證原生 **`1M`（`1,048,576`）滿窗冷預填充、3/3 跨百萬召回與高位置解碼**。
 - **TinyGrad 版本鎖定**：固定使用 `/home/termtek/repos/tinygrad` commit **`166777c`**（透過 `PYTHONPATH=/home/termtek/repos/tinygrad` 載入），避免私有 `UOp` / `KernelInfo` 介面隨 upstream 漂移。
 - **DGX Spark `sm_121a` 實作路線說明**：本專案以 GB10 單機實戰推論效能為核心目標，刻意透過 tinygrad `Tensor.custom_kernel` 結合 `sm_121a` 原生 PTX（`0B/0B` PTXAS spills）與 CUDA Driver `cuGraphLaunch` 降低 40 層 kernel launch 開銷；不追求 100% pure-UOp upstream 可攜性。
 
@@ -75,6 +75,29 @@
 | `Steady 128-tok` | **`70.98 tok/s`** (`0.95/2`) | `64.14 tok/s` (`1.13/3`) | `60.18 tok/s` (`1.23/4`) | `44.60 tok/s` (`0.84/5`) | **`68.79 tok/s`** (`0.90/2`) |
 | **5-Prompt 均速** | **`85.78 tok/s`**（`step=27.5 ms`） | `78.33 tok/s` (`32.2 ms`) | `69.91 tok/s` (`37.4 ms`) | `63.25 tok/s` (`40.2 ms`) | **`83.85 tok/s`**（`PLE mincore=0`） |
 
+### 4. 256K 基準滿上下文、原生 1M 滿窗與多路並發（`B=1, 2, 4, 8 × 256K`）實機驗證
+
+所有測試均於 40 層實權重、線上 `:8891` 共存、無損 FP16 KV 與 `PLE mincore_pages = 0` 下實測完成：
+
+#### A. 滿上下文冷預填充 + 跨全視窗 Needle-in-a-Haystack（NIAH）召回 + 滿窗高位置解碼
+
+| 視窗配置 | 實際冷預填充長度 | 滿窗預填充均速（耗時） | NIAH 精確召回（8 位密碼） | 滿窗高位置穩態解碼 | 結束 `MemAvail` | PLE `mincore` |
+|---|---:|---:|---|---|---:|---:|
+| **`256K`（`262,144`，主力調校基準）** | `262,016 tok` | **`1,951.5 tok/s`** (`134.3s`) | **`3/3 PASS`**（0% / 50% / 98% 深度） | **`45.12 tok/s`**（`pos=262,112`, `step=22.16 ms`） | `50.5 GiB` | `0` |
+| **`B=4` 異質長上下文（`256K` 視窗）** | `[16K, 32K, 64K, 128K]`（240K KV） | **`2,103.3 tok/s`** (`116.8s`) | **`4/4 PASS`**（4 路不同深度同步召回） | **`122.24 tok/s`**（`30.56/路`, `step=32.72 ms`） | `35.3 GiB` | `0` |
+| **原生 `1M`（`1,048,576`）** | `1,048,448 tok` | **`1,638.9 tok/s`** (`639.7s`) | **`3/3 PASS`**（含 `1,048,432 tok` 前） | **`38.12 tok/s`**（`pos=1,048,544`, `step=26.23 ms`） | `33.31 GiB` | `0` |
+
+#### B. 256K 基準多路並發擴展（官方 CLI `run_qwen4.py --max-context 262144 --bench-batch 1,2,4,8 --max-tokens 128`）
+
+| 並發路數（每路無損 `256K` FP16 KV） | 總 KV 容量 | 總穩態解碼吞吐 | 單路速度 | Step 延遲（PLE / GPU） | CUDA Graph 節點（pre / post） | 執行後 `MemAvail` | 40 層對 `B=1` Parity |
+|---|---:|---:|---:|---|---|---:|---|
+| **`B=1 × 256K`**（`fused_down_wsum`） | `256K` | **`51.27 tok/s`** | `51.27 tok/s` | `19.50 ms`（`0.65 / 18.81 ms`） | `20 / 708` | `52.50 GiB` | REF |
+| **`B=2 × 256K`**（`fused_down_wsum`） | `512K` | **`87.91 tok/s`**（暖快取 `91.76`） | `43.95 tok/s` | `22.75 ms`（`0.81 / 21.89 ms`） | `20 / 708` | `47.71 GiB` | 逐 token 一致 |
+| **`B=4 × 256K`**（`fused_down_wsum`） | `1M` | **`131.75 tok/s`**（暖快取 `135.20`） | `32.94 tok/s` | `30.36 ms`（`1.55 / 28.73 ms`） | `20 / 708` | `37.30 GiB` | **`4/4` 40L 逐 token 100% 一致** |
+| **`B=8 × 256K`**（`compact_grouped`） | **`2M`** | **`192.08 tok/s`** | `24.01 tok/s` | `41.65 ms`（`2.67 / 38.90 ms`） | `22 / 786` | **`16.24 GiB`** | 逐 token 一致（`PLE mincore=0`） |
+
+> 經真實 40 層語料 A/B 實測，混合 MoE 派發於 `1 <= M <= 4` 採用逐位一致的單核融合 `cuda_nvfp4_moe_down_wsum_t1`（較 `compact_grouped` 純 GPU 快 `1.6 ms`、減少 `120` 個圖節點），於 `5 <= M <= 16` 採用 `compact_grouped`（利用真實語料多路專家共享率，`B=8` 純 GPU 快 `3.02 ms`，`168.95 → 192.08 tok/s`）；搭配零 smem 融合 `cuda_mxfp8_gate_up_silu_smallm_fp32`（再省 `40` 次 Shared Expert `silu_mul` 啟動）與 `compute-sanitizer`（`memcheck` / `racecheck` / `synccheck` 全數 0 error / 0 hazard）。
+
 ## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py`）
 
 以真實 `Qwen/Qwen4-35B-A3B` 權重進行兩階段對照驗證（全數通過）：
@@ -114,8 +137,8 @@ export DEV=CUDA HCQ_RUNTIME_DEV=CPU:CLANG PATH=/usr/local/cuda/bin:$PATH
 export PYTHONPATH=/home/termtek/repos/tinygrad   # pinned commit 166777c
 PY=/home/termtek/repos/tinygrad/.venv/bin/python
 
-# 1. 離線單元測試 + 84 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含 QSA T=640 子分塊測試）
-$PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py
+# 1. 離線單元測試 + 97 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含多路 B=2/4/8 與 1M QSA u64 召回）
+$PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py test_batch_multiway_qwen4.py
 
 # 2. 真實 checkpoint parity gate（需 /mnt/x10/qwen4-35b-a3b/packed 與網路連線 HF HTTP Range）
 $PY -m unittest -v test_parity_real_qwen4.py
@@ -132,12 +155,16 @@ $PY run_qwen4.py --max-context 32768 --ple-cache-mb 2048 --mtp --bench
 # 6. 256K 無損 FP16 KV + MTP 驗證
 $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --mtp --max-tokens 128 \
   --prompt "Write a concise Python function is_prime(n: int) -> bool using 6k+-1 optimization."
+
+# 7. 256K 基準多路並發擴展（B=1, 2, 4, 8 × 256K 無損 FP16 KV）
+$PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --bench-batch 1,2,4,8 --max-tokens 128
 ```
 
 ## 測試套件一覽
 
-- `test_m0_qwen4.py`（8 項）：NVFP4/MXFP8 量化、**84/84 `sm_121a` PTXAS `0B/0B` spills 稽核**、GDN `GROUP=2`、QSA、256E MoE（含 `nvfp4_moe_down_wsum_t1` 與 Prefill `nvfp4_moe_t64_bf16tc_gu/dn` 逐位一致斷言）、4-stream HC `bf16x`（含 `hc_inject_and_grouped_rmsnorm` FP32/BF16 與 `M=256/640` 逐位一致斷言）、PLE 雜湊與 `O_DIRECT` `mincore=0`、Qwen4 `tiktoken` 黃金集。
+- `test_m0_qwen4.py`（8 項）：NVFP4/MXFP8 量化、**97/97 `sm_121a` PTXAS `0B/0B` spills 稽核**、GDN `GROUP=2`、QSA、256E MoE（含 `nvfp4_moe_down_wsum_t1`、`mxfp8_gusilu_smallm` 與 Prefill `nvfp4_moe_t64_bf16tc_gu/dn` 逐位一致斷言）、4-stream HC `bf16x`（含 `hc_inject_and_grouped_rmsnorm` FP32/BF16 與 `M=256/640` 逐位一致斷言）、PLE 雜湊與 `O_DIRECT` `mincore=0`、Qwen4 `tiktoken` 黃金集。
 - `test_model_qwen4.py`（1 項）：4 層完整模型 Prefill vs Decode vs `TC-64` parity 與 CUDA Graph 決定性驗證。
 - `test_mtp_qwen4.py`（3 項）：M2 / M2.5 kernel FP64 驗證、4 層 MTP vs `B=1` 逐 token 一致性與狀態回滾、QSA `T=640 > 512` 子分塊 parity。
+- `test_batch_multiway_qwen4.py`（3 項）：4 層異質長度 `B=4` 單槽預填充＋多路重疊 CUDA Graph 解碼＋非活躍槽隔離 vs `B=1` parity、`B=2/8` `generate_batch_greedy` 逐 token 一致性、以及 `B=2 × 1M`（`1,048,576`）`u64` QSA 召回驗證。
 - `test_parity_real_qwen4.py`（2 項）：真實 40 層 checkpoint Gate 1（HF BF16 HTTP Range 單層對照）與 Gate 2（40 層 248,320 詞表全路徑 logits / token 對照）。
 - `verify_bf16_ref_40l.py`：獨立 40 層串流未量化 HF BF16 參考 logits gate（Gate 3）。

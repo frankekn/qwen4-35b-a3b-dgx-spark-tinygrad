@@ -80,7 +80,13 @@ from cuda_kernels_qwen4 import (
   cuda_write_tok_from_last_valid,
   cuda_write_tok_slot,
 )
-from cuda_runtime import Qwen4DecodeGraphRunner, Qwen4MTPGraphRunner, Qwen4PrefillGraphRunner, _supports_hw_fp4
+from cuda_runtime import (
+  Qwen4BatchDecodeGraphRunner,
+  Qwen4DecodeGraphRunner,
+  Qwen4MTPGraphRunner,
+  Qwen4PrefillGraphRunner,
+  _supports_hw_fp4,
+)
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids
 from quant_sm121 import quantize_nvfp4_cuda
 from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32
@@ -363,6 +369,7 @@ class Qwen4TinygradModel:
     mtp_k: int = 2,
     verify_moe_grouped: bool = True,
     prefill_w4a4_moe: bool = False,
+    batch_size: int = 1,
   ):
     self.cfg = cfg
     self.device = device
@@ -415,6 +422,10 @@ class Qwen4TinygradModel:
     self._decode_jit: TinyJit | None = None
     self._decode_jit_pre: TinyJit | None = None
     self._decode_jit_post: TinyJit | None = None
+    self._batch_decode_runner: Qwen4BatchDecodeGraphRunner | None = None
+    self._batch_decode_jit: TinyJit | None = None
+    self._batch_decode_jit_pre: TinyJit | None = None
+    self._batch_decode_jit_post: TinyJit | None = None
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None
@@ -431,7 +442,7 @@ class Qwen4TinygradModel:
     self._mtp_prev_emitted: list[int] = []
     self._mtp_active: bool = False
 
-    self._init_caches(batch_size=1)
+    self._init_caches(batch_size=int(batch_size))
 
   def _pack_layer(self, layer: DecoderLayerWeights) -> None:
     cfg = self.cfg
@@ -470,6 +481,9 @@ class Qwen4TinygradModel:
     if self._decode_runner is not None:
       self._decode_runner.close()
       self._decode_runner = None
+    if self._batch_decode_runner is not None:
+      self._batch_decode_runner.close()
+      self._batch_decode_runner = None
     if self._prefill_runner is not None:
       self._prefill_runner.close()
       self._prefill_runner = None
@@ -479,6 +493,9 @@ class Qwen4TinygradModel:
     self._decode_jit = None
     self._decode_jit_pre = None
     self._decode_jit_post = None
+    self._batch_decode_jit = None
+    self._batch_decode_jit_pre = None
+    self._batch_decode_jit_post = None
     self._prefill_jit = None
     self._head_jit = None
     self._mtp_draft_jit = None
@@ -488,6 +505,7 @@ class Qwen4TinygradModel:
     cfg = self.cfg
     self.batch_size = batch_size
     self.seq_pos = 0
+    self.seq_positions: list[int] = [0 for _ in range(batch_size)]
     self.token_histories: list[list[int]] = [[] for _ in range(batch_size)]
     self._mtp_slot = 0
     self._mtp_base_pos = 0
@@ -510,6 +528,11 @@ class Qwen4TinygradModel:
     self.kv_v_caches: dict[int, Tensor] = {}
     self.idx_k_rings: dict[int, Tensor] = {}
     self.idx_k_blk_caches: dict[int, Tensor] = {}
+    gc.collect()
+    dev_obj = Device[self.device]
+    dev_obj.synchronize()
+    if hasattr(dev_obj.allocator, "free_cache"):
+      dev_obj.allocator.free_cache()
 
     for i, layer in enumerate(self.layers):
       if layer.ple is not None:
@@ -565,6 +588,7 @@ class Qwen4TinygradModel:
       self._init_caches(batch_size)
       return
     self.seq_pos = 0
+    self.seq_positions = [0 for _ in range(batch_size)]
     self.token_histories = [[] for _ in range(batch_size)]
     self._mtp_slot = 0
     self._mtp_base_pos = 0
@@ -594,6 +618,9 @@ class Qwen4TinygradModel:
     if self._decode_runner is not None:
       self._decode_runner.close()
       self._decode_runner = None
+    if self._batch_decode_runner is not None:
+      self._batch_decode_runner.close()
+      self._batch_decode_runner = None
     if self._prefill_runner is not None:
       self._prefill_runner.close()
       self._prefill_runner = None
@@ -603,16 +630,32 @@ class Qwen4TinygradModel:
     if self.ple_storage is not None:
       self.ple_storage.close()
       self.ple_storage = None
+    self.gdn_conv_states.clear()
+    self.gdn_rec_states.clear()
+    self.ple_conv_states.clear()
+    self.kv_k_caches.clear()
+    self.kv_v_caches.clear()
+    self.idx_k_rings.clear()
+    self.idx_k_blk_caches.clear()
+    gc.collect()
+    try:
+      dev_obj = Device[self.device]
+      dev_obj.synchronize()
+      if hasattr(dev_obj.allocator, "free_cache"):
+        dev_obj.allocator.free_cache()
+    except Exception:
+      pass
 
   def _embed_np(self, token_ids_np: np.ndarray) -> np.ndarray:
     u16 = self.embed_tokens_u16[token_ids_np]
     return (u16.astype(np.uint32) << 16).view(np.float32)
 
-  def _lookup_ple_raw(self, batch_tokens: list[list[int]]) -> np.ndarray | None:
+  def _lookup_ple_raw(self, batch_tokens: list[list[int]], slot: int | None = None) -> np.ndarray | None:
     if self.ple_storage is None or self.ple_meta is None:
       return None
+    histories = [self.token_histories[slot]] if slot is not None else self.token_histories
     rids = batch_row_ids(
-      batch_tokens, self.token_histories,
+      batch_tokens, histories,
       self.ple_meta["eos"], self.ple_meta["multipliers"], self.ple_meta["sizes"], self.ple_meta["offsets"]
     )
     return self.ple_storage.lookup_rows_raw(rids)
@@ -661,10 +704,12 @@ class Qwen4TinygradModel:
     )
 
   def _ple_forward(self, layer_idx: int, hyper_x: Tensor, ple_w: PLEWeights,
-                   ple_raw_u8: Tensor, pos_buf: Tensor, use_pb: bool = False) -> Tensor:
+                   ple_raw_u8: Tensor, pos_buf: Tensor, use_pb: bool = False,
+                   per_slot_pos: bool = False) -> Tensor:
     cfg = self.cfg
     B, T, _ = hyper_x.shape
     pb = pos_buf if use_pb else None
+    use_slot_id = (not per_slot_pos) and (int(B) == 1) and (self.batch_size > 1)
     rpt = max(1, self.num_ple_heads)
     if self.ple_fmt == "mxfp8":
       emb = cuda_mxfp8_ple_decode(ple_raw_u8, pos_buf=pb, rows_per_tok=rpt, row_dim=self.ple_row_dim)
@@ -684,29 +729,34 @@ class Qwen4TinygradModel:
     q = cuda_grouped_rmsnorm(hyper_x, ple_w.norm_query, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, pos_buf=pb)
     gated, conv_in = cuda_ple_gate_and_norm(k, v, q, ple_w.norm_conv, hc_count=cfg.hc_count, eps=cfg.rms_norm_eps, pos_buf=pb)
     conv_out = cuda_causal_conv1d_silu_inplace(
-      conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], pos_buf, dilation=cfg.ngram_size
+      conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], pos_buf, dilation=cfg.ngram_size,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     return cuda_add3(hyper_x, gated, conv_out, pos_buf=pb)
 
   def _gdn_forward(self, layer_idx: int, x: Tensor, w: GDNWeights, pos_buf: Tensor,
-                   use_pb: bool = False) -> Tensor:
+                   use_pb: bool = False, per_slot_pos: bool = False) -> Tensor:
     assert w.in_proj_fused is not None and w.out_proj is not None
     assert w.conv1d is not None and w.neg_exp_a is not None and w.dt_bias is not None and w.norm_w is not None
     cfg = self.cfg
+    B = int(x.shape[0])
     conv_dim = cfg.linear_num_key_heads * 256 + cfg.linear_num_value_heads * 128
     v_dim = cfg.linear_num_value_heads * 128
     h_v = cfg.linear_num_value_heads
     total_dim = conv_dim + v_dim + 2 * h_v
     pb = pos_buf if use_pb else None
+    use_slot_id = (not per_slot_pos) and (B == 1) and (self.batch_size > 1)
 
     fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=pb)
     conv_out = cuda_causal_conv1d_silu_inplace(
-      fused, w.conv1d, self.gdn_conv_states[layer_idx], pos_buf, dilation=1, x_stride=total_dim
+      fused, w.conv1d, self.gdn_conv_states[layer_idx], pos_buf, dilation=1, x_stride=total_dim,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     core = cuda_gdn_recurrence_fused_inplace(
       conv_out, fused, fused, w.neg_exp_a, w.dt_bias, self.gdn_rec_states[layer_idx], pos_buf,
       h_k=cfg.linear_num_key_heads, h_v=h_v,
       ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + h_v,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     gated = cuda_rmsnorm_gated_sigmoid(
       core, fused, w.norm_w, eps=cfg.rms_norm_eps, z_stride=total_dim, z_offset=conv_dim, pos_buf=pb,
@@ -714,12 +764,13 @@ class Qwen4TinygradModel:
     return _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, pos_buf=pb)
 
   def _qsa_forward(self, layer_idx: int, x: Tensor, w: QSAWeights, pos_buf: Tensor,
-                   is_prefill_graph: bool = False) -> Tensor:
+                   is_prefill_graph: bool = False, per_slot_pos: bool = False) -> Tensor:
     assert w.qkvi_fused is not None and w.o_proj is not None
     assert w.q_norm is not None and w.k_norm is not None and w.idx_q_norm is not None and w.idx_k_norm is not None
     cfg = self.cfg
-    B, T, _ = x.shape
-    assert B == 1
+    B, T, _ = (int(d) for d in x.shape)
+    assert (B == 1) or (per_slot_pos and T == 1 and not is_prefill_graph)
+    use_slot_id = (not per_slot_pos) and (B == 1) and (self.batch_size > 1)
 
     fused_qkvi = _mxfp8_linear(x, w.qkvi_fused.w, w.qkvi_fused.s, pos_buf=(pos_buf if is_prefill_graph else None))
     q, gate, iq, kv_k_after, kv_v_after, idx_k_ring_after = cuda_qsa_prep_and_cache_update_fused(
@@ -731,6 +782,7 @@ class Qwen4TinygradModel:
       head_dim=cfg.head_dim, rope_dim=cfg.rope_dim,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
       eps=cfg.rms_norm_eps,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     idx_k_blk_after = cuda_qsa_update_idx_blocks(
       idx_k_ring_after, self.idx_k_blk_caches[layer_idx],
@@ -738,11 +790,13 @@ class Qwen4TinygradModel:
       T=T, compress_ratio=cfg.indexer_compress_ratio,
       idx_head_dim=cfg.indexer_head_dim, rope_dim=cfg.rope_dim,
       eps=cfg.rms_norm_eps,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     sel_blocks_after, sel_meta_after = cuda_qsa_indexer_topk(
       iq, idx_k_blk_after, pos_buf,
       indexer_budget=cfg.indexer_budget, compress_ratio=cfg.indexer_compress_ratio,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     attn_out = cuda_qsa_flash_attn(
       q, gate, kv_k_after, kv_v_after,
@@ -750,6 +804,7 @@ class Qwen4TinygradModel:
       h_q=cfg.num_attention_heads, h_kv=cfg.num_key_value_heads,
       head_dim=cfg.head_dim, compress_ratio=cfg.indexer_compress_ratio,
       block_topk=cfg.indexer_budget // cfg.indexer_compress_ratio,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
     )
     return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=(pos_buf if is_prefill_graph else None))
 
@@ -771,7 +826,7 @@ class Qwen4TinygradModel:
     router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=pb)
     sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=pb)
 
-    if (not is_prefill_graph) and M == 1 and cfg.moe_intermediate_size % 16 == 0:
+    if (not is_prefill_graph) and 1 <= M <= 4 and cfg.moe_intermediate_size % 16 == 0:
       mid = cuda_nvfp4_moe_gate_up_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
         w.up_exps.w, w.up_exps.s, w.up_exps.s2,
@@ -841,6 +896,17 @@ class Qwen4TinygradModel:
           w.down_exps.w, w.down_exps.s, w.down_exps.s2,
           mid, exp_off_a, sorted_a, E=E, K=K, M=M,
         )
+    elif 2 <= M <= 16:
+      act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, None, E=E, K=K, M=M)
+      mid = cuda_nvfp4_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_nvfp4_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+        mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
     else:
       mid = cuda_nvfp4_moe_gate_up_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -1067,6 +1133,17 @@ class Qwen4TinygradModel:
         w.down_exps.w, w.down_exps.s, w.down_exps.s2,
         mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
       )
+    elif 2 <= M <= 16:
+      act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, None, E=E, K=K, M=M)
+      mid = cuda_nvfp4_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_nvfp4_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+        mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
     else:
       mid = cuda_nvfp4_moe_gate_up_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -1208,6 +1285,7 @@ class Qwen4TinygradModel:
     end_layer: int | None = None,
     init_hx: Tensor | None = None,
     final_hc_norm_w: Tensor | None = None,
+    per_slot_pos: bool = False,
   ) -> tuple[Tensor, Tensor | None]:
     cfg = self.cfg
     pb = pos_buf if is_prefill_graph else None
@@ -1226,7 +1304,9 @@ class Qwen4TinygradModel:
       layer = self.layers[i]
       if layer.ple is not None:
         assert ple_raw_buf is not None
-        hyper_x = self._ple_forward(i, hyper_x, layer.ple, ple_raw_buf, pos_buf, use_pb=is_prefill_graph)
+        hyper_x = self._ple_forward(
+          i, hyper_x, layer.ple, ple_raw_buf, pos_buf, use_pb=is_prefill_graph, per_slot_pos=per_slot_pos,
+        )
         cur_xn = None
         cur_xn_bf16 = False
         if is_prefill_graph:
@@ -1238,10 +1318,10 @@ class Qwen4TinygradModel:
       assert inj_w is not None
       if layer.layer_type == "linear_attention":
         assert layer.gdn is not None
-        sub = self._gdn_forward(i, mixed, layer.gdn, pos_buf, use_pb=is_prefill_graph)
+        sub = self._gdn_forward(i, mixed, layer.gdn, pos_buf, use_pb=is_prefill_graph, per_slot_pos=per_slot_pos)
       else:
         assert layer.qsa is not None
-        sub = self._qsa_forward(i, mixed, layer.qsa, pos_buf, is_prefill_graph=is_prefill_graph)
+        sub = self._qsa_forward(i, mixed, layer.qsa, pos_buf, is_prefill_graph=is_prefill_graph, per_slot_pos=per_slot_pos)
       if not is_prefill_graph:
         hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w)
         mlp_xn_bf16 = False
@@ -1287,10 +1367,10 @@ class Qwen4TinygradModel:
 
   def _run_layers_static(self, emb_buf: Tensor | None, ple_raw_buf: Tensor | None, pos_buf: Tensor,
                          is_prefill_graph: bool, start_layer: int = 0, end_layer: int | None = None,
-                         init_hx: Tensor | None = None) -> Tensor:
+                         init_hx: Tensor | None = None, per_slot_pos: bool = False) -> Tensor:
     hyper_x, _ = self._run_layers_static_fused(
       emb_buf, ple_raw_buf, pos_buf, is_prefill_graph=is_prefill_graph,
-      start_layer=start_layer, end_layer=end_layer, init_hx=init_hx,
+      start_layer=start_layer, end_layer=end_layer, init_hx=init_hx, per_slot_pos=per_slot_pos,
     )
     return hyper_x
 
@@ -1323,6 +1403,42 @@ class Qwen4TinygradModel:
     logits = self._lm_head(final_hidden.reshape(1, self.cfg.hidden_size))
     tok_after, logits_after = cuda_argmax_f32(logits, out_tok_buf, logits_buf)
     Tensor.realize(tok_after, logits_after)
+
+  def _batch_decode_graph_body(self, emb_buf: Tensor, ple_raw_buf: Tensor, pos_buf: Tensor,
+                               logits_buf: Tensor, out_toks_buf: Tensor) -> None:
+    B = int(emb_buf.shape[0])
+    hyper_x, final_xn = self._run_layers_static_fused(
+      emb_buf, ple_raw_buf, pos_buf, is_prefill_graph=False,
+      final_hc_norm_w=self.final_hc.hc_norm_w, per_slot_pos=True,
+    )
+    final_hidden, _ = self._gated_residual_pre(hyper_x, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+    logits = self._lm_head(final_hidden.reshape(B, self.cfg.hidden_size))
+    toks_after = cuda_argmax_batch_f32(logits, out_toks_buf)
+    logits_after = logits_buf.assign(logits)
+    Tensor.realize(toks_after, logits_after)
+
+  def _batch_decode_pre_body(self, emb_buf: Tensor, pos_buf: Tensor, mid_hx_buf: Tensor) -> None:
+    assert self._ple_split_idx is not None and self._ple_split_idx > 0
+    hyper_x = self._run_layers_static(
+      emb_buf, None, pos_buf, is_prefill_graph=False,
+      start_layer=0, end_layer=self._ple_split_idx, per_slot_pos=True,
+    )
+    mid_hx_buf.assign(hyper_x).realize()
+
+  def _batch_decode_post_body(self, mid_hx_buf: Tensor, ple_raw_buf: Tensor, pos_buf: Tensor,
+                              logits_buf: Tensor, out_toks_buf: Tensor) -> None:
+    assert self._ple_split_idx is not None and self._ple_split_idx > 0
+    B = int(mid_hx_buf.shape[0])
+    hyper_x, final_xn = self._run_layers_static_fused(
+      None, ple_raw_buf, pos_buf, is_prefill_graph=False,
+      start_layer=self._ple_split_idx, end_layer=len(self.layers),
+      init_hx=mid_hx_buf, final_hc_norm_w=self.final_hc.hc_norm_w, per_slot_pos=True,
+    )
+    final_hidden, _ = self._gated_residual_pre(hyper_x, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+    logits = self._lm_head(final_hidden.reshape(B, self.cfg.hidden_size))
+    toks_after = cuda_argmax_batch_f32(logits, out_toks_buf)
+    logits_after = logits_buf.assign(logits)
+    Tensor.realize(toks_after, logits_after)
 
   def _prefill_graph_body(self, emb_buf: Tensor, ple_raw_buf: Tensor, pos_buf: Tensor,
                           last_hx_buf: Tensor) -> None:
@@ -1372,6 +1488,27 @@ class Qwen4TinygradModel:
       self._decode_jit = TinyJit(self._decode_graph_body)
     return self._decode_runner
 
+  def _ensure_batch_decode_runner(self) -> Qwen4BatchDecodeGraphRunner:
+    if self._batch_decode_runner is None or self._batch_decode_runner.batch_size != self.batch_size:
+      if self._batch_decode_runner is not None:
+        self._batch_decode_runner.close()
+      self._batch_decode_runner = Qwen4BatchDecodeGraphRunner(
+        self.device, self.batch_size, self.cfg.hidden_size, self.cfg.vocab_size,
+        hc_count=self.cfg.hc_count, num_ple_heads=self.num_ple_heads,
+        ple_row_bytes=self.ple_row_bytes,
+      )
+      self._batch_decode_jit = None
+      self._batch_decode_jit_pre = None
+      self._batch_decode_jit_post = None
+    if self._ple_split_idx is not None:
+      if self._batch_decode_jit_pre is None:
+        self._batch_decode_jit_pre = TinyJit(self._batch_decode_pre_body)
+      if self._batch_decode_jit_post is None:
+        self._batch_decode_jit_post = TinyJit(self._batch_decode_post_body)
+    elif self._batch_decode_jit is None:
+      self._batch_decode_jit = TinyJit(self._batch_decode_graph_body)
+    return self._batch_decode_runner
+
   def _ensure_prefill_runner(self) -> tuple[Qwen4PrefillGraphRunner, TinyJit, TinyJit]:
     want_chunk_hx = self.mtp is not None
     if self._prefill_runner is None:
@@ -1410,8 +1547,248 @@ class Qwen4TinygradModel:
       self._last_ple_wall_s = t1 - t0
       self._last_post_ple_s = t2 - t1
     self.seq_pos += 1
+    self.seq_positions[0] = self.seq_pos
     self.token_histories[0].append(int(token_id))
     return next_tok
+
+  def prefill_slot(self, slot: int, tokens: list[int], reset_slot: bool = True) -> Tensor:
+    """Prefill a single prompt sequence directly into cache slot `slot` (0..batch_size-1)."""
+    assert 0 <= slot < self.batch_size and len(tokens) > 0
+    if reset_slot:
+      self.seq_positions[slot] = 0
+      self.token_histories[slot] = []
+      if slot == 0:
+        self.seq_pos = 0
+    T = len(tokens)
+    assert self.seq_positions[slot] + T <= self.cfg.max_context, f"Slot {slot} exceeded max_context={self.cfg.max_context}"
+
+    if self.use_cuda_graph:
+      pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
+      chunk = self.prefill_chunk_size
+      buf_slot = 0
+      if self.ple_storage is not None and self.ple_meta is not None and T > chunk:
+        n_prev = len(self.ple_meta["multipliers"]) - 1
+        hist_cur = list(self.token_histories[slot][-n_prev:]) if n_prev > 0 else []
+        chunk_rids: list[np.ndarray] = []
+        for off in range(0, T, chunk):
+          sub = tokens[off:min(T, off + chunk)]
+          rids = batch_row_ids(
+            [sub], [hist_cur],
+            eos=self.ple_meta["eos"], multipliers=self.ple_meta["multipliers"],
+            sizes=self.ple_meta["sizes"], offsets=self.ple_meta["offsets"],
+          )
+          chunk_rids.append(rids)
+          if n_prev > 0:
+            hist_cur = (hist_cur + sub)[-n_prev:]
+        with PLEPrefetcher(self.ple_storage, chunk_rids, max_ahead=2) as prefetcher:
+          for off in range(0, T, chunk):
+            end = min(T, off + chunk)
+            sub_toks = tokens[off:end]
+            n_valid = len(sub_toks)
+            start_pos_i = self.seq_positions[slot]
+            emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+            ple_raw_np = prefetcher.next()
+            pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
+            pf_runner.launch_slot(pf_jit, buf_slot)
+            self.seq_positions[slot] += n_valid
+            self.token_histories[slot].extend(sub_toks)
+            buf_slot ^= 1
+      else:
+        for off in range(0, T, chunk):
+          end = min(T, off + chunk)
+          sub_toks = tokens[off:end]
+          n_valid = len(sub_toks)
+          start_pos_i = self.seq_positions[slot]
+          emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+          ple_raw_np = self._lookup_ple_raw([sub_toks], slot=slot)
+          pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
+          pf_runner.launch_slot(pf_jit, buf_slot)
+          self.seq_positions[slot] += n_valid
+          self.token_histories[slot].extend(sub_toks)
+          buf_slot ^= 1
+      if slot == 0:
+        self.seq_pos = self.seq_positions[0]
+      last_hx = pf_runner.sync()
+      return head_jit(last_hx)
+
+    logits: Tensor | None = None
+    for tok in tokens:
+      pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
+      self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
+      emb_t = Tensor(self._embed_np(np.asarray([[tok]], dtype=np.int64)), dtype=dtypes.float32, device=self.device)
+      ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
+      ple_t = (
+        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+      )
+      hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
+      self.seq_positions[slot] += 1
+      self.token_histories[slot].append(int(tok))
+      logits = self._head_body(hx)
+    if slot == 0:
+      self.seq_pos = self.seq_positions[0]
+    assert logits is not None
+    return logits
+
+  def decode_batch_greedy(
+    self,
+    token_ids: list[int],
+    active_mask: list[bool] | None = None,
+    return_logits: bool = False,
+  ) -> tuple[list[int], np.ndarray | None]:
+    """Run one heterogeneous multi-way batched decode step across all `batch_size` slots."""
+    B = self.batch_size
+    assert len(token_ids) == B
+    active = [True] * B if active_mask is None else [bool(a) for a in active_mask]
+    assert len(active) == B
+    slot_positions: list[int] = []
+    safe_toks: list[int] = []
+    for b in range(B):
+      if active[b]:
+        assert self.seq_positions[b] < self.cfg.max_context, f"Slot {b} exceeded max_context={self.cfg.max_context}"
+        slot_positions.append(int(self.seq_positions[b]))
+        safe_toks.append(int(token_ids[b]))
+      else:
+        slot_positions.append(-1)
+        safe_toks.append(0)
+
+    emb_np = self._embed_np(np.asarray([[t] for t in safe_toks], dtype=np.int64))
+    batch_toks_2d = [[t] for t in safe_toks]
+
+    if self.use_cuda_graph:
+      runner = self._ensure_batch_decode_runner()
+      if self._ple_split_idx is not None:
+        assert self._batch_decode_jit_pre is not None and self._batch_decode_jit_post is not None
+        next_toks, logits_np, ple_wall_s, post_ple_s = runner.step_overlapped(
+          self._batch_decode_jit_pre, self._batch_decode_jit_post, emb_np,
+          lambda: self._lookup_ple_raw(batch_toks_2d),
+          slot_positions, return_logits=return_logits,
+        )
+        self._last_ple_wall_s = ple_wall_s
+        self._last_post_ple_s = post_ple_s
+      else:
+        assert self._batch_decode_jit is not None
+        t0 = time.perf_counter()
+        ple_raw_np = self._lookup_ple_raw(batch_toks_2d)
+        t1 = time.perf_counter()
+        next_toks, logits_np = runner.step(
+          self._batch_decode_jit, emb_np, ple_raw_np, slot_positions, return_logits=return_logits,
+        )
+        t2 = time.perf_counter()
+        self._last_ple_wall_s = t1 - t0
+        self._last_post_ple_s = t2 - t1
+    else:
+      t0 = time.perf_counter()
+      ple_raw_np = self._lookup_ple_raw(batch_toks_2d)
+      t1 = time.perf_counter()
+      pos_arr = np.zeros((max(B, 4),), dtype=np.int32)
+      for b, p in enumerate(slot_positions):
+        pos_arr[b] = p
+      pos_t = Tensor(pos_arr, dtype=dtypes.int32, device=self.device).realize()
+      emb_t = Tensor(emb_np, dtype=dtypes.float32, device=self.device).realize()
+      ple_t = (
+        Tensor(ple_raw_np.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+        if ple_raw_np is not None
+        else Tensor.zeros((B * max(self.num_ple_heads, 1), self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+      )
+      hx, final_xn = self._run_layers_static_fused(
+        emb_t, ple_t, pos_t, is_prefill_graph=False, final_hc_norm_w=self.final_hc.hc_norm_w, per_slot_pos=True,
+      )
+      final_hidden, _ = self._gated_residual_pre(hx, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+      logits = self._lm_head(final_hidden.reshape(B, self.cfg.hidden_size))
+      out_toks = Tensor.zeros((B,), dtype=dtypes.int32, device=self.device)
+      toks_after = cuda_argmax_batch_f32(logits, out_toks)
+      Tensor.realize(toks_after, logits)
+      t2 = time.perf_counter()
+      self._last_ple_wall_s = t1 - t0
+      self._last_post_ple_s = t2 - t1
+      next_toks = [int(v) for v in toks_after.numpy().tolist()]
+      logits_np = logits.numpy() if return_logits else None
+
+    for b in range(B):
+      if active[b]:
+        self.seq_positions[b] += 1
+        self.token_histories[b].append(int(token_ids[b]))
+    self.seq_pos = self.seq_positions[0]
+    return next_toks, logits_np
+
+  def generate_batch_greedy(
+    self,
+    prompts: list[list[int]],
+    max_new_tokens: int = 128,
+    stop_ids: set[int] | None = None,
+    ignore_eos: bool = False,
+  ) -> dict:
+    """Multi-way concurrent greedy generation across B prompts (heterogeneous lengths, overlapped CUDA Graph)."""
+    B = len(prompts)
+    assert B >= 1 and max_new_tokens > 0 and all(len(p) > 0 for p in prompts)
+    stop = set() if ignore_eos else ({self.cfg.eos_token_id, self.cfg.eot_token_id} if stop_ids is None else set(stop_ids))
+
+    self.reset(batch_size=B)
+    t_pf0 = time.perf_counter()
+    cur_toks: list[int] = []
+    for b, p_ids in enumerate(prompts):
+      lg = self.prefill_slot(b, p_ids, reset_slot=True)
+      cur_toks.append(int(np.argmax(lg.numpy()[0])))
+    t_pf1 = time.perf_counter()
+
+    generated: list[list[int]] = [[t] for t in cur_toks]
+    active: list[bool] = [t not in stop for t in cur_toks]
+    step_times: list[float] = []
+    step_active_counts: list[int] = []
+    ple_times: list[float] = []
+    gpu_times: list[float] = []
+
+    for _ in range(max_new_tokens - 1):
+      n_act = sum(active)
+      if n_act == 0:
+        break
+      ts0 = time.perf_counter()
+      next_toks, _ = self.decode_batch_greedy(cur_toks, active_mask=active, return_logits=False)
+      ts1 = time.perf_counter()
+      step_times.append(ts1 - ts0)
+      step_active_counts.append(n_act)
+      ple_times.append(self._last_ple_wall_s)
+      gpu_times.append(self._last_post_ple_s)
+      for b in range(B):
+        if active[b]:
+          nt = int(next_toks[b])
+          generated[b].append(nt)
+          cur_toks[b] = nt
+          if nt in stop:
+            active[b] = False
+
+    pf_s = t_pf1 - t_pf0
+    total_pf_toks = sum(len(p) for p in prompts)
+    n_warm = 0
+    if self._batch_decode_runner is not None and self._batch_decode_runner.is_captured:
+      n_warm = 3 if (len(step_times) > 3 and max(step_times[:3]) > 2.0 * float(np.median(step_times[3:]))) else 0
+    steady_times = step_times[n_warm:] if len(step_times) > n_warm else step_times
+    steady_acts = step_active_counts[n_warm:] if len(step_active_counts) > n_warm else step_active_counts
+    steady_ple = ple_times[n_warm:] if len(ple_times) > n_warm else ple_times
+    steady_gpu = gpu_times[n_warm:] if len(gpu_times) > n_warm else gpu_times
+    dec_steady_s = sum(steady_times)
+    steady_active_toks = sum(steady_acts)
+
+    return {
+      "batch_size": B,
+      "tokens": generated,
+      "prompt_lens": [len(p) for p in prompts],
+      "prefill_s": pf_s,
+      "prefill_tok_s": total_pf_toks / max(pf_s, 1e-9),
+      "decode_steps": len(step_times),
+      "decode_steady_steps": len(steady_times),
+      "decode_steady_s": dec_steady_s,
+      "decode_steady_total_tok_s": steady_active_toks / max(dec_steady_s, 1e-9) if steady_times else 0.0,
+      "decode_steady_per_stream_tok_s": (len(steady_times) / max(dec_steady_s, 1e-9)) if steady_times else 0.0,
+      "decode_steady_step_ms": (dec_steady_s * 1e3 / len(steady_times)) if steady_times else 0.0,
+      "decode_steady_step_med_ms": round(float(np.median(steady_times)) * 1e3, 2) if steady_times else 0.0,
+      "decode_steady_ple_ms": (sum(steady_ple) * 1e3 / len(steady_ple)) if steady_ple else 0.0,
+      "decode_steady_gpu_ms": (sum(steady_gpu) * 1e3 / len(steady_gpu)) if steady_gpu else 0.0,
+      "graph_nodes_pre": self._batch_decode_runner.num_graph_nodes_pre if self._batch_decode_runner is not None else 0,
+      "graph_nodes_post": self._batch_decode_runner.num_graph_nodes_post if self._batch_decode_runner is not None else 0,
+      "stripped_nodes": self._batch_decode_runner.num_stripped_nodes if self._batch_decode_runner is not None else 0,
+    }
 
   def forward_tokens(self, batch_tokens: list[list[int]], reset: bool = False) -> Tensor:
     B = len(batch_tokens)
@@ -1730,6 +2107,7 @@ def load_qwen4_packed(
   draft_lm_head_mode: str = "nvfp4",
   verify_moe_grouped: bool = True,
   prefill_w4a4_moe: bool = False,
+  batch_size: int = 1,
   verbose: bool = True,
 ) -> Qwen4TinygradModel:
   """Stream-load packed Qwen4-35B-A3B safetensors + O_DIRECT PLE with page-cache eviction."""
@@ -1979,6 +2357,7 @@ def load_qwen4_packed(
     mtp_k=mtp_k,
     verify_moe_grouped=verify_moe_grouped,
     prefill_w4a4_moe=prefill_w4a4_moe,
+    batch_size=batch_size,
   )
   if verbose:
     mi = read_meminfo_gib()

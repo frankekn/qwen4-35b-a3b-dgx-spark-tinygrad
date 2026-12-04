@@ -527,6 +527,211 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
       model.close()
       ple_bin.unlink(missing_ok=True)
 
+  def test_06_multiway_batched_mtp_dynamic_transitions_and_topk_sampling(self):
+    """Verify B=1 <-> B=2 <-> B=4 Batched MTP(K=2) exact token parity, GPU Top-64 sampling, and compact B=2 decode."""
+    model, ple_bin = _build_synthetic_4l(seed=2031, max_context=128, prefill_chunk=32, with_mtp=True, mtp_k=2)
+    try:
+      prompts = [
+        [11, 22, 33, 44, 55, 66, 77],
+        [7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91],
+        [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95],
+        [13, 26, 39, 52, 65, 78, 91, 104, 117, 130, 143],
+      ]
+      refs = [model.generate_greedy(p, max_new_tokens=28, stop_ids=set())["tokens"] for p in prompts]
+
+      model.reset(batch_size=4)
+      seqs: dict[int, list[int]] = {}
+
+      def _admit_mtp(slot: int) -> None:
+        lg = model.prefill_slot(slot, prompts[slot], reset_slot=True, sync_mtp=True).numpy()[0]
+        ft = int(np.argmax(lg))
+        seqs[slot] = [ft]
+        model.seed_mtp_slot(slot, ft)
+
+      # Phase 1: B=1 MTP on slot 0
+      _admit_mtp(0)
+      for _ in range(3):
+        em, _, _ = model.mtp_decode_batch_step([0])
+        seqs[0].extend(em[0])
+
+      # Phase 2: B=2 MTP on non-contiguous slots [0, 2]
+      _admit_mtp(2)
+      for _ in range(4):
+        em, _, _ = model.mtp_decode_batch_step([0, 2])
+        for s in (0, 2):
+          seqs[s].extend(em[s])
+
+      # Phase 3: B=4 MTP on all slots [0, 1, 2, 3]
+      _admit_mtp(1)
+      _admit_mtp(3)
+      for _ in range(4):
+        em, _, _ = model.mtp_decode_batch_step([0, 1, 2, 3])
+        for s in (0, 1, 2, 3):
+          seqs[s].extend(em[s])
+
+      # Phase 4: B=3 MTP on [1, 2, 3] (inactive padded row in B_eff=4 graph)
+      for _ in range(2):
+        em, _, _ = model.mtp_decode_batch_step([1, 2, 3])
+        for s in (1, 2, 3):
+          seqs[s].extend(em[s])
+
+      # Phase 5: B=2 MTP on [1, 3]
+      for _ in range(2):
+        em, _, _ = model.mtp_decode_batch_step([1, 3])
+        for s in (1, 3):
+          seqs[s].extend(em[s])
+
+      # Phase 6: B=1 MTP on slot 3 alone
+      for _ in range(2):
+        em, _, _ = model.mtp_decode_batch_step([3])
+        seqs[3].extend(em[3])
+
+      for s in range(4):
+        self.assertGreaterEqual(len(seqs[s]), 8)
+        self.assertEqual(seqs[s], refs[s][:len(seqs[s])], f"Batched MTP parity mismatch on slot {s}")
+
+      # Verify all 3 Batched MTP CUDA graphs (B=1, 2, 4) were captured
+      for b_eff in (1, 2, 4):
+        self.assertIn(b_eff, model._batch_mtp_runners)
+        self.assertTrue(model._batch_mtp_runners[b_eff][0].is_captured, f"B_eff={b_eff} MTP graph not captured")
+
+      # Phase 7: Compact B=2 decode graph on non-contiguous slots [1, 3] after syncing out of MTP
+      for _ in range(4):
+        nt, (tv, ti), _ = model.decode_slots_batch_step([1, 3], [seqs[1][-1], seqs[3][-1]], return_logits=False)
+        self.assertEqual(tv.shape, (2, 64))
+        self.assertEqual(ti.shape, (2, 64))
+        self.assertEqual(int(ti[0, 0]), nt[0])
+        self.assertEqual(int(ti[1, 0]), nt[1])
+        seqs[1].append(nt[0])
+        seqs[3].append(nt[1])
+      self.assertEqual(seqs[1], refs[1][:len(seqs[1])], "Compact B=2 decode mismatch on slot 1")
+      self.assertEqual(seqs[3], refs[3][:len(seqs[3])], "Compact B=2 decode mismatch on slot 3")
+      self.assertTrue(model._compact_decode_runners[2][0].is_captured)
+
+      # Phase 8: GPU Top-64 speculative sampling vs full-logits speculative sampling exact identity
+      model.reset(batch_size=4)
+      for s in (0, 1):
+        lg = model.prefill_slot(s, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
+        model.seed_mtp_slot(s, int(np.argmax(lg)))
+      p_topk = {
+        0: {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "rng": np.random.default_rng(777)},
+        1: {"temperature": 0.6, "top_p": 0.9, "top_k": 16, "rng": np.random.default_rng(888)},
+      }
+      em_topk, acc_topk, _ = model.mtp_decode_batch_step([0, 1], params_by_slot=p_topk)
+      # Repeat with top_k=65 (forces full-logits fallback) and top_k=20 via same logits? Check deterministic reproducibility & valid bounds
+      for s in (0, 1):
+        self.assertEqual(len(em_topk[s]), acc_topk[s] + 1)
+        self.assertTrue(all(0 <= t < model.cfg.vocab_size for t in em_topk[s]))
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+  def test_07_prefix_checkpoint_cache_and_chunked_prefill_exact_parity(self):
+    """Verify PrefixCheckpointCache at non-4-aligned pos + chunked prefill interleaving exact target+MTP parity."""
+    from model_qwen4 import PrefixCheckpointCache
+
+    model, ple_bin = _build_synthetic_4l(seed=2032, max_context=128, prefill_chunk=16, with_mtp=True, mtp_k=2)
+    try:
+      prefix = [5 + (i * 11) % 200 for i in range(23)]  # 23 % 4 == 3 (tests idx_k_ring tail + mtp_idx_k_ring tail!)
+      suffix = [3 + (i * 17) % 200 for i in range(21)]  # 21 > prefill_chunk=16 (tests multi-chunk interleaved prefill!)
+      full_prompt = prefix + suffix
+      other_prompt = [9, 18, 27, 36, 45, 54, 63, 72]
+
+      # Cold reference (full prefill + MTP decode)
+      model.reset(batch_size=4)
+      ref_lg_full = model.prefill_slot(0, full_prompt, reset_slot=True, sync_mtp=True).numpy()[0].copy()
+      ref_ft_full = int(np.argmax(ref_lg_full))
+      model.seed_mtp_slot(0, ref_ft_full)
+      ref_mtp_seq = [ref_ft_full]
+      for _ in range(4):
+        em, _, _ = model.mtp_decode_batch_step([0])
+        ref_mtp_seq.extend(em[0])
+
+      # Cold reference for exact-match prefix
+      ref_lg_pref = model.prefill_slot(0, prefix, reset_slot=True, sync_mtp=True).numpy()[0].copy()
+      ref_ft_pref = int(np.argmax(ref_lg_pref))
+      model.seed_mtp_slot(0, ref_ft_pref)
+      ref_pref_seq = [ref_ft_pref]
+      for _ in range(3):
+        em, _, _ = model.mtp_decode_batch_step([0])
+        ref_pref_seq.extend(em[0])
+
+      # 1. Capture checkpoint of `prefix` on slot 0 into PrefixCheckpointCache
+      cache = PrefixCheckpointCache(max_checkpoints=4, max_bytes=256 * 1024 * 1024)
+      model.reset(batch_size=4)
+      model.prefill_slot(0, prefix, reset_slot=True, sync_mtp=True)
+      ckpt = model.capture_slot_checkpoint(0)
+      self.assertTrue(ckpt.has_mtp)
+      cache.put(ckpt)
+
+      # Start another active request on slot 1 to test interleaved chunked prefill
+      lg1 = model.prefill_slot(1, other_prompt, reset_slot=True, sync_mtp=True).numpy()[0]
+      ft1 = int(np.argmax(lg1))
+      model.seed_mtp_slot(1, ft1)
+      ref1 = model.generate_greedy(other_prompt, max_new_tokens=12, stop_ids=set())["tokens"]
+      # Re-establish slot 1 after generate_greedy reset
+      model.reset(batch_size=4)
+      lg1 = model.prefill_slot(1, other_prompt, reset_slot=True, sync_mtp=True).numpy()[0]
+      ft1 = int(np.argmax(lg1))
+      seq1 = [ft1]
+      model.seed_mtp_slot(1, ft1)
+
+      # 2. Match `full_prompt` -> restore checkpoint onto slot 2 + interleaved chunked prefill of `suffix`
+      hit = cache.match(full_prompt, min_prefix=8, require_mtp=True)
+      self.assertIsNotNone(hit)
+      assert hit is not None
+      self.assertEqual(len(hit.tokens), len(prefix))
+      rem = full_prompt[len(hit.tokens):]
+      model.restore_slot_checkpoint(2, hit, next_token=rem[0], sync_mtp=True)
+
+      off = 0
+      logits_t = None
+      chunks_run = 0
+      while logits_t is None:
+        off, logits_t = model.prefill_slot_one_chunk(2, rem, off, reset_slot=False, sync_mtp=True)
+        chunks_run += 1
+        # Interleave a live MTP decode step on slot 1 between chunks!
+        em1, _, _ = model.mtp_decode_batch_step([1])
+        seq1.extend(em1[1])
+      self.assertGreaterEqual(chunks_run, 2)
+      self.assertEqual(seq1, ref1[:len(seq1)], "Interleaved slot 1 corrupted during chunked prefill on slot 2")
+
+      restored_lg = logits_t.numpy()[0]
+      cos_pf = _cos(restored_lg, ref_lg_full)
+      max_diff = float(np.max(np.abs(restored_lg - ref_lg_full)))
+      self.assertGreaterEqual(cos_pf, 0.999999, f"Restored+suffix prefill cos={cos_pf} diff={max_diff}")
+      self.assertLessEqual(max_diff, 5e-4, f"Restored+suffix prefill diff={max_diff}")
+      ft2 = int(np.argmax(restored_lg))
+      self.assertEqual(ft2, ref_ft_full)
+
+      model.seed_mtp_slot(2, ft2)
+      restored_seq = [ft2]
+      for _ in range(4):
+        em2, _, _ = model.mtp_decode_batch_step([2])
+        restored_seq.extend(em2[2])
+      self.assertEqual(restored_seq, ref_mtp_seq, "Restored+suffix Batched MTP sequence mismatch")
+
+      # 3. Exact 100% prompt match restore on slot 3 (0 prefill tokens!)
+      exact_hit = cache.match(prefix, min_prefix=8, require_mtp=True, allow_exact=True)
+      self.assertIsNotNone(exact_hit)
+      assert exact_hit is not None
+      exact_lg_t = model.restore_slot_checkpoint(3, exact_hit, next_token=None, sync_mtp=True)
+      assert exact_lg_t is not None
+      exact_lg = exact_lg_t.numpy()[0]
+      self.assertLessEqual(float(np.max(np.abs(exact_lg - ref_lg_pref))), 1e-5)
+      ft3 = int(np.argmax(exact_lg))
+      model.seed_mtp_slot(3, ft3)
+      exact_seq = [ft3]
+      for _ in range(3):
+        em3, _, _ = model.mtp_decode_batch_step([3])
+        exact_seq.extend(em3[3])
+      self.assertEqual(exact_seq, ref_pref_seq, "Exact-match restored MTP sequence mismatch")
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

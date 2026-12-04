@@ -170,13 +170,14 @@ class Qwen4DecodeGraphRunner:
   """捕獲靜態 B=1 T=1 TinyJit 解碼步為單一或雙段重疊 CUDA Graph（Layer 0 與 NVMe PLE 平行）。"""
 
   def __init__(self, device: str, hidden_size: int, vocab_size: int, hc_count: int = 4,
-               num_ple_heads: int = 16, ple_row_bytes: int = 72):
+               num_ple_heads: int = 16, ple_row_bytes: int = 72, top_k_out: int = 64):
     self.device = device
     self.hidden_size = int(hidden_size)
     self.vocab_size = int(vocab_size)
     self.hc_count = int(hc_count)
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
+    self.top_k_out = int(top_k_out)
     self.dev = Device[device]
     self.stream = self.dev.streams[0]
 
@@ -187,11 +188,15 @@ class Qwen4DecodeGraphRunner:
     self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
     self.logits_buf = Tensor.zeros((1, self.vocab_size), dtype=dtypes.float32, device=device).realize()
     self.out_tok_buf = Tensor.zeros((1,), dtype=dtypes.int32, device=device).realize()
+    self.top_vals_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+    self.top_idx_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.int32, device=device).realize()
 
     self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (1, 1, self.hidden_size), np.float32)
     self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
     self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (4,), np.int32)
     self._h_out, self._p_out = _alloc_pinned_np(self.dev, (1,), np.int32)
+    self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.float32)
+    self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.int32)
 
     self.gexec = None
     self.gexec_pre = None
@@ -235,24 +240,29 @@ class Qwen4DecodeGraphRunner:
     self._upload_ple(ple_raw_u8_np)
     if self.gexec is None:
       if self.warmup_calls < 2:
-        jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_tok_buf)
+        jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
         self.warmup_calls += 1
       else:
         self.gexec, self.num_graph_nodes, self.num_stripped_nodes = _capture_strip_and_instantiate(
           self.dev, self.stream,
-          lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_tok_buf),
+          lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec, self.stream))
 
-    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_tok_buf.uop.buffer._buf, 4, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topv.ctypes.data, self.top_vals_buf.uop.buffer._buf, self._h_topv.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topi.ctypes.data, self.top_idx_buf.uop.buffer._buf, self._h_topi.nbytes, self.stream))
     check(cuda.cuStreamSynchronize(self.stream))
-    tok_id = int(self._h_out[0])
+    tok_id = int(self._h_topi[0, 0])
     if return_logits:
       return tok_id, self.logits_buf.numpy()
     return tok_id, None
+
+  def read_topk(self) -> tuple[np.ndarray, np.ndarray]:
+    """Return latest GPU-extracted sorted top-K (vals [K], idx [K]) without extra GPU sync."""
+    return self._h_topv[0].copy(), self._h_topi[0].copy()
 
   def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
                       seq_pos: int, return_logits: bool = False, slot_id: int = 0) -> tuple[int, np.ndarray | None, float, float]:
@@ -268,7 +278,7 @@ class Qwen4DecodeGraphRunner:
         ple_raw_np = ple_fetch_cb()
         t_p1 = time.perf_counter()
         self._upload_ple(ple_raw_np)
-        jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_tok_buf)
+        jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
         self.warmup_calls += 1
       else:
@@ -284,7 +294,7 @@ class Qwen4DecodeGraphRunner:
         self._upload_ple(ple_raw_np)
         self.gexec_post, n_post, s_post = _capture_strip_and_instantiate(
           self.dev, self.stream,
-          lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_tok_buf),
+          lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
         self.num_graph_nodes_pre = n_pre
         self.num_graph_nodes_post = n_post
@@ -300,10 +310,11 @@ class Qwen4DecodeGraphRunner:
       self._upload_ple(ple_raw_np)
       check(cuda.cuGraphLaunch(self.gexec_post, self.stream))
 
-    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_tok_buf.uop.buffer._buf, 4, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topv.ctypes.data, self.top_vals_buf.uop.buffer._buf, self._h_topv.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topi.ctypes.data, self.top_idx_buf.uop.buffer._buf, self._h_topi.nbytes, self.stream))
     check(cuda.cuStreamSynchronize(self.stream))
     t_end = time.perf_counter()
-    tok_id = int(self._h_out[0])
+    tok_id = int(self._h_topi[0, 0])
     if return_logits:
       return tok_id, self.logits_buf.numpy(), (t_p1 - t_p0), (t_end - t_p1)
     return tok_id, None, (t_p1 - t_p0), (t_end - t_p1)
@@ -323,7 +334,9 @@ class Qwen4DecodeGraphRunner:
     self._h_ple = None
     self._h_pos = None
     self._h_out = None
-    for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_out"):
+    self._h_topv = None
+    self._h_topi = None
+    for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_out", "_p_topv", "_p_topi"):
       _free_pinned_ptr(self.dev, getattr(self, attr, None))
       setattr(self, attr, None)
 
@@ -747,10 +760,10 @@ class Qwen4MTPGraphRunner:
 
 
 class Qwen4BatchDecodeGraphRunner:
-  """捕獲靜態 B>=1 T=1 多路異質位置解碼步為單一或雙段重疊 CUDA Graph（Layer 0 與多路 NVMe PLE 平行）。"""
+  """捕獲靜態 B>=1 T=1 多路異質位置解碼步為單一或雙段重疊 CUDA Graph（支援 batch_meta 動態槽位映射與 GPU Top-K）。"""
 
   def __init__(self, device: str, batch_size: int, hidden_size: int, vocab_size: int, hc_count: int = 4,
-               num_ple_heads: int = 16, ple_row_bytes: int = 72):
+               num_ple_heads: int = 16, ple_row_bytes: int = 72, batch_meta: bool = False, top_k_out: int = 64):
     self.device = device
     self.batch_size = int(batch_size)
     assert self.batch_size >= 1
@@ -759,22 +772,26 @@ class Qwen4BatchDecodeGraphRunner:
     self.hc_count = int(hc_count)
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
+    self.batch_meta = bool(batch_meta)
+    self.top_k_out = int(top_k_out)
     self.dev = Device[device]
     self.stream = self.dev.streams[0]
 
     ple_rows = self.batch_size * max(self.num_ple_heads, 1)
-    pos_len = max(self.batch_size, 4)
+    pos_shape = (self.batch_size, 4) if self.batch_meta else (max(self.batch_size, 4),)
     self.emb_buf = Tensor.zeros((self.batch_size, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
     self.mid_hx_buf = Tensor.zeros((self.batch_size, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
     self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.pos_buf = Tensor.zeros((pos_len,), dtype=dtypes.int32, device=device).realize()
+    self.pos_buf = Tensor.zeros(pos_shape, dtype=dtypes.int32, device=device).realize()
     self.logits_buf = Tensor.zeros((self.batch_size, self.vocab_size), dtype=dtypes.float32, device=device).realize()
-    self.out_toks_buf = Tensor.zeros((self.batch_size,), dtype=dtypes.int32, device=device).realize()
+    self.top_vals_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+    self.top_idx_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.int32, device=device).realize()
 
     self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (self.batch_size, 1, self.hidden_size), np.float32)
     self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-    self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (pos_len,), np.int32)
-    self._h_out, self._p_out = _alloc_pinned_np(self.dev, (self.batch_size,), np.int32)
+    self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, pos_shape, np.int32)
+    self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.float32)
+    self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.int32)
 
     self.gexec = None
     self.gexec_pre = None
@@ -789,7 +806,8 @@ class Qwen4BatchDecodeGraphRunner:
   def is_captured(self) -> bool:
     return (self.gexec is not None) or (self.gexec_pre is not None and self.gexec_post is not None)
 
-  def _upload_emb_pos(self, emb_f32_np: np.ndarray, slot_positions: list[int]) -> None:
+  def _upload_emb_pos(self, emb_f32_np: np.ndarray, slot_positions: list[int],
+                      slot_ids: list[int] | None = None) -> None:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
     assert len(slot_positions) == self.batch_size
@@ -797,8 +815,18 @@ class Qwen4BatchDecodeGraphRunner:
     np.copyto(self._h_emb, emb_f32_np.reshape(self.batch_size, 1, self.hidden_size))
     check(cuda.cuMemcpyHtoDAsync_v2(self.emb_buf.uop.buffer._buf, self._h_emb.ctypes.data, self._h_emb.nbytes, self.stream))
     self._h_pos.fill(0)
-    for b, p in enumerate(slot_positions):
-      self._h_pos[b] = int(p)
+    if self.batch_meta:
+      sids = list(range(self.batch_size)) if slot_ids is None else slot_ids
+      assert len(sids) == self.batch_size
+      for b in range(self.batch_size):
+        p = int(slot_positions[b])
+        self._h_pos[b, 0] = p
+        self._h_pos[b, 1] = 1 if p >= 0 else 0
+        self._h_pos[b, 2] = int(sids[b])
+        self._h_pos[b, 3] = 0
+    else:
+      for b, p in enumerate(slot_positions):
+        self._h_pos[b] = int(p)
     check(cuda.cuMemcpyHtoDAsync_v2(self.pos_buf.uop.buffer._buf, self._h_pos.ctypes.data, self._h_pos.nbytes, self.stream))
 
   def _upload_ple(self, ple_raw_u8_np: np.ndarray | None) -> None:
@@ -809,41 +837,48 @@ class Qwen4BatchDecodeGraphRunner:
     np.copyto(self._h_ple, ple_raw_u8_np.reshape(self.batch_size * self.num_ple_heads, self.ple_row_bytes))
     check(cuda.cuMemcpyHtoDAsync_v2(self.ple_raw_buf.uop.buffer._buf, self._h_ple.ctypes.data, self._h_ple.nbytes, self.stream))
 
+  def read_topk(self) -> tuple[np.ndarray, np.ndarray]:
+    """Return latest GPU-extracted sorted top-K (vals [B, K], idx [B, K]) without extra GPU sync."""
+    return self._h_topv.copy(), self._h_topi.copy()
+
   def step(self, jit_fn, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
-           slot_positions: list[int], return_logits: bool = False) -> tuple[list[int], np.ndarray | None]:
+           slot_positions: list[int], return_logits: bool = False,
+           slot_ids: list[int] | None = None) -> tuple[list[int], np.ndarray | None]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
-    self._upload_emb_pos(emb_f32_np, slot_positions)
+    self._upload_emb_pos(emb_f32_np, slot_positions, slot_ids=slot_ids)
     self._upload_ple(ple_raw_u8_np)
     if self.gexec is None:
       if self.warmup_calls < 2:
-        jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf)
+        jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
         self.warmup_calls += 1
       else:
         self.gexec, self.num_graph_nodes, self.num_stripped_nodes = _capture_strip_and_instantiate(
           self.dev, self.stream,
-          lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf),
+          lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec, self.stream))
 
-    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_toks_buf.uop.buffer._buf, self._h_out.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topv.ctypes.data, self.top_vals_buf.uop.buffer._buf, self._h_topv.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topi.ctypes.data, self.top_idx_buf.uop.buffer._buf, self._h_topi.nbytes, self.stream))
     check(cuda.cuStreamSynchronize(self.stream))
-    toks = [int(self._h_out[b]) for b in range(self.batch_size)]
+    toks = [int(self._h_topi[b, 0]) for b in range(self.batch_size)]
     if return_logits:
       return toks, self.logits_buf.numpy()
     return toks, None
 
   def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
-                      slot_positions: list[int], return_logits: bool = False) -> tuple[list[int], np.ndarray | None, float, float]:
+                      slot_positions: list[int], return_logits: bool = False,
+                      slot_ids: list[int] | None = None) -> tuple[list[int], np.ndarray | None, float, float]:
     """雙段重疊多路解碼：先送出 Graph A (Layer 0) 並立即刷 doorbell，同時於 CPU 跑多路 io_uring NVMe PLE，再送 Graph B。"""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
-    self._upload_emb_pos(emb_f32_np, slot_positions)
+    self._upload_emb_pos(emb_f32_np, slot_positions, slot_ids=slot_ids)
     if self.gexec_pre is None or self.gexec_post is None:
       if self.warmup_calls < 2:
         jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf)
@@ -851,7 +886,7 @@ class Qwen4BatchDecodeGraphRunner:
         ple_raw_np = ple_fetch_cb()
         t_p1 = time.perf_counter()
         self._upload_ple(ple_raw_np)
-        jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf)
+        jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
         self.warmup_calls += 1
       else:
@@ -867,7 +902,7 @@ class Qwen4BatchDecodeGraphRunner:
         self._upload_ple(ple_raw_np)
         self.gexec_post, n_post, s_post = _capture_strip_and_instantiate(
           self.dev, self.stream,
-          lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.out_toks_buf),
+          lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
         self.num_graph_nodes_pre = n_pre
         self.num_graph_nodes_post = n_post
@@ -883,10 +918,11 @@ class Qwen4BatchDecodeGraphRunner:
       self._upload_ple(ple_raw_np)
       check(cuda.cuGraphLaunch(self.gexec_post, self.stream))
 
-    check(cuda.cuMemcpyDtoHAsync_v2(self._h_out.ctypes.data, self.out_toks_buf.uop.buffer._buf, self._h_out.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topv.ctypes.data, self.top_vals_buf.uop.buffer._buf, self._h_topv.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_topi.ctypes.data, self.top_idx_buf.uop.buffer._buf, self._h_topi.nbytes, self.stream))
     check(cuda.cuStreamSynchronize(self.stream))
     t_end = time.perf_counter()
-    toks = [int(self._h_out[b]) for b in range(self.batch_size)]
+    toks = [int(self._h_topi[b, 0]) for b in range(self.batch_size)]
     if return_logits:
       return toks, self.logits_buf.numpy(), (t_p1 - t_p0), (t_end - t_p1)
     return toks, None, (t_p1 - t_p0), (t_end - t_p1)
@@ -905,7 +941,275 @@ class Qwen4BatchDecodeGraphRunner:
     self._h_emb = None
     self._h_ple = None
     self._h_pos = None
-    self._h_out = None
-    for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_out"):
+    self._h_topv = None
+    self._h_topi = None
+    for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_topv", "_p_topi"):
       _free_pinned_ptr(self.dev, getattr(self, attr, None))
       setattr(self, attr, None)
+
+
+class Qwen4BatchMTPGraphRunner:
+  """3-graph overlapped CUDA Graph runner for Multi-Way Batched MTP (B_eff x T_v) + GPU Top-K."""
+
+  def __init__(
+    self,
+    device: str,
+    batch_size: int,
+    hidden_size: int,
+    vocab_size: int,
+    hc_count: int = 4,
+    k_draft: int = 2,
+    num_ple_heads: int = 16,
+    ple_row_bytes: int = 132,
+    top_k_out: int = 64,
+  ):
+    assert batch_size >= 1 and k_draft >= 1
+    self.device = device
+    self.batch_size = int(batch_size)
+    self.hidden_size = int(hidden_size)
+    self.vocab_size = int(vocab_size)
+    self.hc_count = int(hc_count)
+    self.hyper_dim = self.hc_count * self.hidden_size
+    self.k_draft = int(k_draft)
+    self.t_v = self.k_draft + 1
+    self.bt = self.batch_size * self.t_v
+    self.num_ple_heads = int(num_ple_heads)
+    self.ple_row_bytes = int(ple_row_bytes)
+    self.top_k_out = int(top_k_out)
+    self.dev = Device[device]
+    self.stream = self.dev.streams[0]
+
+    ple_rows = self.bt * max(self.num_ple_heads, 1)
+    self.v_hyper_x_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
+    self.mtp_in_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
+    self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
+    self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
+    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+    self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+    self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
+    self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+    self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+    self.mtp_sync_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+    self.mtp_step_meta_bufs = [
+      Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+      for _ in range(self.k_draft - 1)
+    ]
+
+    self._h_mtp_in, self._p_mtp_in = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
+    self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
+    self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
+    self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
+    self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
+    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+    self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+    self._h_smeta, self._p_smeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+    self._h_step_meta: list[tuple[np.ndarray, ctypes.c_void_p]] = [
+      _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32) for _ in range(self.k_draft - 1)
+    ]
+
+    self.gexec_draft = None
+    self.gexec_verify_pre = None
+    self.gexec_verify_post = None
+    self.warmup_calls = 0
+    self.num_nodes_draft = 0
+    self.num_nodes_vpre = 0
+    self.num_nodes_vpost = 0
+    self.num_stripped_nodes = 0
+
+  @property
+  def is_captured(self) -> bool:
+    return (
+      self.gexec_draft is not None
+      and self.gexec_verify_pre is not None
+      and self.gexec_verify_post is not None
+    )
+
+  def step(
+    self,
+    draft_jit,
+    verify_pre_jit,
+    verify_post_jit,
+    vhx_slots_gpu: Tensor,
+    slot_ids: list[int],
+    seq_positions: list[int],
+    prev_slots: list[int],
+    mtp_base_positions: list[int],
+    prev_emitted_list: list[list[int]],
+    ple_lookup_fn,
+  ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
+    """Run one 3-graph overlapped batched MTP step across B_eff rows.
+
+    Returns (cand [B, T_v], top_vals [B, T_v, K], top_idx [B, T_v, K], timing_dict).
+    Inactive rows use seq_positions[r] = -1.
+    """
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    B = self.batch_size
+    assert len(slot_ids) == B and len(seq_positions) == B
+    check(cuda.cuCtxSetCurrent(self.dev.context))
+
+    row_bytes = self.t_v * self.hyper_dim * 4
+    slots_base = int(vhx_slots_gpu.uop.buffer._buf)
+    buf_base = int(self.v_hyper_x_buf.uop.buffer._buf)
+
+    self._h_mtp_in.fill(0)
+    self._h_smeta.fill(0)
+    self._h_vmeta.fill(0)
+    for idx_k in range(self.k_draft - 1):
+      self._h_step_meta[idx_k][0].fill(0)
+
+    for r in range(B):
+      sid = int(slot_ids[r])
+      pos_r = int(seq_positions[r])
+      if pos_r < 0:
+        self._h_smeta[r, 0] = -1
+        self._h_smeta[r, 1] = 0
+        self._h_smeta[r, 2] = 0
+        self._h_smeta[r, 3] = 0
+        self._h_vmeta[r, 0] = -1
+        self._h_vmeta[r, 1] = 0
+        self._h_vmeta[r, 2] = 0
+        self._h_vmeta[r, 3] = 0
+        for idx_k in range(self.k_draft - 1):
+          self._h_step_meta[idx_k][0][r, 0] = -1
+        continue
+      pe = prev_emitted_list[r]
+      n_emit = len(pe)
+      assert 1 <= n_emit <= self.t_v
+      for j, tid in enumerate(pe):
+        self._h_mtp_in[r, j] = int(tid)
+      self._h_smeta[r, 0] = int(mtp_base_positions[r])
+      self._h_smeta[r, 1] = n_emit
+      self._h_smeta[r, 2] = sid
+      self._h_smeta[r, 3] = 0
+      self._h_vmeta[r, 0] = pos_r
+      self._h_vmeta[r, 1] = self.t_v
+      self._h_vmeta[r, 2] = sid
+      self._h_vmeta[r, 3] = int(prev_slots[r])
+      for idx_k in range(self.k_draft - 1):
+        arr_sm = self._h_step_meta[idx_k][0]
+        arr_sm[r, 0] = int(mtp_base_positions[r]) + n_emit + idx_k
+        arr_sm[r, 1] = 1
+        arr_sm[r, 2] = sid
+        arr_sm[r, 3] = 0
+      # Copy persisted v_hyper_x slice for active slot into runner's contiguous row r
+      check(cuda.cuMemcpyDtoDAsync_v2(buf_base + r * row_bytes, slots_base + sid * row_bytes, row_bytes, self.stream))
+
+    check(cuda.cuMemcpyHtoDAsync_v2(self.mtp_in_toks_buf.uop.buffer._buf, self._h_mtp_in.ctypes.data, self._h_mtp_in.nbytes, self.stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(self.mtp_sync_meta_buf.uop.buffer._buf, self._h_smeta.ctypes.data, self._h_smeta.nbytes, self.stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(self.verify_meta_buf.uop.buffer._buf, self._h_vmeta.ctypes.data, self._h_vmeta.nbytes, self.stream))
+    for idx_k in range(self.k_draft - 1):
+      arr_sm, _ = self._h_step_meta[idx_k]
+      check(cuda.cuMemcpyHtoDAsync_v2(self.mtp_step_meta_bufs[idx_k].uop.buffer._buf, arr_sm.ctypes.data, arr_sm.nbytes, self.stream))
+
+    draft_args = (self.v_hyper_x_buf, self.mtp_in_toks_buf, self.cand_toks_buf, self.mtp_sync_meta_buf, *self.mtp_step_meta_bufs)
+    vpre_args = (self.cand_toks_buf, self.verify_meta_buf, self.mid_hx_buf)
+    vpost_args = (self.mid_hx_buf, self.ple_raw_buf, self.verify_meta_buf, self.v_hyper_x_buf, self.v_topv_buf, self.v_topi_buf, self.v_logits_buf)
+
+    t0 = time.perf_counter()
+    if self.gexec_draft is None:
+      if self.warmup_calls < 2:
+        draft_jit(*draft_args)
+        self.dev.synchronize()
+      else:
+        self.gexec_draft, self.num_nodes_draft, s_d = _capture_strip_and_instantiate(
+          self.dev, self.stream, lambda: draft_jit(*draft_args),
+        )
+        self.num_stripped_nodes = s_d
+        check(cuda.cuGraphLaunch(self.gexec_draft, self.stream))
+    else:
+      check(cuda.cuGraphLaunch(self.gexec_draft, self.stream))
+
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_cand.ctypes.data, self.cand_toks_buf.uop.buffer._buf, self._h_cand.nbytes, self.stream))
+    check(cuda.cuStreamSynchronize(self.stream))
+    t1 = time.perf_counter()
+    cand = self._h_cand.copy()
+
+    # Overlap Layer 0 verify_pre on GPU with multi-slot O_DIRECT PLE lookup on CPU
+    if self.gexec_verify_pre is None:
+      if self.warmup_calls < 2:
+        verify_pre_jit(*vpre_args)
+        ple_raw_np = ple_lookup_fn(cand)
+        self.dev.synchronize()
+      else:
+        self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
+          self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
+        )
+        self.num_stripped_nodes += s_vp
+        check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
+        cuda.cuStreamQuery(self.stream)
+        ple_raw_np = ple_lookup_fn(cand)
+    else:
+      check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
+      cuda.cuStreamQuery(self.stream)
+      ple_raw_np = ple_lookup_fn(cand)
+    t2 = time.perf_counter()
+
+    if ple_raw_np is not None and self.num_ple_heads > 0:
+      self._h_ple[:] = ple_raw_np.reshape(self._h_ple.shape)
+      check(cuda.cuMemcpyHtoDAsync_v2(self.ple_raw_buf.uop.buffer._buf, self._h_ple.ctypes.data, self._h_ple.nbytes, self.stream))
+
+    if self.gexec_verify_post is None:
+      if self.warmup_calls < 2:
+        verify_post_jit(*vpost_args)
+        self.dev.synchronize()
+        self.warmup_calls += 1
+      else:
+        self.gexec_verify_post, self.num_nodes_vpost, s_vo = _capture_strip_and_instantiate(
+          self.dev, self.stream, lambda: verify_post_jit(*vpost_args),
+        )
+        self.num_stripped_nodes += s_vo
+        check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
+    else:
+      check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
+
+    # Persist updated v_hyper_x back to each active slot's persistent buffer
+    for r in range(B):
+      if int(seq_positions[r]) >= 0:
+        sid = int(slot_ids[r])
+        check(cuda.cuMemcpyDtoDAsync_v2(slots_base + sid * row_bytes, buf_base + r * row_bytes, row_bytes, self.stream))
+
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_vtopv.ctypes.data, self.v_topv_buf.uop.buffer._buf, self._h_vtopv.nbytes, self.stream))
+    check(cuda.cuMemcpyDtoHAsync_v2(self._h_vtopi.ctypes.data, self.v_topi_buf.uop.buffer._buf, self._h_vtopi.nbytes, self.stream))
+    check(cuda.cuStreamSynchronize(self.stream))
+    t3 = time.perf_counter()
+
+    topv = self._h_vtopv.reshape(B, self.t_v, self.top_k_out).copy()
+    topi = self._h_vtopi.reshape(B, self.t_v, self.top_k_out).copy()
+    return cand, topv, topi, {
+      "draft_s": t1 - t0,
+      "ple_overlap_s": t2 - t1,
+      "verify_post_s": t3 - t2,
+      "step_s": t3 - t0,
+    }
+
+  def read_vlogits(self) -> np.ndarray:
+    """Copy full [B, T_v, vocab_size] verify logits only when fallback beyond top-64 or penalties is needed."""
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    check(cuda.cuCtxSetCurrent(self.dev.context))
+    check(cuda.cuMemcpyDtoHAsync_v2(
+      self._h_vlogits.ctypes.data, self.v_logits_buf.uop.buffer._buf, self._h_vlogits.nbytes, self.stream,
+    ))
+    check(cuda.cuStreamSynchronize(self.stream))
+    return self._h_vlogits.reshape(self.batch_size, self.t_v, self.vocab_size).copy()
+
+  def close(self) -> None:
+    from tinygrad.runtime.autogen import cuda
+    for attr in ("gexec_draft", "gexec_verify_pre", "gexec_verify_post"):
+      g = getattr(self, attr, None)
+      if g is not None:
+        try:
+          cuda.cuCtxSetCurrent(self.dev.context)
+          cuda.cuGraphExecDestroy(g)
+        except Exception:
+          pass
+        setattr(self, attr, None)
+    for p_attr in ("_p_mtp_in", "_p_cand", "_p_vtopv", "_p_vtopi", "_p_vlogits", "_p_ple", "_p_vmeta", "_p_smeta"):
+      _free_pinned_ptr(self.dev, getattr(self, p_attr, None))
+      setattr(self, p_attr, None)
+    for _, p in self._h_step_meta:
+      _free_pinned_ptr(self.dev, p)
+    self._h_step_meta.clear()

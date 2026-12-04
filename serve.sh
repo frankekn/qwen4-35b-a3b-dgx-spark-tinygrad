@@ -19,6 +19,8 @@ PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
+MAX_CHECKPOINTS="${MAX_CHECKPOINTS:-16}"
+MAX_CHECKPOINT_GB="${MAX_CHECKPOINT_GB:-4.0}"
 WARMUP="${WARMUP:-1}"
 TINYGRAD_DIR="${TINYGRAD_DIR:-/home/termtek/repos/tinygrad}"
 PYTHON_BIN="${PYTHON_BIN:-/home/termtek/repos/tinygrad/.venv/bin/python}"
@@ -55,6 +57,8 @@ build_cmd() {
     --default-reasoning-effort "$DEFAULT_REASONING_EFFORT"
     --default-max-tokens "$DEFAULT_MAX_TOKENS"
     --default-temperature "$DEFAULT_TEMPERATURE"
+    --max-checkpoints "$MAX_CHECKPOINTS"
+    --max-checkpoint-gb "$MAX_CHECKPOINT_GB"
     "$warmup_flag"
   )
 }

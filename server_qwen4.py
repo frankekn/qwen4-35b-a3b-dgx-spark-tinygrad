@@ -41,9 +41,11 @@ from encoding_qwen4 import (
   _parse_parameters,
 )
 from model_qwen4 import (
+  PrefixCheckpointCache,
   PrefillCancelledError,
   Qwen4TinygradModel,
   load_qwen4_packed,
+  sample_from_topk,
   sample_logits,
 )
 from ple_nvme import count_resident_pages
@@ -266,14 +268,24 @@ class _GenRequest:
   rng: np.random.Generator
   stop_ids: set[int]
   cancel_ev: threading.Event
+  expect_think: bool = False
   out_q: queue.Queue[tuple[str, typing.Any]] = field(default_factory=queue.Queue)
 
   # Worker-owned state
   slot: int = -1
   last_tok: int = -1
   generated: int = 0
+  reasoning_tokens: int = 0
+  in_thinking: bool = False
+  cached_tokens: int = 0
+  prefill_tokens_run: int = 0
+  prefill_suffix: list[int] | None = None
+  prefill_offset: int = 0
+  prefill_reset_slot: bool = True
+  prefill_sync_mtp: bool = False
   seen_tokens: set[int] = field(default_factory=set)
   mtp_eligible: bool = False
+  mode: str = "dec_b1"
   t_enqueue: float = field(default_factory=time.perf_counter)
   t_prefill_start: float = 0.0
   t_prefill_end: float = 0.0
@@ -283,7 +295,7 @@ class _GenRequest:
 
 
 class Qwen4ServerEngine:
-  """Dynamic hybrid batch scheduler: B=1 MTP(K=2) on lone slot 0, B=2..max_batch concurrent CUDA Graph."""
+  """Multi-way Batched MTP(K=2) + Prefix Checkpoint Cache + Chunked Prefill + GPU Top-64 scheduler."""
 
   def __init__(
     self,
@@ -300,6 +312,9 @@ class Qwen4ServerEngine:
     default_top_p: float = 0.95,
     default_top_k: int = 20,
     draft_lm_head_mode: str = "nvfp4",
+    max_checkpoints: int = 16,
+    max_checkpoint_gb: float = 4.0,
+    min_prefix_cache_tokens: int = 64,
   ):
     self.model = model
     self.tok = tok
@@ -313,6 +328,12 @@ class Qwen4ServerEngine:
     self.default_top_p = float(default_top_p)
     self.default_top_k = int(default_top_k)
     self.draft_lm_head_mode = draft_lm_head_mode
+    self.min_prefix_cache_tokens = max(1, int(min_prefix_cache_tokens))
+    self.prefix_cache = PrefixCheckpointCache(
+      max_checkpoints=int(max_checkpoints),
+      max_bytes=int(max(0.0, float(max_checkpoint_gb)) * (1024**3)),
+    )
+    self._think_close_id = _control_token_id(tok, THINK_C)
 
     if self.model.batch_size != self.max_batch:
       self.model.reset(batch_size=self.max_batch)
@@ -320,8 +341,19 @@ class Qwen4ServerEngine:
     self._cond = threading.Condition()
     self._pending: deque[_GenRequest] = deque()
     self._active: dict[int, _GenRequest] = {}
+    self._prefilling_req: _GenRequest | None = None
     self._stop_ev = threading.Event()
     self._total_requests = 0
+    self._completed_requests = 0
+    self._total_prompt_tokens = 0
+    self._total_cached_tokens = 0
+    self._total_completion_tokens = 0
+    self._total_reasoning_tokens = 0
+    self._total_decode_tokens = 0
+    self._total_decode_s = 0.0
+    self._total_mtp_steps = 0
+    self._total_mtp_accepted = 0
+    self._length_truncations = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
     self._worker_started = False
@@ -342,49 +374,67 @@ class Qwen4ServerEngine:
       self._worker.join(timeout=10.0)
 
   def warmup(self) -> None:
-    """Capture prefill, B=1 MTP, B=1 single-slot, and B=max_batch decode CUDA Graphs before serving."""
+    """Capture prefill, B=1/2/max_batch Batched MTP, B=1 decode, and B=2/max_batch compact decode CUDA Graphs."""
     assert not self._worker_started, "Call warmup() before start()"
     t0 = time.perf_counter()
     dummy = [1, 2, 3, 4]
     # 1. Warm prefill (+ MTP sync when enabled)
     for _ in range(3):
       self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=self.use_mtp)
-    # 2. Warm B=1 MTP graphs
+    # 2. Warm Multi-Way Batched MTP graphs (B_eff in {1, 2, max_batch})
     if self.use_mtp:
-      self.model.seed_mtp(5)
-      for _ in range(3):
-        self.model.mtp_decode_step()
-      self.model.sync_state_slot_to_zero()
+      mtp_bs = sorted({1, min(2, self.max_batch), self.max_batch})
+      for b_eff in mtp_bs:
+        sids = list(range(b_eff))
+        for s in sids:
+          self.model.prefill_slot(s, dummy, reset_slot=True, sync_mtp=True)
+          self.model.seed_mtp_slot(s, 5)
+        for _ in range(3):
+          self.model.mtp_decode_batch_step(sids)
+        for s in sids:
+          self.model.sync_state_slot_to_base(s)
     # 3. Warm B=1 single-slot decode graph
     self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=False)
     tok_cur = 5
     for _ in range(3):
       tok_cur, _ = self.model.decode_slot_step(0, tok_cur, return_logits=False)
-    # 4. Warm B=max_batch multi-way decode graph
-    if self.max_batch > 1:
-      for s in range(self.max_batch):
-        self.model.prefill_slot(s, dummy, reset_slot=True, sync_mtp=False)
-      toks = [5] * self.max_batch
-      for _ in range(3):
-        toks, _ = self.model.decode_batch_greedy(toks, active_mask=[True] * self.max_batch, return_logits=False)
+    # 4. Warm compact batch_meta decode graphs (B_eff in {2, max_batch})
+    if self.max_batch >= 2:
+      dec_bs = sorted({2, self.max_batch})
+      for b_eff in dec_bs:
+        sids = list(range(b_eff))
+        for s in sids:
+          self.model.prefill_slot(s, dummy, reset_slot=True, sync_mtp=False)
+        toks = [5] * b_eff
+        for _ in range(3):
+          toks, _, _ = self.model.decode_slots_batch_step(sids, toks, return_logits=False)
     # Clear logical slot bookkeeping without destroying captured CUDA graphs
-    self.model.seq_pos = 0
-    self.model.seq_positions = [0 for _ in range(self.model.batch_size)]
-    self.model.token_histories = [[] for _ in range(self.model.batch_size)]
-    self.model._mtp_active = False
-    self.model._mtp_slot = 0
-    self.model._mtp_base_pos = 0
-    self.model._mtp_prev_emitted = []
-    self.model._last_hyper_x = None
+    self.model.reset(self.max_batch)
     dt = time.perf_counter() - t0
     print(f"[server] warmup done in {dt:.2f}s (graphs={self.graphs_captured()})", flush=True)
 
-  def graphs_captured(self) -> dict[str, bool]:
+  def graphs_captured(self) -> dict[str, typing.Any]:
+    compact_map = {
+      str(b): bool(entry[0].is_captured)
+      for b, entry in sorted(self.model._compact_decode_runners.items())
+    }
+    bmtp_map = {
+      str(b): bool(entry[0].is_captured)
+      for b, entry in sorted(self.model._batch_mtp_runners.items())
+    }
     return {
       "prefill": bool(self.model._prefill_runner is not None and self.model._prefill_runner.is_captured),
       "decode_b1": bool(self.model._decode_runner is not None and self.model._decode_runner.is_captured),
-      "decode_batch": bool(self.model._batch_decode_runner is not None and self.model._batch_decode_runner.is_captured),
-      "mtp": bool(self.model._mtp_runner is not None and self.model._mtp_runner.is_captured),
+      "decode_batch": (
+        any(compact_map.values())
+        or bool(self.model._batch_decode_runner is not None and self.model._batch_decode_runner.is_captured)
+      ),
+      "decode_compact": compact_map,
+      "mtp": (
+        any(bmtp_map.values())
+        or bool(self.model._mtp_runner is not None and self.model._mtp_runner.is_captured)
+      ),
+      "batch_mtp": bmtp_map,
     }
 
   def health_info(self) -> dict[str, typing.Any]:
@@ -392,6 +442,16 @@ class Qwen4ServerEngine:
       queued = len(self._pending)
       active = self._active_count_view
       total = self._total_requests
+      completed = self._completed_requests
+      tot_pt = self._total_prompt_tokens
+      tot_cached = self._total_cached_tokens
+      tot_ct = self._total_completion_tokens
+      tot_rt = self._total_reasoning_tokens
+      tot_dec_toks = self._total_decode_tokens
+      tot_dec_s = self._total_decode_s
+      tot_mtp_steps = self._total_mtp_steps
+      tot_mtp_acc = self._total_mtp_accepted
+      length_truncs = self._length_truncations
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
       try:
@@ -412,6 +472,26 @@ class Qwen4ServerEngine:
       "mem_avail_gib": _mem_avail_gib(),
       "ple_mincore_pages": ple_pages,
       "graphs_captured": self.graphs_captured(),
+      "prefix_cache": {
+        "enabled": self.prefix_cache.enabled,
+        "entries": len(self.prefix_cache),
+        "max_entries": self.prefix_cache.max_checkpoints,
+        "used_mb": round(self.prefix_cache.total_bytes / (1024**2), 1),
+        "max_mb": round(self.prefix_cache.max_bytes / (1024**2), 1),
+        "hits": self.prefix_cache.hits,
+        "misses": self.prefix_cache.misses,
+      },
+      "metrics": {
+        "completed_requests": completed,
+        "total_prompt_tokens": tot_pt,
+        "total_cached_tokens": tot_cached,
+        "total_completion_tokens": tot_ct,
+        "total_reasoning_tokens": tot_rt,
+        "avg_decode_tok_s": round(tot_dec_toks / tot_dec_s, 2) if tot_dec_s > 1e-6 else 0.0,
+        "mtp_steps": tot_mtp_steps,
+        "mtp_avg_accepted": round(tot_mtp_acc / tot_mtp_steps, 3) if tot_mtp_steps > 0 else 0.0,
+        "length_truncations": length_truncs,
+      },
     }
 
   def submit(
@@ -428,6 +508,7 @@ class Qwen4ServerEngine:
     seed: int | None,
     cancel_ev: threading.Event,
     req_id: str,
+    expect_think: bool = False,
   ) -> _GenRequest:
     if not prompt_ids:
       raise ValueError("Prompt must contain at least 1 token")
@@ -455,6 +536,8 @@ class Qwen4ServerEngine:
       rng=rng,
       stop_ids={self.tok.eos_id, self.tok.eot_id},
       cancel_ev=cancel_ev,
+      expect_think=bool(expect_think),
+      in_thinking=bool(expect_think),
     )
     with self._cond:
       self._total_requests += 1
@@ -462,30 +545,79 @@ class Qwen4ServerEngine:
       self._cond.notify_all()
     return req
 
+  def _record_tok(self, req: _GenRequest, tid: int) -> None:
+    req.generated += 1
+    if req.in_thinking:
+      if self._think_close_id is not None and tid == self._think_close_id:
+        req.in_thinking = False
+      else:
+        req.reasoning_tokens += 1
+    req.last_tok = tid
+    req.seen_tokens.add(tid)
+    req.out_q.put(("token", tid))
+
   def _finish_req(self, req: _GenRequest, finish_reason: str) -> None:
-    if req.slot >= 0 and self._active.get(req.slot) is req:
-      del self._active[req.slot]
-      if req.slot == 0 and self.model._mtp_active:
+    if req.slot >= 0:
+      slot = req.slot
+      if self._active.get(slot) is req:
+        del self._active[slot]
+      if self._prefilling_req is req:
+        self._prefilling_req = None
+      self.model._mtp_active_slots[slot] = False
+      self.model._mtp_slots[slot] = 0
+      self.model._mtp_prev_emitted_slots[slot] = []
+      if slot == 0 and self.model._mtp_active:
         self.model._mtp_active = False
+        self.model._mtp_slot = 0
       req.slot = -1
     t_now = time.perf_counter()
     pf_s = max(0.0, req.t_prefill_end - req.t_prefill_start) if req.t_prefill_end > 0.0 else 0.0
     dec_s = max(0.0, t_now - req.t_first_tok) if req.t_first_tok > 0.0 else 0.0
     dec_toks = max(0, req.generated - 1)
+    pt = len(req.prompt_ids)
+    pf_run = req.prefill_tokens_run if req.prefill_tokens_run > 0 else max(0, pt - req.cached_tokens)
+    pf_tps = (pf_run / pf_s) if (pf_s > 1e-6 and pf_run > 0) else 0.0
+    dec_tps = (dec_toks / dec_s) if (dec_s > 1e-6 and dec_toks > 0) else 0.0
+    avg_acc = (req.mtp_accepted / req.mtp_steps) if req.mtp_steps > 0 else 0.0
+
+    with self._cond:
+      self._completed_requests += 1
+      self._total_prompt_tokens += pt
+      self._total_cached_tokens += req.cached_tokens
+      self._total_completion_tokens += req.generated
+      self._total_reasoning_tokens += req.reasoning_tokens
+      self._total_decode_tokens += dec_toks
+      self._total_decode_s += dec_s
+      self._total_mtp_steps += req.mtp_steps
+      self._total_mtp_accepted += req.mtp_accepted
+      if finish_reason == "length":
+        self._length_truncations += 1
+
+    print(
+      f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
+      f"comp={req.generated} think={req.reasoning_tokens} "
+      f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
+      f"mtp={req.mtp_steps}(acc={avg_acc:.2f}) finish={finish_reason}",
+      flush=True,
+    )
+
     req.out_q.put((
       "done",
       {
         "finish_reason": finish_reason,
-        "prompt_tokens": len(req.prompt_ids),
+        "prompt_tokens": pt,
+        "cached_tokens": req.cached_tokens,
         "completion_tokens": req.generated,
+        "reasoning_tokens": req.reasoning_tokens,
         "timings": {
           "queue_s": round(max(0.0, (req.t_prefill_start or t_now) - req.t_enqueue), 4),
           "prefill_s": round(pf_s, 4),
-          "prefill_tok_s": round(len(req.prompt_ids) / pf_s, 2) if pf_s > 1e-6 else 0.0,
+          "prefill_tok_s": round(pf_tps, 2),
+          "cached_tokens": req.cached_tokens,
           "decode_s": round(dec_s, 4),
-          "decode_tok_s": round(dec_toks / dec_s, 2) if dec_s > 1e-6 and dec_toks > 0 else 0.0,
+          "decode_tok_s": round(dec_tps, 2),
           "mtp_steps": req.mtp_steps,
-          "avg_accepted": round(req.mtp_accepted / req.mtp_steps, 3) if req.mtp_steps > 0 else 0.0,
+          "avg_accepted": round(avg_acc, 3),
         },
       },
     ))
@@ -503,76 +635,173 @@ class Qwen4ServerEngine:
       rng=req.rng,
     )
 
-  def _needs_logits(self, req: _GenRequest) -> bool:
-    return (req.temperature > 0.0) or (req.repetition_penalty != 1.0) or (req.presence_penalty != 0.0)
+  def _needs_full_logits(self, req: _GenRequest) -> bool:
+    if req.repetition_penalty != 1.0 or req.presence_penalty != 0.0:
+      return True
+    if req.temperature > 0.0 and (req.top_k <= 0 or req.top_k > 64):
+      return True
+    return False
 
-  def _admit_pending(self) -> None:
-    while len(self._active) < self.max_batch:
-      with self._cond:
-        if not self._pending:
-          break
-        req = self._pending.popleft()
-        more_pending = len(self._pending) > 0
+  def _needs_topk_sample(self, req: _GenRequest) -> bool:
+    return (
+      req.temperature > 0.0
+      and 1 <= req.top_k <= 64
+      and req.repetition_penalty == 1.0
+      and req.presence_penalty == 0.0
+    )
 
+  def _finalize_prefill_req(self, req: _GenRequest, logits_np: np.ndarray, *, capture_ckpt: bool) -> None:
+    slot = req.slot
+    req.prefill_suffix = None
+
+    if (
+      capture_ckpt
+      and self.prefix_cache.enabled
+      and len(req.prompt_ids) >= self.min_prefix_cache_tokens
+      and req.cached_tokens < len(req.prompt_ids)
+    ):
+      try:
+        ckpt = self.model.capture_slot_checkpoint(slot)
+        self.prefix_cache.put(ckpt)
+      except Exception as e:
+        print(f"[server] prefix checkpoint capture skipped on slot {slot}: {e}", flush=True)
+
+    req.t_prefill_end = time.perf_counter()
+    req.t_first_tok = req.t_prefill_end
+
+    if req.repetition_penalty != 1.0 or req.presence_penalty != 0.0:
+      req.seen_tokens.update(req.prompt_ids)
+    first_tok = self._sample_for(req, logits_np)
+    req.last_tok = first_tok
+    req.mtp_eligible = bool(self.use_mtp)
+
+    if first_tok in req.stop_ids:
+      self._finish_req(req, "stop")
+      return
+
+    self._record_tok(req, first_tok)
+    if req.cancel_ev.is_set():
+      self._finish_req(req, "cancelled")
+    elif req.generated >= req.max_tokens:
+      self._finish_req(req, "length")
+    elif self.model.seq_positions[slot] >= self.model.cfg.max_context:
+      self._finish_req(req, "length")
+    else:
+      self._active[slot] = req
+
+  def _admit_and_prefill_tick(self) -> None:
+    # Step A: Advance an in-progress chunked prefill by 1 chunk so active decoding slots interleave smoothly
+    if self._prefilling_req is not None:
+      req = self._prefilling_req
       if req.cancel_ev.is_set():
         self._finish_req(req, "cancelled")
-        continue
-
-      # Pick lowest free slot (idle server always selects slot 0 -> enables B=1 + MTP!)
-      slot = next(s for s in range(self.max_batch) if s not in self._active)
-      want_mtp = bool(self.use_mtp and slot == 0 and len(self._active) == 0 and not more_pending)
-
-      # If slot 0 was actively running MTP, sync it cleanly to slot 0 before touching any other slot
-      if self.model._mtp_active:
-        self.model.sync_state_slot_to_zero()
-        r0 = self._active.get(0)
-        if r0 is not None:
-          r0.mtp_eligible = False
-
-      req.slot = slot
-      req.t_prefill_start = time.perf_counter()
+        return
+      assert req.prefill_suffix is not None
       try:
-        logits_t = self.model.prefill_slot(
-          slot,
-          req.prompt_ids,
-          reset_slot=True,
-          sync_mtp=want_mtp,
-          cancel_check=req.cancel_ev.is_set,
+        new_off, logits_t = self.model.prefill_slot_one_chunk(
+          req.slot,
+          req.prefill_suffix,
+          req.prefill_offset,
+          reset_slot=req.prefill_reset_slot,
+          sync_mtp=req.prefill_sync_mtp,
         )
-        logits_np = logits_t.numpy().reshape(-1)
-      except PrefillCancelledError:
-        req.slot = -1
-        self._finish_req(req, "cancelled")
-        continue
+        req.prefill_tokens_run += (new_off - req.prefill_offset)
+        req.prefill_offset = new_off
       except Exception as e:
+        self._prefilling_req = None
         req.slot = -1
         req.out_q.put(("error", f"Prefill failed: {e}"))
-        continue
+        return
+      if logits_t is not None:
+        self._prefilling_req = None
+        self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
+      return
 
-      req.t_prefill_end = time.perf_counter()
-      req.t_first_tok = req.t_prefill_end
-      if req.repetition_penalty != 1.0 or req.presence_penalty != 0.0:
-        req.seen_tokens.update(req.prompt_ids)
-      first_tok = self._sample_for(req, logits_np)
-      req.last_tok = first_tok
-      req.mtp_eligible = want_mtp
+    # Step B: Admit a new pending request if a slot is available
+    used_slots = set(self._active.keys())
+    if len(used_slots) >= self.max_batch:
+      return
+    with self._cond:
+      if not self._pending:
+        return
+      req = self._pending.popleft()
 
-      if first_tok in req.stop_ids:
-        self._finish_req(req, "stop")
-        continue
+    if req.cancel_ev.is_set():
+      self._finish_req(req, "cancelled")
+      return
 
-      req.generated = 1
-      req.seen_tokens.add(first_tok)
-      req.out_q.put(("token", first_tok))
+    slot = next(s for s in range(self.max_batch) if s not in used_slots)
+    req.slot = slot
+    req.t_prefill_start = time.perf_counter()
 
-      if req.cancel_ev.is_set():
-        self._finish_req(req, "cancelled")
-      elif req.generated >= req.max_tokens:
-        self._finish_req(req, "length")
-      elif self.model.seq_positions[slot] >= self.model.cfg.max_context:
-        self._finish_req(req, "length")
+    ckpt = (
+      self.prefix_cache.match(
+        req.prompt_ids,
+        min_prefix=self.min_prefix_cache_tokens,
+        require_mtp=self.use_mtp,
+        allow_exact=True,
+      )
+      if self.prefix_cache.enabled else None
+    )
+
+    try:
+      if ckpt is not None:
+        cached_len = len(ckpt.tokens)
+        req.cached_tokens = cached_len
+        suffix = req.prompt_ids[cached_len:]
+        if not suffix:
+          logits_t = self.model.restore_slot_checkpoint(slot, ckpt, next_token=None, sync_mtp=self.use_mtp)
+          assert logits_t is not None
+          self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=False)
+          return
+        self.model.restore_slot_checkpoint(slot, ckpt, next_token=suffix[0], sync_mtp=self.use_mtp)
+        if not self._active:
+          logits_t = self.model.prefill_slot(
+            slot, suffix, reset_slot=False, sync_mtp=self.use_mtp, cancel_check=req.cancel_ev.is_set,
+          )
+          req.prefill_tokens_run = len(suffix)
+          self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
+          return
+        req.prefill_suffix = suffix
+        req.prefill_offset = 0
+        req.prefill_reset_slot = False
+        req.prefill_sync_mtp = self.use_mtp
       else:
-        self._active[slot] = req
+        if not self._active:
+          logits_t = self.model.prefill_slot(
+            slot, req.prompt_ids, reset_slot=True, sync_mtp=self.use_mtp, cancel_check=req.cancel_ev.is_set,
+          )
+          req.prefill_tokens_run = len(req.prompt_ids)
+          self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
+          return
+        req.prefill_suffix = req.prompt_ids
+        req.prefill_offset = 0
+        req.prefill_reset_slot = True
+        req.prefill_sync_mtp = self.use_mtp
+
+      # Active decoding exists -> run first chunk now, yield remaining chunks between decode steps
+      assert req.prefill_suffix is not None
+      new_off, logits_t = self.model.prefill_slot_one_chunk(
+        slot,
+        req.prefill_suffix,
+        0,
+        reset_slot=req.prefill_reset_slot,
+        sync_mtp=req.prefill_sync_mtp,
+      )
+      req.prefill_tokens_run = new_off
+      req.prefill_offset = new_off
+      if logits_t is not None:
+        self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
+      else:
+        self._prefilling_req = req
+    except PrefillCancelledError:
+      self._prefilling_req = None
+      req.slot = -1
+      self._finish_req(req, "cancelled")
+    except Exception as e:
+      self._prefilling_req = None
+      req.slot = -1
+      req.out_q.put(("error", f"Prefill failed: {e}"))
 
   def _step_active(self) -> None:
     # Prune any cancelled or context-exhausted requests before launching GPU step
@@ -583,146 +812,135 @@ class Qwen4ServerEngine:
       elif self.model.seq_positions[slot] >= self.model.cfg.max_context:
         self._finish_req(req, "length")
 
-    n_active = len(self._active)
-    if n_active == 0:
+    if not self._active:
       return
 
-    # Path A: Single active request on slot 0 -> B=1 + MTP(K=2) when eligible & context allows
-    if n_active == 1 and 0 in self._active:
-      req = self._active[0]
-      can_mtp = (
-        req.mtp_eligible
-        and self.use_mtp
-        and (self.model.seq_pos + self.model.t_v <= self.model.cfg.max_context)
-      )
-      if can_mtp:
-        try:
-          if not self.model._mtp_active:
-            self.model.seed_mtp(req.last_tok)
-          emitted, n_acc, _timing = self.model.mtp_decode_step(
-            temperature=req.temperature,
-            top_p=req.top_p,
-            top_k=req.top_k,
-            min_p=req.min_p,
-            repetition_penalty=req.repetition_penalty,
-            presence_penalty=req.presence_penalty,
-            seen_tokens=req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
-            rng=req.rng,
-          )
-          req.mtp_steps += 1
-          req.mtp_accepted += n_acc
-        except Exception as e:
-          self._active.pop(0, None)
-          req.slot = -1
-          self.model._mtp_active = False
-          req.out_q.put(("error", f"MTP decode failed: {e}"))
-          return
-
-        for tid in emitted:
-          if tid in req.stop_ids:
-            self._finish_req(req, "stop")
-            return
-          req.generated += 1
-          req.last_tok = tid
-          req.seen_tokens.add(tid)
-          req.out_q.put(("token", tid))
-          if req.cancel_ev.is_set():
-            self._finish_req(req, "cancelled")
-            return
-          if req.generated >= req.max_tokens:
-            self._finish_req(req, "length")
-            return
-        if self.model.seq_positions[0] >= self.model.cfg.max_context:
-          self._finish_req(req, "length")
-        return
-
-    # Path B: Single active request on ANY slot (MTP disabled, slot > 0, or tail near max_context)
-    if n_active == 1:
-      slot, req = next(iter(self._active.items()))
-      if self.model._mtp_active:
-        self.model.sync_state_slot_to_zero()
-      req.mtp_eligible = False
-      need_logits = self._needs_logits(req)
-      try:
-        greedy_tok, logits_np = self.model.decode_slot_step(slot, req.last_tok, return_logits=need_logits)
-      except Exception as e:
-        self._active.pop(slot, None)
-        req.slot = -1
-        req.out_q.put(("error", f"Decode failed: {e}"))
-        return
-      next_tok = self._sample_for(req, logits_np) if (need_logits and logits_np is not None) else greedy_tok
-      if next_tok in req.stop_ids:
-        self._finish_req(req, "stop")
-        return
-      req.generated += 1
-      req.last_tok = next_tok
-      req.seen_tokens.add(next_tok)
-      req.out_q.put(("token", next_tok))
-      if req.cancel_ev.is_set():
-        self._finish_req(req, "cancelled")
-      elif req.generated >= req.max_tokens or self.model.seq_positions[slot] >= self.model.cfg.max_context:
-        self._finish_req(req, "length")
-      return
-
-    # Path C: 2..max_batch concurrent active requests -> B=max_batch heterogeneous CUDA Graph
-    if self.model._mtp_active:
-      self.model.sync_state_slot_to_zero()
-    for req in self._active.values():
-      req.mtp_eligible = False
-
-    B = self.model.batch_size
-    tok_ids = [0] * B
-    active_mask = [False] * B
-    need_logits = False
-    for slot, req in self._active.items():
-      tok_ids[slot] = req.last_tok
-      active_mask[slot] = True
-      if self._needs_logits(req):
-        need_logits = True
-
-    try:
-      greedy_toks, logits_batch = self.model.decode_batch_greedy(
-        tok_ids, active_mask=active_mask, return_logits=need_logits,
-      )
-    except Exception as e:
-      for slot in list(self._active.keys()):
-        req = self._active.pop(slot)
-        req.slot = -1
-        req.out_q.put(("error", f"Batch decode failed: {e}"))
-      return
-
-    for slot in list(self._active.keys()):
+    mtp_slots: list[int] = []
+    non_mtp_slots: list[int] = []
+    for slot in sorted(self._active.keys()):
       req = self._active[slot]
-      if self._needs_logits(req) and logits_batch is not None:
-        next_tok = self._sample_for(req, logits_batch[slot])
+      if (
+        self.use_mtp
+        and req.mtp_eligible
+        and (self.model.seq_positions[slot] + self.model.t_v <= self.model.cfg.max_context)
+      ):
+        mtp_slots.append(slot)
       else:
-        next_tok = int(greedy_toks[slot])
-      if next_tok in req.stop_ids:
-        self._finish_req(req, "stop")
-        continue
-      req.generated += 1
-      req.last_tok = next_tok
-      req.seen_tokens.add(next_tok)
-      req.out_q.put(("token", next_tok))
-      if req.cancel_ev.is_set():
-        self._finish_req(req, "cancelled")
-      elif req.generated >= req.max_tokens or self.model.seq_positions[slot] >= self.model.cfg.max_context:
-        self._finish_req(req, "length")
+        non_mtp_slots.append(slot)
+
+    # Path A: Multi-Way Batched MTP across ALL eligible active slots (B_eff = 1, 2, or max_batch)
+    if mtp_slots:
+      params_by_slot: dict[int, dict[str, typing.Any]] = {}
+      try:
+        for s in mtp_slots:
+          req = self._active[s]
+          if not self.model._mtp_active_slots[s]:
+            self.model.seed_mtp_slot(s, req.last_tok)
+          params_by_slot[s] = {
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "top_k": req.top_k,
+            "min_p": req.min_p,
+            "repetition_penalty": req.repetition_penalty,
+            "presence_penalty": req.presence_penalty,
+            "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
+            "rng": req.rng,
+          }
+        emitted_by_slot, acc_by_slot, _timing = self.model.mtp_decode_batch_step(
+          mtp_slots, params_by_slot=params_by_slot,
+        )
+      except Exception as e:
+        for s in mtp_slots:
+          req = self._active.pop(s, None)
+          if req is not None:
+            req.slot = -1
+            self.model._mtp_active_slots[s] = False
+            req.out_q.put(("error", f"Batched MTP decode failed: {e}"))
+        if not non_mtp_slots:
+          return
+      else:
+        b_tag = "mtp_b1" if len(mtp_slots) == 1 else f"batch_mtp_b{len(mtp_slots)}"
+        for s in mtp_slots:
+          req = self._active.get(s)
+          if req is None:
+            continue
+          if len(mtp_slots) > 1 or req.mode == "dec_b1":
+            req.mode = b_tag
+          req.mtp_steps += 1
+          req.mtp_accepted += acc_by_slot[s]
+          done_slot = False
+          for tid in emitted_by_slot[s]:
+            if tid in req.stop_ids:
+              self._finish_req(req, "stop")
+              done_slot = True
+              break
+            self._record_tok(req, tid)
+            if req.cancel_ev.is_set():
+              self._finish_req(req, "cancelled")
+              done_slot = True
+              break
+            if req.generated >= req.max_tokens:
+              self._finish_req(req, "length")
+              done_slot = True
+              break
+          if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
+            self._finish_req(req, "length")
+
+    # Path B: Non-MTP fallback (MTP disabled or within last t_v-1 tokens of max_context) -> compact B=1/2/max_batch + GPU Top-64
+    if non_mtp_slots:
+      tok_ids = [self._active[s].last_tok for s in non_mtp_slots]
+      need_full_logits = any(self._needs_full_logits(self._active[s]) for s in non_mtp_slots)
+      try:
+        greedy_toks, (topv, topi), logits_batch = self.model.decode_slots_batch_step(
+          non_mtp_slots, tok_ids, return_logits=need_full_logits,
+        )
+      except Exception as e:
+        for s in non_mtp_slots:
+          req = self._active.pop(s, None)
+          if req is not None:
+            req.slot = -1
+            req.out_q.put(("error", f"Decode failed: {e}"))
+        return
+
+      d_tag = "dec_b1" if len(non_mtp_slots) == 1 else f"dec_b{len(non_mtp_slots)}"
+      for idx, s in enumerate(non_mtp_slots):
+        req = self._active.get(s)
+        if req is None:
+          continue
+        if req.mode == "dec_b1" and len(non_mtp_slots) > 1:
+          req.mode = d_tag
+        if self._needs_full_logits(req) and logits_batch is not None:
+          next_tok = self._sample_for(req, logits_batch[idx])
+        elif self._needs_topk_sample(req):
+          next_tok = sample_from_topk(
+            topv[idx], topi[idx],
+            temperature=req.temperature, top_p=req.top_p, top_k=req.top_k, min_p=req.min_p, rng=req.rng,
+          )
+        else:
+          next_tok = int(greedy_toks[idx])
+        if next_tok in req.stop_ids:
+          self._finish_req(req, "stop")
+          continue
+        self._record_tok(req, next_tok)
+        if req.cancel_ev.is_set():
+          self._finish_req(req, "cancelled")
+        elif req.generated >= req.max_tokens or self.model.seq_positions[s] >= self.model.cfg.max_context:
+          self._finish_req(req, "length")
 
   def _worker_loop(self) -> None:
     while not self._stop_ev.is_set():
       with self._cond:
-        self._active_count_view = len(self._active)
-        if not self._active and not self._pending:
+        self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
+        if not self._active and self._prefilling_req is None and not self._pending:
           self._cond.wait(timeout=0.2)
           continue
-      self._admit_pending()
+      self._admit_and_prefill_tick()
       with self._cond:
-        self._active_count_view = len(self._active)
+        self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
       if self._active:
         self._step_active()
         with self._cond:
-          self._active_count_view = len(self._active)
+          self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
 
 
 def _format_openai_tool_calls(tool_calls: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
@@ -904,6 +1122,7 @@ def _make_handler(engine: Qwen4ServerEngine):
           seed=seed,
           cancel_ev=cancel_ev,
           req_id=req_id,
+          expect_think=expect_think,
         )
       except Exception as e:
         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
@@ -1047,13 +1266,19 @@ def _make_handler(engine: Qwen4ServerEngine):
       if include_usage:
         pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
         ct = int(done_info.get("completion_tokens", 0))
+        cached_t = int(done_info.get("cached_tokens", 0))
         self._send_sse({
           "id": req_id,
           "object": "chat.completion.chunk" if is_chat else "text_completion",
           "created": created,
           "model": engine.model_alias,
           "choices": [],
-          "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+          "usage": {
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": pt + ct,
+            "prompt_tokens_details": {"cached_tokens": cached_t},
+          },
           "timings": done_info.get("timings"),
         })
       self._send_sse("[DONE]")
@@ -1111,7 +1336,13 @@ def _make_handler(engine: Qwen4ServerEngine):
 
       pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
       ct = int(done_info.get("completion_tokens", 0))
-      usage_obj = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+      cached_t = int(done_info.get("cached_tokens", 0))
+      usage_obj = {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": pt + ct,
+        "prompt_tokens_details": {"cached_tokens": cached_t},
+      }
 
       if is_chat:
         content_str = "".join(content_parts)
@@ -1174,6 +1405,9 @@ def main() -> None:
   ap.add_argument("--default-temperature", type=float, default=0.6)
   ap.add_argument("--default-top-p", type=float, default=0.95)
   ap.add_argument("--default-top-k", type=int, default=20)
+  ap.add_argument("--max-checkpoints", type=int, default=16)
+  ap.add_argument("--max-checkpoint-gb", type=float, default=4.0)
+  ap.add_argument("--min-prefix-cache-tokens", type=int, default=64)
   ap.add_argument("--warmup", dest="warmup", action="store_true", default=True)
   ap.add_argument("--no-warmup", dest="warmup", action="store_false")
   args = ap.parse_args()
@@ -1208,6 +1442,9 @@ def main() -> None:
     default_top_p=args.default_top_p,
     default_top_k=args.default_top_k,
     draft_lm_head_mode=args.draft_lm_head,
+    max_checkpoints=args.max_checkpoints,
+    max_checkpoint_gb=args.max_checkpoint_gb,
+    min_prefix_cache_tokens=args.min_prefix_cache_tokens,
   )
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:

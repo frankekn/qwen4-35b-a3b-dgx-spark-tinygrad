@@ -150,7 +150,7 @@ class TestQwen4ServerUnit(unittest.TestCase):
 class TestQwen4ServerHTTP(unittest.TestCase):
   def test_03_live_synthetic_http_single_mtp_stream_and_concurrent_b4_parity(self):
     tok = _build_synthetic_tokenizer(1024)
-    model, ple_bin = _build_synthetic_4l(seed=2031, max_context=128, prefill_chunk=32, with_mtp=True, mtp_k=2)
+    model, ple_bin = _build_synthetic_4l(seed=2031, max_context=256, prefill_chunk=32, with_mtp=True, mtp_k=2)
     engine = Qwen4ServerEngine(
       model,
       tok,
@@ -161,6 +161,7 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       default_reasoning_effort="off",
       default_max_tokens=16,
       default_temperature=0.0,
+      min_prefix_cache_tokens=4,
     )
     srv = None
     srv_thread = None
@@ -232,7 +233,7 @@ class TestQwen4ServerHTTP(unittest.TestCase):
 
       st, err_resp = _http_json(port, "POST", "/v1/completions", {
         "model": "qwen4-synth-test",
-        "prompt": list(range(1, 200)),
+        "prompt": list(range(1, 300)),
         "max_tokens": 4,
       })
       self.assertEqual(st, 400)
@@ -252,20 +253,55 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         single_refs[p] = r["choices"][0]["message"]["content"]
       self.assertEqual(single_refs["hello"], single_text_hello)
 
-      def _call(p: str) -> tuple[str, int, str]:
+      def _call(p: str) -> tuple[str, int, str, int]:
         st_c, r_c = _http_json(port, "POST", "/v1/chat/completions", {
           "model": "qwen4-synth-test",
           "messages": [{"role": "user", "content": p}],
           "max_tokens": 10,
           "temperature": 0.0,
         })
-        return p, st_c, r_c["choices"][0]["message"]["content"]
+        return p, st_c, r_c["choices"][0]["message"]["content"], int(r_c["timings"]["mtp_steps"])
 
       with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(_call, prompts))
-      for p, st_c, txt_c in results:
+      for p, st_c, txt_c, mtp_s in results:
         self.assertEqual(st_c, 200)
         self.assertEqual(txt_c, single_refs[p], f"Concurrent B=4 HTTP mismatch for prompt={p!r}")
+        self.assertGreater(mtp_s, 0, f"Concurrent request {p!r} should use Batched MTP (mtp_steps={mtp_s})")
+
+      # 6. Multi-turn Prefix Checkpoint Cache hit check
+      turn1_msgs = [
+        {"role": "system", "content": "Helper"},
+        {"role": "user", "content": "check code"},
+      ]
+      st_t1, r_t1 = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-test",
+        "messages": turn1_msgs,
+        "max_tokens": 6,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_t1, 200)
+      turn2_msgs = turn1_msgs + [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "next"},
+      ]
+      st_t2, r_t2 = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-test",
+        "messages": turn2_msgs,
+        "max_tokens": 6,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_t2, 200)
+      cached_t2 = int(r_t2["usage"]["prompt_tokens_details"]["cached_tokens"])
+      self.assertGreater(cached_t2, 0, f"Expected multi-turn prefix cache hit, got cached_tokens={cached_t2}")
+
+      st_h2, health2 = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h2, 200)
+      self.assertGreaterEqual(health2["prefix_cache"]["hits"], 1)
+      self.assertGreater(health2["metrics"]["completed_requests"], 5)
+      self.assertGreater(health2["metrics"]["total_cached_tokens"], 0)
+      self.assertGreater(health2["metrics"]["mtp_steps"], 0)
+      self.assertTrue(health2["graphs_captured"]["batch_mtp"].get("4"))
 
       self.assertEqual(count_resident_pages(ple_bin), 0)
     finally:

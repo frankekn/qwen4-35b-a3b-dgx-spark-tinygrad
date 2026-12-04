@@ -64,6 +64,8 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_moe_grouped_fp4tc_down_add,
   cuda_nvfp4_moe_grouped_fp4tc_gu,
   cuda_nvfp4_moe_grouped_gate_up_silu,
+  cuda_nvfp4_moe_tiled_bf16tc_down,
+  cuda_nvfp4_moe_tiled_bf16tc_gu,
   cuda_nvfp4_ple_decode,
   cuda_nvfp4_sep_gemv,
   cuda_ple_gate_and_norm,
@@ -354,7 +356,7 @@ class Qwen4TinygradModel:
     ple_meta: dict | None,
     device: str = "CUDA",
     use_cuda_graph: bool = True,
-    prefill_chunk_size: int = 256,
+    prefill_chunk_size: int = 1024,
     mtp: MTPWeights | None = None,
     embed_tokens_gpu: Tensor | None = None,
     lm_head_draft_nvfp4: NVFP4ExpertStack | None = None,
@@ -617,18 +619,21 @@ class Qwen4TinygradModel:
 
   def _gated_residual_pre(self, hyper_x: Tensor, hc: GatedResidualWeights,
                           pos_buf: Tensor | None = None,
-                          pre_normed_xn: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
+                          pre_normed_xn: Tensor | None = None,
+                          pre_normed_is_bf16: bool = False) -> tuple[Tensor, Tensor | None]:
     assert hc.down_inj_bf16x is not None and hc.up_bf16x is not None
     cfg = self.cfg
     B, T, _ = hyper_x.shape
     M = B * T
     I_hc = cfg.hc_count * cfg.hidden_size
-    use_bf16_xn = (pre_normed_xn is None and M >= 128 and I_hc % 64 == 0 and cfg.hc_lowrank % 64 == 0)
     if pre_normed_xn is not None:
       xn = pre_normed_xn
-    elif use_bf16_xn:
+      use_bf16_xn = pre_normed_is_bf16
+    elif M >= 128 and I_hc % 64 == 0 and cfg.hc_lowrank % 64 == 0:
+      use_bf16_xn = True
       xn = cuda_grouped_rmsnorm_bf16(hyper_x, hc.hc_norm_w, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, pos_buf=pos_buf)
     else:
+      use_bf16_xn = False
       xn = cuda_grouped_rmsnorm(hyper_x, hc.hc_norm_w, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, pos_buf=pos_buf)
     xn2 = xn.reshape(M, I_hc)
     sm_d, ex_d, hd_d, rw_d, _, _ = hc.down_inj_bf16x
@@ -648,9 +653,11 @@ class Qwen4TinygradModel:
     return cuda_hc_inject_add(hyper_x, sub_out, inj_w, hc_count=self.cfg.hc_count, pos_buf=pos_buf)
 
   def _gated_residual_inject_and_norm(self, hyper_x: Tensor, sub_out: Tensor, inj_w: Tensor,
-                                      next_norm_w: Tensor) -> tuple[Tensor, Tensor]:
+                                      next_norm_w: Tensor, out_bf16: bool = False,
+                                      pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
     return cuda_hc_inject_and_grouped_rmsnorm(
       hyper_x, sub_out, inj_w, next_norm_w, hc_count=self.cfg.hc_count, eps=self.cfg.rms_norm_eps,
+      out_bf16=out_bf16, pos_buf=pos_buf,
     )
 
   def _ple_forward(self, layer_idx: int, hyper_x: Tensor, ple_w: PLEWeights,
@@ -792,6 +799,22 @@ class Qwen4TinygradModel:
       out = cuda_nvfp4_moe_grouped_fp4tc_down_add(
         out_init, w.down_exps.w, w.down_exps.s, w.down_exps.s2,
         mq, msc, ms2, weights_t, sp, tmeta, tcnt, E=E, K=K, M=M,
+      )
+      return out.reshape(B, T, D)
+
+    if is_prefill_graph and M >= 128 and D % 128 == 0 and cfg.moe_intermediate_size % 128 == 0 and _supports_hw_fp4(self.device):
+      sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pos_buf, E=E, K=K, M=M, tile_m=64)
+      mid_rank = cuda_nvfp4_moe_tiled_bf16tc_gu(
+        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+        x2, sp, tmeta, tcnt, E=E, K=K, M=M,
+      )
+      d = cuda_nvfp4_moe_tiled_bf16tc_down(
+        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+        mid_rank, sp, tmeta, tcnt, E=E, K=K, M=M,
+      )
+      out = cuda_moe_weighted_sum_add(
+        d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pos_buf,
       )
       return out.reshape(B, T, D)
 
@@ -1194,17 +1217,24 @@ class Qwen4TinygradModel:
       assert emb_buf is not None
       hyper_x = cuda_expand_hyper_x(emb_buf, hc_count=cfg.hc_count, pos_buf=pb)
     stop = len(self.layers) if end_layer is None else int(end_layer)
+    M_cur = int(hyper_x.shape[0]) * int(hyper_x.shape[1])
+    I_hc = cfg.hc_count * cfg.hidden_size
+    use_pf_inj_norm_bf16 = (is_prefill_graph and M_cur >= 128 and I_hc % 64 == 0 and cfg.hc_lowrank % 64 == 0)
     cur_xn: Tensor | None = None
+    cur_xn_bf16 = False
     for i in range(start_layer, stop):
       layer = self.layers[i]
       if layer.ple is not None:
         assert ple_raw_buf is not None
         hyper_x = self._ple_forward(i, hyper_x, layer.ple, ple_raw_buf, pos_buf, use_pb=is_prefill_graph)
         cur_xn = None
+        cur_xn_bf16 = False
         if is_prefill_graph:
           hyper_x = hyper_x.realize()
 
-      mixed, inj_w = self._gated_residual_pre(hyper_x, layer.attn_hc, pos_buf=pb, pre_normed_xn=cur_xn)
+      mixed, inj_w = self._gated_residual_pre(
+        hyper_x, layer.attn_hc, pos_buf=pb, pre_normed_xn=cur_xn, pre_normed_is_bf16=cur_xn_bf16,
+      )
       assert inj_w is not None
       if layer.layer_type == "linear_attention":
         assert layer.gdn is not None
@@ -1214,11 +1244,21 @@ class Qwen4TinygradModel:
         sub = self._qsa_forward(i, mixed, layer.qsa, pos_buf, is_prefill_graph=is_prefill_graph)
       if not is_prefill_graph:
         hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w)
+        mlp_xn_bf16 = False
+      elif use_pf_inj_norm_bf16:
+        hyper_x, mlp_xn = self._gated_residual_inject_and_norm(
+          hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w, out_bf16=True, pos_buf=pb,
+        )
+        Tensor.realize(hyper_x, mlp_xn)
+        mlp_xn_bf16 = True
       else:
         hyper_x = self._gated_residual_inject(hyper_x, sub, inj_w, pos_buf=pb).realize()
         mlp_xn = None
+        mlp_xn_bf16 = False
 
-      mixed_m, inj_m = self._gated_residual_pre(hyper_x, layer.mlp_hc, pos_buf=pb, pre_normed_xn=mlp_xn)
+      mixed_m, inj_m = self._gated_residual_pre(
+        hyper_x, layer.mlp_hc, pos_buf=pb, pre_normed_xn=mlp_xn, pre_normed_is_bf16=mlp_xn_bf16,
+      )
       assert inj_m is not None
       moe_out = self._moe_forward(i, mixed_m, layer.moe, pos_buf, is_prefill_graph=is_prefill_graph)
       if not is_prefill_graph:
@@ -1226,13 +1266,21 @@ class Qwen4TinygradModel:
           next_norm_w = None if (self.layers[i + 1].ple is not None) else self.layers[i + 1].attn_hc.hc_norm_w
         else:
           next_norm_w = final_hc_norm_w
+      elif use_pf_inj_norm_bf16 and (i + 1 < stop) and (self.layers[i + 1].ple is None):
+        next_norm_w = self.layers[i + 1].attn_hc.hc_norm_w
       else:
         next_norm_w = None
       if next_norm_w is not None:
-        hyper_x, cur_xn = self._gated_residual_inject_and_norm(hyper_x, moe_out, inj_m, next_norm_w)
+        hyper_x, cur_xn = self._gated_residual_inject_and_norm(
+          hyper_x, moe_out, inj_m, next_norm_w, out_bf16=use_pf_inj_norm_bf16, pos_buf=pb,
+        )
+        cur_xn_bf16 = use_pf_inj_norm_bf16
+        if is_prefill_graph:
+          Tensor.realize(hyper_x, cur_xn)
       else:
         hyper_x = self._gated_residual_inject(hyper_x, moe_out, inj_m, pos_buf=pb)
         cur_xn = None
+        cur_xn_bf16 = False
         if is_prefill_graph:
           hyper_x = hyper_x.realize()
     return hyper_x, cur_xn
@@ -1675,7 +1723,7 @@ def load_qwen4_packed(
   ple_dir: str | Path | None = None,
   device: str = "CUDA",
   use_cuda_graph: bool = True,
-  prefill_chunk_size: int = 256,
+  prefill_chunk_size: int = 1024,
   use_bf16x_head: bool = True,
   enable_mtp: bool = False,
   mtp_k: int = 2,

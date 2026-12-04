@@ -8,7 +8,7 @@ Gate 1 (Single-layer real HF BF16 HTTP-Range reference vs Packed CUDA engine):
 
 Gate 2 (Full 40-layer 248,320-vocab logits parity on real prompts):
   - 40L B=1 CUDA Graph vs 40L B=1 Eager
-  - 40L Prefill Graph (chunk=256) vs 40L B=1 Decode
+  - 40L Prefill Graph (chunk=1024) vs 40L B=1 Decode
   - 40L B=1 Decode vs 40L MTP(K=2, grouped) Verify (logits + greedy token parity)
 """
 
@@ -130,7 +130,7 @@ class TestParityRealQwen4(unittest.TestCase):
       max_context=4096,
       ple_cache_mb=2048,
       use_cuda_graph=True,
-      prefill_chunk_size=256,
+      prefill_chunk_size=1024,
       enable_mtp=True,
       mtp_k=2,
       draft_lm_head_mode="nvfp4",
@@ -538,10 +538,10 @@ class TestParityRealQwen4(unittest.TestCase):
     self.assertTrue(ge_top1_eq)
 
     # ==========================================================================
-    # 2. 40L Prefill Graph (chunk=256, W8A8+W4A16) vs 40L B=1 Decode + MTP(K=2)
+    # 2. 40L Prefill Graph (chunk=1024, W8A8+W4A16) vs 40L B=1 Decode + MTP(K=2)
     # ==========================================================================
     for pname, ids in prompts:
-      # Prefill Graph (chunk=256, W8A8 MXFP8 + W4A16 BF16-TC MoE)
+      # Prefill Graph (chunk=1024, W8A8 MXFP8 + W4A16 BF16-TC MoE)
       lg_pf = m.forward_tokens([ids], reset=True).numpy()[0].copy()
 
       # True token-by-token B=1 CUDA Graph decode

@@ -8,7 +8,7 @@
 
 - **預設執行路徑（`enable_mtp=False`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊）；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）。
 - **停止詞預設契約**：`generate_greedy()` 與 `generate_mtp()` 在未指定 `stop_ids` 時，預設使用 checkpoint 定義的 `{eos_token_id, eot_token_id} = {248044, 248046}`。
-- **Prefill 精度預設契約**：`prefill_w4a4_moe=False`（預設），`M >= 128` Prefill 採用 **W8A8 MXFP8 Dense + W4A16 BF16-TC MoE**，避免對原生 BF16 活化做 4-bit FP4 量化造成 40 層 logits 失真（實驗性 W4A4 FP4-TC MoE 保留於 `prefill_w4a4_moe=True`）。
+- **Prefill 精度與分塊預設契約**：`prefill_w4a4_moe=False`、`prefill_chunk_size=1024`（預設），`M >= 128` Prefill 採用 **W8A8 MXFP8 Dense + 無損 W4A16 BF16-TC Tiled MoE（`TILE_M=64, WN=8`，無 atomic 100% 逐位決定性）+ 融合 `hc_inject_and_grouped_rmsnorm`（BF16 輸出）+ 滿載 48-SM `bf16x` HC Prefill 核**，避免對原生 BF16 活化做 4-bit FP4 量化造成 40 層 logits 失真，並經實測 `chunk=256/512/1024` 跨分塊 logits 完全逐位一致（`cos=1.00000000, max_abs=0.00e+00`）（實驗性 W4A4 FP4-TC MoE 保留於 `prefill_w4a4_moe=True`）。
 - **上下文規格與實機驗證範圍**：模型架構規格支援 `1,048,576`（1M）上下文；目前 DGX Spark 實機已驗證無損 FP16 KV 上下文為 **`32K`（`32,768`）與 `256K`（`262,144`）**，更高長度待後續實機驗證後再行標註。
 - **TinyGrad 版本鎖定**：固定使用 `/home/termtek/repos/tinygrad` commit **`166777c`**（透過 `PYTHONPATH=/home/termtek/repos/tinygrad` 載入），避免私有 `UOp` / `KernelInfo` 介面隨 upstream 漂移。
 - **DGX Spark `sm_121a` 實作路線說明**：本專案以 GB10 單機實戰推論效能為核心目標，刻意透過 tinygrad `Tensor.custom_kernel` 結合 `sm_121a` 原生 PTX（`0B/0B` PTXAS spills）與 CUDA Driver `cuGraphLaunch` 降低 40 層 kernel launch 開銷；不追求 100% pure-UOp upstream 可攜性。
@@ -29,17 +29,27 @@
 
 ## DGX Spark 實測效能（40 層全模型，與線上 `:8891` 共存）
 
-### 1. 純 `B=1` 基準 vs 內建 Hybrid MTP（Tier 1 逐位一致融合後，官方 `run_qwen4.py` CLI 實測）
+### 1. 純 `B=1` 基準 vs 內建 Hybrid MTP（Tier 1 逐位融合 + Prefill 滿載分塊修正後，官方 `run_qwen4.py` CLI 實測）
 
-| 配置（`ple-cache-mb 2048`） | 上下文（無損 FP16 KV） | 載入時間 | 解碼吞吐量（Steady） | Prefill 1K / 4K | 執行後 `MemAvail` | PLE `mincore_pages` |
+| 配置（`ple-cache-mb 2048`，預設 `--prefill-chunk 1024`） | 上下文（無損 FP16 KV） | 載入時間 | 解碼吞吐量（Steady） | Prefill 1K / 4K | 執行後 `MemAvail` | PLE `mincore_pages` |
 |---|---:|---:|---|---:|---:|---:|
-| **純 `B=1`（預設，無 MTP，727 圖節點）** | `32K` | `34.65s` | **`51.33–52.36 tok/s`**（`post_gpu med=18.26–18.38 ms`） | `1,109.7 / 1,078.9 tok/s`\* | `55.45 GiB` | `0` |
+| **純 `B=1`（預設，無 MTP，727 圖節點）** | `32K` | `29.76s` | **`48.10–50.85 tok/s`**（冷機最高 `52.36 tok/s`，`post_gpu med=18.26–19.60 ms`） | **`2,422.2 / 2,189.3 tok/s`**\* | `51.38 GiB` | `0` |
 | **純 `B=1`（預設，無 MTP，727 圖節點）** | `256K` | `33.71s` | **`51.42 tok/s`**（`post_gpu med=18.67 ms`） | — | `50.72 GiB` | `0` |
-| **MTP (`K=2`, `grouped`, `nvfp4` draft head)** | `32K` | `34.34s` | **`68.79–95.32 tok/s`**（5-Prompt 均速 **`83.85 tok/s`**，`step med=26.95–28.18 ms`） | `1,002.7 / 977.6 tok/s`† | `51.77 GiB` | `0` |
-| **MTP (`K=2`, `grouped`, `nvfp4` draft head)** | `256K` | `34.93s` | **`96.54 tok/s`**（`PY_code`，`acc=1.73/2`，`med=27.66 ms`） | — | `46.50 GiB` | `0` |
+| **MTP (`K=2`, `grouped`, `nvfp4` draft head)** | `32K` | `32.19s` | **`68.13–94.63 tok/s`**（5-Prompt 均速 **`83.41 tok/s`**，`step med=27.26–28.26 ms`） | **`2,200.9 / 2,066.8 tok/s`**† | `51.02 GiB` | `0` |
+| **MTP (`K=2`, `grouped`, `nvfp4` draft head)** | `256K` | `32.20s` | **`95.56 tok/s`**（`PY_code`，`acc=1.75/2`，`med=28.11 ms`） | — | `45.87 GiB` | `0` |
 
-> \* 預設 `W8A8 MXFP8 Dense + W4A16 BF16-TC MoE` Prefill（不含 MTP KV 同步）；Tier 1 逐位一致優化包含 `hc_inject_and_grouped_rmsnorm`（省 79 次 `B=1` / Verify launch）、`nvfp4_moe_down_wsum_t1`（保留 `sh_down` CUDA Graph 並行分支，省 40 次 launch 與中介 DRAM 往返）、`nvfp4_moe_gu_silu` 2-row/warp 與 `bf16x_hc_up_mix` `TC=8` 單次載入（40 層純 `cuGraphLaunch`：`18.872 → 18.625 ms`，`846 → 727` 節點；對融合前基準全數 `max_abs = 0.000e+00`）。  
-> † 含 1 層 MTP KV prefill 同步與預設 `W8A8 MXFP8 + W4A16 BF16-TC MoE`。
+> \* 預設 `W8A8 MXFP8 Dense + 無損 W4A16 BF16-TC Tiled MoE` Prefill（`chunk=1024`，不含 MTP KV 同步）：修正原 `bf16x_hc_down_inj` 8-CTA 閒置 40/48 SM 瓶頸（`80× HC down_inj` `T=256`: `69.1 → 14.2 ms`、`T=1024`: `69.9 → 19.8 ms`）、`bf16x_hc_up_mix` 降暫存器 `64×64` 切塊（`178 → 80 regs`，`40.8 → 26.5 ms`）、融合 Prefill `hc_inject_and_grouped_rmsnorm`（BF16 輸出，`235 GB/s`）、升級無損 `W4A16 BF16-TC` MoE `TILE_M=64, WN=8, K_CHUNK=128` 零 atomic 合併寫出（`40× MoE` `T=1024`: `328.3 → 174.6 ms`），並修復 `_ROUTER_TOPK_TMPL` 與 `_PLE_GATE_AND_NORM_TMPL` 兩處 shared-memory WAR 資料競爭（`compute-sanitizer --tool racecheck` 0 hazards）。`1K` Prefill 自 `1,109.7 → 2,422.2 tok/s`（**`2.18×`**）、`4K` 自 `1,078.9 → 2,189.3 tok/s`（**`2.03×`**），短提示（45–53 tok）TTFT 維持 `~96–111 ms` 無退化。  
+> † 含 1 層 MTP KV prefill 同步與預設 `W8A8 MXFP8 + W4A16 BF16-TC MoE`（`1K` 自 `1,002.7 → 2,200.9 tok/s` `2.19×`、`4K` 自 `977.6 → 2,066.8 tok/s` `2.11×`）。
+
+#### 40 層 Prefill 實機元件剖析與分塊縮放（`W8A8 MXFP8 + 無損 W4A16 BF16-TC MoE`）
+
+| `prefill_chunk` | 短提示 TTFT（45 tok） | `1K` Prefill | `4K` Prefill | 跨 run 決定性 | 對 `chunk=256` 40L Logits 差異（512t 自然文本 / 1K） | `32K` `MemAvail` |
+|---:|---:|---:|---:|---|---|---:|
+| `256` | `82.8 ms` | `1,902.3 tok/s` (`538.3 ms`) | `1,844.9 tok/s` (`2,220.2 ms`) | `0.0e+00` | REF | `55.58 GiB` |
+| `512` | `85.5 ms` | `2,232.5 tok/s` (`458.7 ms`) | `2,152.1 tok/s` (`1,903.2 ms`) | `0.0e+00` | `cos=1.00000000, max_abs=0.00e+00`（逐位一致） | `55.46 GiB` |
+| **`1024`（預設）** | **`82.6 ms`** | **`2,476.1 tok/s`** (`413.6 ms`) | **`2,297.6 tok/s`** (`1,782.7 ms`) | **`0.0e+00`** | **`cos=1.00000000, max_abs=0.00e+00`（逐位一致）** | **`54.80 GiB`** |
+
+> 40 層純 GPU 元件耗時（`T=1024` 合計 `398.1 ms` / `2,572.5 tok/s`）：`80× HC = 77.7 ms`（`down_inj 19.8 + up_mix 26.5 + inj_norm_bf16 31.4`）、`40× MoE = 174.6 ms`（`routed 137.5 + sh+router 24.1 + wsum 13.0`）、`30× GDN = 114.2 ms`、`10× QSA = 31.4 ms`。
 
 ### 2. M2.5 GPU 元件剖析（40 層實權重，CUDA Graph 純 GPU 時間 `T=1` vs `T=4`）
 
@@ -85,7 +95,7 @@
 | 對照項目 | `EN_math`（42 prompt toks） | `PY_code`（46 prompt toks） | 判定 |
 |---|---|---|---|
 | **40L `B=1` CUDA Graph vs `B=1` Eager**（12 toks） | `cos = 1.00000000`，`max_abs = 0.000e+00`，`argmax = True` | — | PASS |
-| **40L Prefill（`chunk=256`, `W8A8+W4A16`）vs `B=1` Decode** | `cos = 0.954530`，`top1 = True (16/16)`，`top5 = 5/5` | `cos = 0.980850`，`top1 = True (71093/71093)`，`top5 = 4/5` | PASS |
+| **40L Prefill（`chunk=1024`, `W8A8+W4A16`）vs `B=1` Decode** | `cos = 0.954530`，`top1 = True (16/16)`，`top5 = 5/5` | `cos = 0.980850`，`top1 = True (71093/71093)`，`top5 = 4/5` | PASS |
 | **40L `B=1` Decode vs `MTP(K=2, grouped)` Verify** | `step0 cos = 0.999999`，`tokens = 16/16` 完全一致 | `step0 cos = 0.999998`，`tokens = 16/16` 完全一致 | PASS |
 
 ### Gate 3：獨立 40 層串流未量化 HF BF16 參考前向（`verify_bf16_ref_40l.py`）
@@ -104,7 +114,7 @@ export DEV=CUDA HCQ_RUNTIME_DEV=CPU:CLANG PATH=/usr/local/cuda/bin:$PATH
 export PYTHONPATH=/home/termtek/repos/tinygrad   # pinned commit 166777c
 PY=/home/termtek/repos/tinygrad/.venv/bin/python
 
-# 1. 離線單元測試 + 80 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含 QSA T=640 子分塊測試）
+# 1. 離線單元測試 + 84 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含 QSA T=640 子分塊測試）
 $PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py
 
 # 2. 真實 checkpoint parity gate（需 /mnt/x10/qwen4-35b-a3b/packed 與網路連線 HF HTTP Range）
@@ -126,7 +136,7 @@ $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --mtp --max-tokens 128
 
 ## 測試套件一覽
 
-- `test_m0_qwen4.py`（8 項）：NVFP4/MXFP8 量化、**80/80 `sm_121a` PTXAS `0B/0B` spills 稽核**、GDN `GROUP=2`、QSA、256E MoE（含 `nvfp4_moe_down_wsum_t1` 逐位一致斷言）、4-stream HC `bf16x`（含 `hc_inject_and_grouped_rmsnorm` 逐位一致斷言）、PLE 雜湊與 `O_DIRECT` `mincore=0`、Qwen4 `tiktoken` 黃金集。
+- `test_m0_qwen4.py`（8 項）：NVFP4/MXFP8 量化、**84/84 `sm_121a` PTXAS `0B/0B` spills 稽核**、GDN `GROUP=2`、QSA、256E MoE（含 `nvfp4_moe_down_wsum_t1` 與 Prefill `nvfp4_moe_t64_bf16tc_gu/dn` 逐位一致斷言）、4-stream HC `bf16x`（含 `hc_inject_and_grouped_rmsnorm` FP32/BF16 與 `M=256/640` 逐位一致斷言）、PLE 雜湊與 `O_DIRECT` `mincore=0`、Qwen4 `tiktoken` 黃金集。
 - `test_model_qwen4.py`（1 項）：4 層完整模型 Prefill vs Decode vs `TC-64` parity 與 CUDA Graph 決定性驗證。
 - `test_mtp_qwen4.py`（3 項）：M2 / M2.5 kernel FP64 驗證、4 層 MTP vs `B=1` 逐 token 一致性與狀態回滾、QSA `T=640 > 512` 子分塊 parity。
 - `test_parity_real_qwen4.py`（2 項）：真實 40 層 checkpoint Gate 1（HF BF16 HTTP Range 單層對照）與 Gate 2（40 層 248,320 詞表全路徑 logits / token 對照）。

@@ -4,7 +4,7 @@ Streams raw HF BF16/F32 tensors via parallel HTTP Range (`checkpoint.py`), letti
 independent 40-layer FP64-accumulated BF16 reference pick its own top-8 active experts per
 layer and fetching only those active expert slices (no large files written to disk).
 Compares final 248,320-vocab logits and per-layer hidden states/routing against the packed
-40-layer TinyGrad CUDA engine (`B=1` CUDA Graph and `Prefill chunk=256 W8A8+W4A16`).
+40-layer TinyGrad CUDA engine (`B=1` CUDA Graph and `Prefill chunk=1024 W8A8+W4A16`).
 """
 
 from __future__ import annotations
@@ -572,7 +572,7 @@ def compare_packed_vs_bf16(ref: dict, model_dir: Path, tok) -> dict:
     max_context=4096,
     ple_cache_mb=2048,
     use_cuda_graph=True,
-    prefill_chunk_size=256,
+    prefill_chunk_size=1024,
     enable_mtp=False,
     verbose=False,
   )
@@ -583,7 +583,7 @@ def compare_packed_vs_bf16(ref: dict, model_dir: Path, tok) -> dict:
     for t, tid in enumerate(toks):
       b1_logits[t] = m.forward_tokens([[tid]], reset=False).numpy()[0]
 
-    # 2. Packed 40L Prefill Graph (chunk=256, W8A8+W4A16) last-token logits
+    # 2. Packed 40L Prefill Graph (chunk=1024, W8A8+W4A16) last-token logits
     pf_logits_last = m.forward_tokens([toks], reset=True).numpy()[0].copy()
 
     # 3. Per-layer last-token hyper_x & MoE top-8 routing trace (exact B=1 eager, bit-exact with B=1 Graph)

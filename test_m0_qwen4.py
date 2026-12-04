@@ -24,8 +24,10 @@ from cuda_kernels_qwen4 import (
   cuda_causal_conv1d_silu_inplace,
   cuda_gdn_recurrence_fused_inplace,
   cuda_grouped_rmsnorm,
+  cuda_grouped_rmsnorm_bf16,
   cuda_hc_inject_add,
   cuda_hc_inject_and_grouped_rmsnorm,
+  cuda_moe_group_sort,
   cuda_moe_group_sort_tiles,
   cuda_moe_init_shared_out,
   cuda_moe_weighted_sum_add,
@@ -34,8 +36,12 @@ from cuda_kernels_qwen4 import (
   cuda_mxfp8_ple_decode,
   cuda_nvfp4_moe_down_wsum_t1,
   cuda_nvfp4_moe_gate_up_silu,
+  cuda_nvfp4_moe_grouped_down,
   cuda_nvfp4_moe_grouped_fp4tc_down_add,
   cuda_nvfp4_moe_grouped_fp4tc_gu,
+  cuda_nvfp4_moe_grouped_gate_up_silu,
+  cuda_nvfp4_moe_tiled_bf16tc_down,
+  cuda_nvfp4_moe_tiled_bf16tc_gu,
   cuda_nvfp4_ple_decode,
   cuda_nvfp4_sep_gemv,
   cuda_ple_gate_and_norm,
@@ -376,21 +382,40 @@ class TestM0Qwen4(unittest.TestCase):
     ).realize()
     self.assertEqual(float(np.max(np.abs(out_fused.numpy() - out.numpy()))), 0.0)
 
-    # Also smoke-test M=128 FP4-TC grouped prefill path at E=256, K=8, D=2048, INTER=512
-    M = 128
+    # Lossless W4A16 BF16-TC tiled prefill (TILE_M=64, WN=8) with partial active rows (pos_buf[1]=97)
+    M, active_m = 128, 97
     x128 = (rng.standard_normal((M, D)) * 0.25).astype(np.float32)
     x128_t = Tensor(x128, device="CUDA").realize()
+    pb_part = Tensor([0, active_m, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+    sh_m128 = cuda_mxfp8_gate_up_silu(sh_gu_wt, sh_gu_st, x128_t, pos_buf=pb_part)
+    sh_o128 = cuda_mxfp8_dense_gemm(sh_dn_wt, sh_dn_st, sh_m128, pos_buf=pb_part)
+    rl128 = cuda_bf16_linear(r_sh_t, x128_t, pos_buf=pb_part)
+    sel128, w128 = cuda_router_topk(rl128, k=K, norm_topk=True, num_experts=E, pos_buf=pb_part)
+
+    eo_ref, sp_ref = cuda_moe_group_sort(sel128, pb_part, E=E, K=K, M=M)
+    m_ref = cuda_nvfp4_moe_grouped_gate_up_silu(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t, x128_t, eo_ref, sp_ref, E=E, K=K, M=M)
+    d_ref = cuda_nvfp4_moe_grouped_down(wd_t, sd_t, s2d_t, m_ref, eo_ref, sp_ref, E=E, K=K, M=M)
+    o_ref = cuda_moe_weighted_sum_add(d_ref, w128, sh_o128, rl128, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_part)
+
+    sp64, tm64, tc64 = cuda_moe_group_sort_tiles(sel128, pb_part, E=E, K=K, M=M, tile_m=64)
+    mr64 = cuda_nvfp4_moe_tiled_bf16tc_gu(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t, x128_t, sp64, tm64, tc64, E=E, K=K, M=M)
+    d64 = cuda_nvfp4_moe_tiled_bf16tc_down(wd_t, sd_t, s2d_t, mr64, sp64, tm64, tc64, E=E, K=K, M=M)
+    o_tiled = cuda_moe_weighted_sum_add(d64, w128, sh_o128, rl128, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_part)
+    Tensor.realize(o_ref, o_tiled)
+    self.assertEqual(float(np.max(np.abs(o_tiled.numpy()[:active_m] - o_ref.numpy()[:active_m]))), 0.0)
+
+    # Also smoke-test M=128 FP4-TC grouped prefill path at E=256, K=8, D=2048, INTER=512
     pb = Tensor([0, M, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
-    sh_m128 = cuda_mxfp8_gate_up_silu(sh_gu_wt, sh_gu_st, x128_t, pos_buf=pb)
-    sh_o128 = cuda_mxfp8_dense_gemm(sh_dn_wt, sh_dn_st, sh_m128, pos_buf=pb)
-    rl128 = cuda_bf16_linear(r_sh_t, x128_t, pos_buf=pb)
-    sel128, w128 = cuda_router_topk(rl128, k=K, norm_topk=True, num_experts=E, pos_buf=pb)
-    sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel128, pb, E=E, K=K, M=M, tile_m=128)
+    sh_m128f = cuda_mxfp8_gate_up_silu(sh_gu_wt, sh_gu_st, x128_t, pos_buf=pb)
+    sh_o128f = cuda_mxfp8_dense_gemm(sh_dn_wt, sh_dn_st, sh_m128f, pos_buf=pb)
+    rl128f = cuda_bf16_linear(r_sh_t, x128_t, pos_buf=pb)
+    sel128f, w128f = cuda_router_topk(rl128f, k=K, norm_topk=True, num_experts=E, pos_buf=pb)
+    sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel128f, pb, E=E, K=K, M=M, tile_m=128)
     xq, xsc, xs2 = cuda_quant_nvfp4(x128_t, pos_buf=pb)
     mr = cuda_nvfp4_moe_grouped_fp4tc_gu(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t, xq, xsc, xs2, sp, tmeta, tcnt, E=E, K=K, M=M)
     mq, msc, ms2 = cuda_quant_nvfp4(mr, pos_buf=pb, rows_per_tok=K)
-    oi = cuda_moe_init_shared_out(sh_o128, rl128, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb)
-    out128 = cuda_nvfp4_moe_grouped_fp4tc_down_add(oi, wd_t, sd_t, s2d_t, mq, msc, ms2, w128, sp, tmeta, tcnt, E=E, K=K, M=M)
+    oi = cuda_moe_init_shared_out(sh_o128f, rl128f, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb)
+    out128 = cuda_nvfp4_moe_grouped_fp4tc_down_add(oi, wd_t, sd_t, s2d_t, mq, msc, ms2, w128f, sp, tmeta, tcnt, E=E, K=K, M=M)
     out128_np = out128.realize().numpy()
     self.assertTrue(np.all(np.isfinite(out128_np)))
 
@@ -414,41 +439,59 @@ class TestM0Qwen4(unittest.TestCase):
     up64 = _bf16_round_f64(up_w)
     inj64 = _bf16_round_f64(inj_w)
 
-    for M in (1, 4, 64):
+    for M in (1, 4, 64, 256, 640):
+      active_m = (M - 19) if M >= 128 else M
+      use_bf16 = (M >= 128)
       hx = (rng.standard_normal((1, M, I_HC)) * 0.3).astype(np.float32)
       sub = (rng.standard_normal((1, M, D)) * 0.2).astype(np.float32)
       hx_t = Tensor(hx, device="CUDA").realize()
       sub_t = Tensor(sub, device="CUDA").realize()
-      pb = Tensor([0, M, 0, 0], dtype=dtypes.int32, device="CUDA").realize() if M > 1 else None
+      pb = Tensor([0, active_m, 0, 0], dtype=dtypes.int32, device="CUDA").realize() if M > 1 else None
 
-      xn = cuda_grouped_rmsnorm(hx_t, hc_nw_t, HC, D, 1e-6, pos_buf=pb)
-      mix_mid, inj_out = cuda_bf16x_hc_down_inj(*di_pk[:4], xn.reshape(M, I_HC), M=M, LR=LR, HC=HC, I=I_HC, has_inject=True, pos_buf=pb)
-      mixed = cuda_bf16x_hc_up_mix(*up_pk[:4], mix_mid, xn.reshape(M, I_HC), M=M, D=D, LR=LR, hc_count=HC, pos_buf=pb)
+      if use_bf16:
+        xn = cuda_grouped_rmsnorm_bf16(hx_t, hc_nw_t, HC, D, 1e-6, pos_buf=pb)
+      else:
+        xn = cuda_grouped_rmsnorm(hx_t, hc_nw_t, HC, D, 1e-6, pos_buf=pb)
+      mix_mid, inj_out = cuda_bf16x_hc_down_inj(
+        *di_pk[:4], xn.reshape(M, I_HC), M=M, LR=LR, HC=HC, I=I_HC, has_inject=True, pos_buf=pb, x_is_bf16=use_bf16,
+      )
+      mixed = cuda_bf16x_hc_up_mix(
+        *up_pk[:4], mix_mid, xn.reshape(M, I_HC), M=M, D=D, LR=LR, hc_count=HC, pos_buf=pb, x_is_bf16=use_bf16,
+      )
       hx_after = cuda_hc_inject_add(hx_t, sub_t, inj_out, hc_count=HC, pos_buf=pb)
       Tensor.realize(mixed, inj_out, hx_after)
 
-      # Tier 1 fused HC inject + next grouped RMSNorm must be bit-exact vs separate kernels
+      # Fused HC inject + next grouped RMSNorm (FP32 for B=1/M=4, BF16+pos_buf for Prefill M>=128) must be bit-exact
       if M in (1, 4):
         hx_f, xn_f = cuda_hc_inject_and_grouped_rmsnorm(hx_t, sub_t, inj_out, hc_nw_t, hc_count=HC, eps=1e-6)
         xn_next_ref = cuda_grouped_rmsnorm(hx_after, hc_nw_t, HC, D, 1e-6, pos_buf=None)
         Tensor.realize(hx_f, xn_f, xn_next_ref)
         self.assertEqual(float(np.max(np.abs(hx_f.numpy() - hx_after.numpy()))), 0.0, f"HC fused hx M={M}")
         self.assertEqual(float(np.max(np.abs(xn_f.numpy() - xn_next_ref.numpy()))), 0.0, f"HC fused xn M={M}")
+      elif use_bf16:
+        hx_f, xn_f = cuda_hc_inject_and_grouped_rmsnorm(
+          hx_t, sub_t, inj_out, hc_nw_t, hc_count=HC, eps=1e-6, out_bf16=True, pos_buf=pb,
+        )
+        xn_next_ref = cuda_grouped_rmsnorm_bf16(hx_after, hc_nw_t, HC, D, 1e-6, pos_buf=pb)
+        Tensor.realize(hx_f, xn_f, xn_next_ref)
+        self.assertEqual(float(np.max(np.abs(hx_f.numpy()[0, :active_m] - hx_after.numpy()[0, :active_m]))), 0.0, f"HC fused bf16 hx M={M}")
+        self.assertTrue(np.array_equal(xn_f.numpy()[0, :active_m], xn_next_ref.numpy()[0, :active_m]), f"HC fused bf16 xn M={M}")
 
       # Exact modeling_qwen4_moe.py lines 1509-1519 reference
-      hx64 = hx[0].astype(np.float64)
-      hx_g = hx64.reshape(M, HC, D)
-      xn64 = (hx_g / np.sqrt(np.mean(hx_g * hx_g, axis=-1, keepdims=True) + 1e-6)).reshape(M, I_HC) * hc_norm_w.astype(np.float64)
+      hx64 = hx[0, :active_m].astype(np.float64)
+      hx_g = hx64.reshape(active_m, HC, D)
+      xn64 = (hx_g / np.sqrt(np.mean(hx_g * hx_g, axis=-1, keepdims=True) + 1e-6)).reshape(active_m, I_HC) * hc_norm_w.astype(np.float64)
       d_out = (xn64 @ down64.T) / HC
       d_silu = d_out / (1.0 + np.exp(-d_out))
       u_sig = 1.0 / (1.0 + np.exp(-(d_silu @ up64.T)))
-      ref_mixed = np.mean(u_sig.reshape(M, HC, D) * xn64.reshape(M, HC, D), axis=1)
+      ref_mixed = np.mean(u_sig.reshape(active_m, HC, D) * xn64.reshape(active_m, HC, D), axis=1)
       ref_inj = 2.0 / (1.0 + np.exp(-((xn64 @ inj64.T) / HC)))
-      ref_after = hx64 + (sub[0].astype(np.float64)[:, None, :] * ref_inj[:, :, None]).reshape(M, I_HC)
+      ref_after = hx64 + (sub[0, :active_m].astype(np.float64)[:, None, :] * ref_inj[:, :, None]).reshape(active_m, I_HC)
 
-      self.assertLess(float(np.max(np.abs(mixed.numpy() - ref_mixed))), 2e-3, f"HC mixed M={M}")
-      self.assertLess(float(np.max(np.abs(inj_out.numpy() - ref_inj))), 2e-3, f"HC inj M={M}")
-      self.assertLess(float(np.max(np.abs(hx_after.numpy()[0] - ref_after))), 2e-3, f"HC after M={M}")
+      tol = 4e-3 if use_bf16 else 2e-3
+      self.assertLess(float(np.max(np.abs(mixed.numpy()[:active_m] - ref_mixed))), tol, f"HC mixed M={M}")
+      self.assertLess(float(np.max(np.abs(inj_out.numpy()[:active_m] - ref_inj))), tol, f"HC inj M={M}")
+      self.assertLess(float(np.max(np.abs(hx_after.numpy()[0, :active_m] - ref_after))), tol, f"HC after M={M}")
 
   def test_07_ple_hash_decode_and_odirect_zero_pagecache(self):
     # Real Qwen4-35B-A3B PLE metadata constants

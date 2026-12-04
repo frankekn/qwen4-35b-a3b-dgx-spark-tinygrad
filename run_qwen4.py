@@ -29,7 +29,7 @@ def main() -> None:
   ap.add_argument("--ple-dir", type=Path, default=None)
   ap.add_argument("--max-context", type=int, default=32768)
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
-  ap.add_argument("--prefill-chunk", type=int, default=256)
+  ap.add_argument("--prefill-chunk", type=int, default=1024)
   ap.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off")
   ap.add_argument("--max-tokens", type=int, default=128)
   ap.add_argument("--prompt", type=str, default=None)

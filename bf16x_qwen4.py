@@ -1067,8 +1067,8 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
 """
 
 
-_BF16X_HC_DOWN_INJ_1BLK_BODY = """
-extern "C" __global__ void __launch_bounds__(256) {name}(
+_BF16X_HC_DOWN_INJ_PF_BODY = """
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
     float* __restrict__ mix_mid,
     {inj_param}
     const uint2* __restrict__ sm_buf,
@@ -1084,21 +1084,31 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int I = {I};
   constexpr int KT = {KT};
   constexpr int N8 = (O + 7) / 8;
+  constexpr int WM = {WM};
+  constexpr int WN = {WN};
+  constexpr int MT = {MT};
   constexpr int NT = {NT};
+  constexpr int ROWS = WM * MT * 16;
+  constexpr int N8_CTA = WN * NT;
+  constexpr int CHUNKS = KT / 2;
+  constexpr int THREADS = WM * WN * 32;
   constexpr float INV_HC = 1.0f / float(HC);
 
-  int m0 = blockIdx.y * 32;
+  int n8_block = blockIdx.x * N8_CTA;
+  int m0 = blockIdx.y * ROWS;
   int m_eff = {m_eff_expr};
   if (m0 >= m_eff) return;
   int active_rows = m_eff - m0;
-  if (active_rows > 32) active_rows = 32;
+  if (active_rows > ROWS) active_rows = ROWS;
 
   int tid = threadIdx.x;
-  int warp = tid >> 5;  // 0..7：8 warps 全部沿 N 分擔，單一 N-block 涵蓋整個 O=324！
+  int warp = tid >> 5;
   int lane = tid & 31;
+  int wm = warp / WN;
+  int wn = warp - wm * WN;
   int gq = lane >> 2;
   int lt = lane & 3;
-  int nb0 = warp * NT;
+  int nb0 = n8_block + wn * NT;
 
   unsigned long long tile0[NT];
   bool valid_n[NT];
@@ -1109,197 +1119,23 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     tile0[j] = valid_n[j] ? ((unsigned long long)n8 * (unsigned long long)KT) : 0ULL;
   }}
 
-  __shared__ __align__(16) __nv_bfloat16 sh_x[2][32][40];  // 僅 5.1 KiB
-
-  auto stage_x = [&](int buf, int kt) {{
-    int k_base = kt * 32;
-    {stage_x_body}
-  }};
-
-  auto load_headers = [&](int kt) -> unsigned int {{
-    if (lane >= NT || kt >= KT) return 0u;
-    return valid_n[lane] ? hdr_buf[tile0[lane] + (unsigned long long)kt] : 0u;
-  }};
-
-  auto load_tiles = [&](uint4 (&v)[NT], unsigned int hh, int kt) {{
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) {{
-      if (valid_n[j]) {{
-        unsigned int h = __shfl_sync(0xffffffffu, hh, j);
-        unsigned long long ti = tile0[j] + (unsigned long long)kt;
-        unsigned long long r_idx = (unsigned long long)(h & 0x7FFFFFFFu);
-        v[j] = bf16x_ldg(h, raw_buf + r_idx * 32ULL + lane, sm_buf + ti * 32ULL + lane, exp_buf + ti * 32ULL + lane);
-      }}
-    }}
-  }};
-
-  float acc[2][NT][4];
-  #pragma unroll
-  for (int mi = 0; mi < 2; ++mi)
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
-
-  uint4 cur[NT], nxt[NT];
-  unsigned int hc = load_headers(0);
-  unsigned int hn = load_headers(1);
-  load_tiles(cur, hc, 0);
-  stage_x(0, 0);
-  __syncthreads();
-
-  for (int kt = 0; kt < KT; ++kt) {{
-    int cur_buf = kt & 1;
-    if (kt + 1 < KT) {{
-      load_tiles(nxt, hn, kt + 1);
-      stage_x(cur_buf ^ 1, kt + 1);
-    }}
-    unsigned int hcur = hc;
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) {{
-      if (!valid_n[j]) continue;
-      unsigned int h = __shfl_sync(0xffffffffu, hcur, j);
-      uint4 v = cur[j];
-      uint4 bw = ((int)h < 0) ? v : bf16x_dec(v.x, v.y, v.z, h);
-      #pragma unroll
-      for (int s = 0; s < 2; ++s) {{
-        int k_sub = s * 16;
-        unsigned int b0 = (s == 0) ? bw.x : bw.z;
-        unsigned int b1 = (s == 0) ? bw.y : bw.w;
-        #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {{
-          int r = mi * 16 + gq;
-          const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r][k_sub]);
-          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r + 8][k_sub]);
-          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
-          tc_mma_m16n8k16(acc[mi][j], a0, a1, a2, a3, b0, b1);
-        }}
-      }}
-    }}
-    if (kt + 1 < KT) {{
-      #pragma unroll
-      for (int j = 0; j < NT; ++j) cur[j] = nxt[j];
-      hc = hn;
-      hn = load_headers(kt + 2);
-      __syncthreads();
-    }}
-  }}
-
-  #pragma unroll
-  for (int mi = 0; mi < 2; ++mi) {{
-    int gm0 = m0 + mi * 16 + gq;
-    int gm1 = gm0 + 8;
-    #pragma unroll
-    for (int j = 0; j < NT; ++j) {{
-      if (!valid_n[j]) continue;
-      int c0 = (nb0 + j) * 8 + 2 * lt;
-      int c1 = c0 + 1;
-      if (gm0 < m_eff) {{
-        if (c0 < O) {{
-          float sv = acc[mi][j][0] * INV_HC;
-          if (c0 < LR) mix_mid[(unsigned long long)gm0 * LR + c0] = sv / (1.0f + expf(-sv));
-          else if (HAS_INJ && c0 < LR + HC) {{ {inj_store_00} }}
-        }}
-        if (c1 < O) {{
-          float sv = acc[mi][j][1] * INV_HC;
-          if (c1 < LR) mix_mid[(unsigned long long)gm0 * LR + c1] = sv / (1.0f + expf(-sv));
-          else if (HAS_INJ && c1 < LR + HC) {{ {inj_store_01} }}
-        }}
-      }}
-      if (gm1 < m_eff) {{
-        if (c0 < O) {{
-          float sv = acc[mi][j][2] * INV_HC;
-          if (c0 < LR) mix_mid[(unsigned long long)gm1 * LR + c0] = sv / (1.0f + expf(-sv));
-          else if (HAS_INJ && c0 < LR + HC) {{ {inj_store_10} }}
-        }}
-        if (c1 < O) {{
-          float sv = acc[mi][j][3] * INV_HC;
-          if (c1 < LR) mix_mid[(unsigned long long)gm1 * LR + c1] = sv / (1.0f + expf(-sv));
-          else if (HAS_INJ && c1 < LR + HC) {{ {inj_store_11} }}
-        }}
-      }}
-    }}
-  }}
-}}
-"""
-
-
-_BF16X_HC_DOWN_INJ_128x128_BODY = """
-extern "C" __global__ void __launch_bounds__(256) {name}(
-    float* __restrict__ mix_mid,
-    {inj_param}
-    const uint2* __restrict__ sm_buf,
-    const unsigned int* __restrict__ exp_buf,
-    const unsigned int* __restrict__ hdr_buf,
-    const uint4* __restrict__ raw_buf,
-    const float* __restrict__ x{pb_param}) {{
-  constexpr int M = {M};
-  constexpr int O = {O};
-  constexpr int LR = {LR};
-  constexpr int HC = {HC};
-  constexpr int HAS_INJ = {has_inj};
-  constexpr int I = {I};
-  constexpr int KT = {KT};
-  constexpr int N8 = (O + 7) / 8;
-  constexpr int GN_TILES = (N8 + 15) / 16;
-  constexpr int GM_TILES = (M + 127) / 128;
-  constexpr int SWZ_N = 4;
-  constexpr int CHUNKS = KT / 2;  // 每個 K chunk 64 維 = 2 個 bf16x tile
-  constexpr float INV_HC = 1.0f / float(HC);
-
-  int linear_id = blockIdx.y * GN_TILES + blockIdx.x;
-  int tiles_per_grp = SWZ_N * GM_TILES;
-  int grp = linear_id / tiles_per_grp;
-  int rem = linear_id - grp * tiles_per_grp;
-  int grp_n = (GN_TILES - grp * SWZ_N < SWZ_N) ? (GN_TILES - grp * SWZ_N) : SWZ_N;
-  int n8_block = (grp * SWZ_N + (rem % grp_n)) * 16;
-  int m0 = (rem / grp_n) * 128;
-  int m_eff = {m_eff_expr};
-  if (m0 >= m_eff) return;
-  int active_rows = m_eff - m0;
-  if (active_rows > 128) active_rows = 128;
-
-  int tid = threadIdx.x;
-  int warp = tid >> 5;
-  int lane = tid & 31;
-  int wm = warp >> 2;  // 0..1 (每 warp 64 列 = MT=4)
-  int wn = warp & 3;   // 0..3 (每 warp 32 欄 = NT=4 個 n8 tile)
-  int gq = lane >> 2;
-  int lt = lane & 3;
-  int nb0 = n8_block + wn * 4;
-
-  unsigned long long tile0[4];
-  bool valid_n[4];
-  #pragma unroll
-  for (int j = 0; j < 4; ++j) {{
-    int n8 = nb0 + j;
-    valid_n[j] = (n8 < N8);
-    tile0[j] = valid_n[j] ? ((unsigned long long)n8 * (unsigned long long)KT) : 0ULL;
-  }}
-
-  __shared__ __align__(16) __nv_bfloat16 sh_x[2][128][72];
+  __shared__ __align__(16) __nv_bfloat16 sh_x[2][ROWS][72];
 
   auto stage_x = [&](int buf, int c) {{
     int k_base = c * 64;
-    int total = active_rows * 16;  // 64 / 4 = 16 float4 per row
-    for (int q = tid; q < total; q += 256) {{
-      int r = q >> 4;
-      int kc = (q & 15) * 4;
-      float4 xv = *reinterpret_cast<const float4*>(x + (unsigned long long)(m0 + r) * I + k_base + kc);
-      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&sh_x[buf][r][kc]);
-      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);
-      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);
-    }}
+    {stage_x_body}
   }};
 
   auto load_headers = [&](int c) -> unsigned int {{
-    if (lane >= 8 || c >= CHUNKS) return 0u;
+    if (lane >= NT * 2 || c >= CHUNKS) return 0u;
     int j = lane >> 1;
     int t = lane & 1;
     return valid_n[j] ? hdr_buf[tile0[j] + (unsigned long long)(c * 2 + t)] : 0u;
   }};
 
-  auto load_tiles = [&](uint4 (&v)[4][2], unsigned int hh, int c) {{
+  auto load_tiles = [&](uint4 (&v)[NT][2], unsigned int hh, int c) {{
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {{
+    for (int j = 0; j < NT; ++j) {{
       if (valid_n[j]) {{
         #pragma unroll
         for (int t = 0; t < 2; ++t) {{
@@ -1312,13 +1148,13 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     }}
   }};
 
-  float acc[4][4][4];
+  float acc[MT][NT][4];
   #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
+  for (int mi = 0; mi < MT; ++mi)
     #pragma unroll
-    for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+    for (int j = 0; j < NT; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
 
-  uint4 cur[4][2], nxt[4][2];
+  uint4 cur[NT][2], nxt[NT][2];
   unsigned int hc = load_headers(0);
   unsigned int hn = load_headers(1);
   load_tiles(cur, hc, 0);
@@ -1335,7 +1171,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     #pragma unroll
     for (int t = 0; t < 2; ++t) {{
       #pragma unroll
-      for (int j = 0; j < 4; ++j) {{
+      for (int j = 0; j < NT; ++j) {{
         if (!valid_n[j]) continue;
         unsigned int h = __shfl_sync(0xffffffffu, hcur, j * 2 + t);
         uint4 v = cur[j][t];
@@ -1346,8 +1182,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
           unsigned int b0 = (s == 0) ? bw.x : bw.z;
           unsigned int b1 = (s == 0) ? bw.y : bw.w;
           #pragma unroll
-          for (int mi = 0; mi < 4; ++mi) {{
-            int r = wm * 64 + mi * 16 + gq;
+          for (int mi = 0; mi < MT; ++mi) {{
+            int r = (wm * MT + mi) * 16 + gq;
             const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r][k_sub]);
             const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r + 8][k_sub]);
             unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
@@ -1358,10 +1194,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     }}
     if (c + 1 < CHUNKS) {{
       #pragma unroll
-      for (int j = 0; j < 4; ++j) {{
-        cur[j][0] = nxt[j][0];
-        cur[j][1] = nxt[j][1];
-      }}
+      for (int j = 0; j < NT; ++j) {{ cur[j][0] = nxt[j][0]; cur[j][1] = nxt[j][1]; }}
       hc = hn;
       hn = load_headers(c + 2);
       __syncthreads();
@@ -1369,11 +1202,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   }}
 
   #pragma unroll
-  for (int mi = 0; mi < 4; ++mi) {{
-    int gm0 = m0 + wm * 64 + mi * 16 + gq;
+  for (int mi = 0; mi < MT; ++mi) {{
+    int gm0 = m0 + (wm * MT + mi) * 16 + gq;
     int gm1 = gm0 + 8;
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {{
+    for (int j = 0; j < NT; ++j) {{
       if (!valid_n[j]) continue;
       int c0 = (nb0 + j) * 8 + 2 * lt;
       int c1 = c0 + 1;
@@ -1407,7 +1240,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
-_BF16X_HC_UP_MIX_128x128_BODY = """
+_BF16X_HC_UP_MIX_64x64_BODY = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ out,
     const uint2* __restrict__ sm_buf,
@@ -1423,9 +1256,9 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int I = {LR};
   constexpr int KT = I / 32;
   constexpr int N8 = O / 8;
-  constexpr int GN_TILES = (N8 + 15) / 16;
-  constexpr int GM_TILES = (M + 127) / 128;
-  constexpr int SWZ_N = 4;
+  constexpr int GN_TILES = (N8 + 7) / 8;
+  constexpr int GM_TILES = (M + 63) / 64;
+  constexpr int SWZ_N = 8;
   constexpr int CHUNKS = KT / 2;
   constexpr float INV_HC = 1.0f / float(HC);
 
@@ -1434,34 +1267,34 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   int grp = linear_id / tiles_per_grp;
   int rem = linear_id - grp * tiles_per_grp;
   int grp_n = (GN_TILES - grp * SWZ_N < SWZ_N) ? (GN_TILES - grp * SWZ_N) : SWZ_N;
-  int n8_block = (grp * SWZ_N + (rem % grp_n)) * 16;
-  int m0 = (rem / grp_n) * 128;
+  int n8_block = (grp * SWZ_N + (rem % grp_n)) * 8;
+  int m0 = (rem / grp_n) * 64;
   int m_eff = {m_eff_expr};
   if (m0 >= m_eff) return;
   int active_rows = m_eff - m0;
-  if (active_rows > 128) active_rows = 128;
+  if (active_rows > 64) active_rows = 64;
 
   int tid = threadIdx.x;
   int warp = tid >> 5;
   int lane = tid & 31;
-  int wm = warp >> 2;  // 0..1 (64 rows/warp)
-  int wn = warp & 3;   // 0..3 (32 cols = 4 n8 tiles/warp)
+  int wm = warp >> 2;  // 0..1 (32 rows/warp = MT=2)
+  int wn = warp & 3;   // 0..3 (16 cols = NT=2 n8 tiles/warp)
   int gq = lane >> 2;
   int lt = lane & 3;
-  int nb0 = n8_block + wn * 4;
+  int nb0 = n8_block + wn * 2;
 
-  unsigned long long tile0[4];
-  bool valid_n[4];
+  unsigned long long tile0[2];
+  bool valid_n[2];
   #pragma unroll
-  for (int j = 0; j < 4; ++j) {{
+  for (int j = 0; j < 2; ++j) {{
     int n8 = nb0 + j;
     valid_n[j] = (n8 < N8);
     tile0[j] = valid_n[j] ? ((unsigned long long)n8 * (unsigned long long)KT) : 0ULL;
   }}
 
   __shared__ __align__(16) union {{
-    __nv_bfloat16 sh_x[2][128][72];
-    float sh_mw[32][32][4];  // 16 KiB：重用做 100% coalesced xn 讀取與 HC 混合 epilogue
+    __nv_bfloat16 sh_x[2][64][72];
+    float sh_mw[32][16][4];
   }} smem;
 
   auto stage_x = [&](int buf, int c) {{
@@ -1478,15 +1311,15 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   }};
 
   auto load_headers = [&](int c) -> unsigned int {{
-    if (lane >= 8 || c >= CHUNKS) return 0u;
+    if (lane >= 4 || c >= CHUNKS) return 0u;
     int j = lane >> 1;
     int t = lane & 1;
     return valid_n[j] ? hdr_buf[tile0[j] + (unsigned long long)(c * 2 + t)] : 0u;
   }};
 
-  auto load_tiles = [&](uint4 (&v)[4][2], unsigned int hh, int c) {{
+  auto load_tiles = [&](uint4 (&v)[2][2], unsigned int hh, int c) {{
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {{
+    for (int j = 0; j < 2; ++j) {{
       if (valid_n[j]) {{
         #pragma unroll
         for (int t = 0; t < 2; ++t) {{
@@ -1499,13 +1332,13 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     }}
   }};
 
-  float acc[4][4][4];
+  float acc[2][2][4];
   #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
+  for (int mi = 0; mi < 2; ++mi)
     #pragma unroll
-    for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+    for (int j = 0; j < 2; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
 
-  uint4 cur[4][2], nxt[4][2];
+  uint4 cur[2][2], nxt[2][2];
   unsigned int hc = load_headers(0);
   unsigned int hn = load_headers(1);
   load_tiles(cur, hc, 0);
@@ -1522,7 +1355,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     #pragma unroll
     for (int t = 0; t < 2; ++t) {{
       #pragma unroll
-      for (int j = 0; j < 4; ++j) {{
+      for (int j = 0; j < 2; ++j) {{
         if (!valid_n[j]) continue;
         unsigned int h = __shfl_sync(0xffffffffu, hcur, j * 2 + t);
         uint4 v = cur[j][t];
@@ -1533,8 +1366,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
           unsigned int b0 = (s == 0) ? bw.x : bw.z;
           unsigned int b1 = (s == 0) ? bw.y : bw.w;
           #pragma unroll
-          for (int mi = 0; mi < 4; ++mi) {{
-            int r = wm * 64 + mi * 16 + gq;
+          for (int mi = 0; mi < 2; ++mi) {{
+            int r = wm * 32 + mi * 16 + gq;
             const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&smem.sh_x[cur_buf][r][k_sub]);
             const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&smem.sh_x[cur_buf][r + 8][k_sub]);
             unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
@@ -1545,38 +1378,33 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     }}
     if (c + 1 < CHUNKS) {{
       #pragma unroll
-      for (int j = 0; j < 4; ++j) {{
-        cur[j][0] = nxt[j][0];
-        cur[j][1] = nxt[j][1];
-      }}
+      for (int j = 0; j < 2; ++j) {{ cur[j][0] = nxt[j][0]; cur[j][1] = nxt[j][1]; }}
       hc = hn;
       hn = load_headers(c + 2);
       __syncthreads();
     }}
   }}
 
-  // 100% coalesced epilogue：分 4 個 32-row slab，以 warp 32 lane 連續讀取 xn 的 32 個 d 欄
   int s0 = (lt & 1) * 2;
   int s1 = s0 + 1;
   int d_block = n8_block * 2;
-  int d_coal = d_block + lane;
+  int ld_col = lane & 15;
+  int half_r = lane >> 4;
+  int d_coal = d_block + ld_col;
   bool valid_dc = (d_coal < D);
 
   #pragma unroll
-  for (int slab = 0; slab < 4; ++slab) {{
-    int target_wm = slab >> 1;
-    int mi_base = (slab & 1) * 2;
+  for (int slab = 0; slab < 2; ++slab) {{
     __syncthreads();
-    if (wm == target_wm) {{
+    if (wm == slab) {{
       #pragma unroll
-      for (int m_sub = 0; m_sub < 2; ++m_sub) {{
-        int mi = mi_base + m_sub;
-        int lr0 = m_sub * 16 + gq;
+      for (int mi = 0; mi < 2; ++mi) {{
+        int lr0 = mi * 16 + gq;
         int lr1 = lr0 + 8;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {{
+        for (int j = 0; j < 2; ++j) {{
           if (!valid_n[j]) continue;
-          int ld = wn * 8 + j * 2 + (lt >> 1);
+          int ld = wn * 4 + j * 2 + (lt >> 1);
           smem.sh_mw[lr0][ld][s0] = 1.0f / (1.0f + expf(-acc[mi][j][0]));
           smem.sh_mw[lr0][ld][s1] = 1.0f / (1.0f + expf(-acc[mi][j][1]));
           smem.sh_mw[lr1][ld][s0] = 1.0f / (1.0f + expf(-acc[mi][j][2]));
@@ -1586,14 +1414,14 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     }}
     __syncthreads();
     if (valid_dc) {{
-      for (int r = warp; r < 32; r += 8) {{
-        int gm = m0 + slab * 32 + r;
+      for (int r0 = warp * 2 + half_r; r0 < 32; r0 += 16) {{
+        int gm = m0 + slab * 32 + r0;
         if (gm < m_eff) {{
           unsigned long long xb = (unsigned long long)gm * O + d_coal;
-          float sum = smem.sh_mw[r][lane][0] * {xn_load_0}
-                    + smem.sh_mw[r][lane][1] * {xn_load_1}
-                    + smem.sh_mw[r][lane][2] * {xn_load_2}
-                    + smem.sh_mw[r][lane][3] * {xn_load_3};
+          float sum = smem.sh_mw[r0][ld_col][0] * {xn_load_0}
+                    + smem.sh_mw[r0][ld_col][1] * {xn_load_1}
+                    + smem.sh_mw[r0][ld_col][2] * {xn_load_2}
+                    + smem.sh_mw[r0][ld_col][3] * {xn_load_3};
           out[(unsigned long long)gm * D + d_coal] = sum * INV_HC;
         }}
       }}
@@ -1620,9 +1448,16 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     )
     return name, src, 1, threads, 1
 
-  if M >= 128 and I % 32 == 0 and N8 <= 48:
-    NT = ceildiv(N8, 8)
-    name = f"q38_bf16x_hc_di_1blk_{M}_{O}_{LR}_{HC}_{I}_{int(has_inject)}_{int(has_pb)}_{int(x_is_bf16)}"
+  if M >= 128 and I % 64 == 0:
+    # 48-SM 滿載切塊（修正原 1blk g0=1 在 M=256 僅開 8 CTA 讓 40/48 SMs 閒置之瓶頸）
+    if M <= 512:
+      WM, WN, MT, NT = 2, 2, 2, 1  # 64x16 tile, 128 threads, g0=ceildiv(N8,2)
+    else:
+      WM, WN, MT, NT = 1, 4, 2, 1  # 32x32 tile, 128 threads, g0=ceildiv(N8,4)
+    threads = WM * WN * 32
+    mt_total = WM * MT
+    n8_cta = WN * NT
+    name = f"q38_bf16x_hc_di_pf_{WM}x{WN}_{MT}x{NT}_{M}_{O}_{LR}_{HC}_{I}_{int(has_inject)}_{int(has_pb)}_{int(x_is_bf16)}"
     inj_param = "float* __restrict__ inj_w," if has_inject else ""
     inj_store_00 = "inj_w[(unsigned long long)gm0 * HC + (c0 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
     inj_store_01 = "inj_w[(unsigned long long)gm0 * HC + (c1 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
@@ -1633,9 +1468,10 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     if x_is_bf16:
       x_ct = "unsigned short"
       stage_x_body = (
-        "if (tid < active_rows * 4) {\n"
-        "      int r = tid >> 2;\n"
-        "      int k8 = tid & 3;\n"
+        "int total = active_rows * 8;\n"
+        "    for (int q = tid; q < total; q += THREADS) {\n"
+        "      int r = q >> 3;\n"
+        "      int k8 = q & 7;\n"
         "      *reinterpret_cast<uint4*>(&sh_x[buf][r][k8 * 8]) =\n"
         "        *reinterpret_cast<const uint4*>(x + (unsigned long long)(m0 + r) * I + k_base + k8 * 8);\n"
         "    }"
@@ -1643,37 +1479,23 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     else:
       x_ct = "float"
       stage_x_body = (
-        "if (tid < active_rows * 8) {\n"
-        "      int r = tid >> 3;\n"
-        "      int kc = (tid & 7) * 4;\n"
+        "int total = active_rows * 16;\n"
+        "    for (int q = tid; q < total; q += THREADS) {\n"
+        "      int r = q >> 4;\n"
+        "      int kc = (q & 15) * 4;\n"
         "      float4 xv = *reinterpret_cast<const float4*>(x + (unsigned long long)(m0 + r) * I + k_base + kc);\n"
         "      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&sh_x[buf][r][kc]);\n"
         "      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);\n"
         "      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);\n"
         "    }"
       )
-    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_1BLK_BODY.format(
-      name=name, inj_param=inj_param, x_ct=x_ct, pb_param=pb_param, m_eff_expr=m_eff_expr,
-      stage_x_body=stage_x_body, M=M, O=O, LR=LR, HC=HC, has_inj=int(has_inject), I=I, KT=KT, NT=NT,
+    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_PF_BODY.format(
+      name=name, threads=threads, inj_param=inj_param, x_ct=x_ct, pb_param=pb_param, m_eff_expr=m_eff_expr,
+      stage_x_body=stage_x_body, M=M, O=O, LR=LR, HC=HC, has_inj=int(has_inject), I=I, KT=KT,
+      WM=WM, WN=WN, MT=MT, NT=NT,
       inj_store_00=inj_store_00, inj_store_01=inj_store_01, inj_store_10=inj_store_10, inj_store_11=inj_store_11,
     )
-    return name, src, 2, 256, N8
-
-  if M >= 128 and I % 64 == 0 and not x_is_bf16:
-    name = f"q38_bf16x_hc_di_128_{M}_{O}_{LR}_{HC}_{I}_{int(has_inject)}_{int(has_pb)}"
-    inj_param = "float* __restrict__ inj_w," if has_inject else ""
-    inj_store_00 = "inj_w[(unsigned long long)gm0 * HC + (c0 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
-    inj_store_01 = "inj_w[(unsigned long long)gm0 * HC + (c1 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
-    inj_store_10 = "inj_w[(unsigned long long)gm1 * HC + (c0 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
-    inj_store_11 = "inj_w[(unsigned long long)gm1 * HC + (c1 - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
-    pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
-    m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
-    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_128x128_BODY.format(
-      name=name, inj_param=inj_param, pb_param=pb_param, m_eff_expr=m_eff_expr,
-      M=M, O=O, LR=LR, HC=HC, has_inj=int(has_inject), I=I, KT=KT,
-      inj_store_00=inj_store_00, inj_store_01=inj_store_01, inj_store_10=inj_store_10, inj_store_11=inj_store_11,
-    )
-    return name, src, 8, 256, 16
+    return name, src, mt_total, threads, n8_cta
 
   assert not x_is_bf16, "小批次 bf16x_hc_down_inj 僅支援 float32 x"
   MT = 1 if M <= 16 else (2 if M <= 32 else 4)
@@ -1734,7 +1556,7 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
   assert HC == 4 and (D * HC) % 8 == 0 and LR % 32 == 0
   KT = LR // 32
   if M >= 128 and LR % 64 == 0:
-    name = f"q38_bf16x_hc_up_128_{M}_{D}_{HC}_{LR}_{int(has_pb)}_{int(xn_is_bf16)}"
+    name = f"q38_bf16x_hc_up_64_{M}_{D}_{HC}_{LR}_{int(has_pb)}_{int(xn_is_bf16)}"
     pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
     m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
     if xn_is_bf16:
@@ -1749,12 +1571,12 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
       xn_load_1 = "xn[xb + D]"
       xn_load_2 = "xn[xb + 2 * D]"
       xn_load_3 = "xn[xb + 3 * D]"
-    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_UP_MIX_128x128_BODY.format(
+    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_UP_MIX_64x64_BODY.format(
       name=name, pb_param=pb_param, m_eff_expr=m_eff_expr,
       xn_ct=xn_ct, xn_load_0=xn_load_0, xn_load_1=xn_load_1, xn_load_2=xn_load_2, xn_load_3=xn_load_3,
       M=M, D=D, HC=HC, LR=LR,
     )
-    return name, src, 8, 4, 4, 256
+    return name, src, 4, 4, 2, 256
 
   assert not xn_is_bf16, "小批次 bf16x_hc_up_mix 僅支援 float32 xn"
   if M <= 16:
@@ -1815,6 +1637,7 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
   _, s_di_1_noinj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, False, False)
   _, s_di_64, *_ = build_bf16x_hc_down_inj_src(64, 256, 4, 8192, True, True)
   _, s_di_256_bf16, *_ = build_bf16x_hc_down_inj_src(256, 256, 4, 8192, True, True, x_is_bf16=True)
+  _, s_di_1024_bf16, *_ = build_bf16x_hc_down_inj_src(1024, 256, 4, 8192, True, True, x_is_bf16=True)
   _, s_up_1, *_ = build_bf16x_hc_up_mix_src(1, 2048, 4, 256, False)
   _, s_up_64, *_ = build_bf16x_hc_up_mix_src(64, 2048, 4, 256, True)
   _, s_up_256_bf16, *_ = build_bf16x_hc_up_mix_src(256, 2048, 4, 256, True, xn_is_bf16=True)
@@ -1823,8 +1646,9 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
     "bf16x_hc_down_inj_m4": s_di_4_inj,
     "bf16x_hc_down_noinj_m1": s_di_1_noinj,
     "bf16x_hc_down_inj_m64": s_di_64,
-    "bf16x_hc_down_inj_m256_1blk_bf16": s_di_256_bf16,
+    "bf16x_hc_down_inj_m256_bf16": s_di_256_bf16,
+    "bf16x_hc_down_inj_m1024_bf16": s_di_1024_bf16,
     "bf16x_hc_up_mix_m1": s_up_1,
     "bf16x_hc_up_mix_m64": s_up_64,
-    "bf16x_hc_up_mix_m256_128x128_bf16": s_up_256_bf16,
+    "bf16x_hc_up_mix_m256_64x64_bf16": s_up_256_bf16,
   }

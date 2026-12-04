@@ -6,7 +6,10 @@
 
 ## 執行契約與相依鎖定
 
-- **預設執行路徑（`enable_mtp=False`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊）；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）；多路並發則透過 `generate_batch_greedy()` / `run_qwen4.py --bench-batch 1,2,4,8` 執行異質位置雙階段重疊 `Qwen4BatchDecodeGraphRunner`（`1 <= M <= 4` 走單核融合 `down_wsum_batch`、`5 <= M <= 16` 走 `compact_grouped` MoE，切換 `batch_size` 自動釋放舊 KV 緩衝）。
+本專案明確區分**核心模型 API／CLI**與**OpenAI HTTP 服務**兩套執行契約，各自獨立驗證、互不混用：
+
+- **契約 A（核心模型 API／CLI 預設：`enable_mtp=False`，純 `B=1`）**：`load_qwen4_packed()` 與 `run_qwen4.py` 預設**不載入** MTP 權重，走純 40 層 `B=1` 雙階段重疊 CUDA Graph（`PLE O_DIRECT` 與 GPU 計算重疊），對應 **Gate 1 / Gate 2 / Gate 3**；加上 `--mtp`（或 `enable_mtp=True`）才會啟用內建 1 層 Hybrid MTP（預設 `--mtp-k 2`、`--verify-moe grouped`、`--draft-lm-head nvfp4`）；多路並發則透過 `generate_batch_greedy()` / `run_qwen4.py --bench-batch 1,2,4,8` 執行異質位置雙階段重疊 `Qwen4BatchDecodeGraphRunner`（`1 <= M <= 4` 走單核融合 `down_wsum_batch`、`5 <= M <= 16` 走 `compact_grouped` MoE，切換 `batch_size` 自動釋放舊 KV 緩衝）。
+- **契約 B（OpenAI HTTP 服務預設：`server_qwen4.py` / `serve.sh`）**：面向多輪 Agent 與並發 HTTP 客戶端，預設開啟 `max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`PrefixCheckpointCache`（`16` 份 / `4.0 GiB`）、chunked prefill 交錯與 GPU Top-64 取樣（對應 **Gate 2b** 與 `test_server_qwen4.py`）；未指定 `top_k` 時依 Qwen4 官方 thinking 設定預設 `default_top_k=20`（顯式傳入 `top_k=0`、`top_k > 64` 或任一 penalty 則自動退回完整 248,320-vocab FP32 logits 取樣）。若需純 `B=1` 無 MTP 服務，可傳 `MTP=0 MAX_BATCH=1 MAX_CHECKPOINTS=0 ./serve.sh start`。
 - **停止詞預設契約**：`generate_greedy()`、`generate_mtp()` 與 `generate_batch_greedy()` 在未指定 `stop_ids` 時，預設使用 checkpoint 定義的 `{eos_token_id, eot_token_id} = {248044, 248046}`。
 - **Prefill 精度與分塊預設契約**：`prefill_w4a4_moe=False`、`prefill_chunk_size=1024`（預設），`M >= 128` Prefill 採用 **W8A8 MXFP8 Dense + 無損 W4A16 BF16-TC Tiled MoE（`TILE_M=64, WN=8`，無 atomic 100% 逐位決定性）+ 融合 `hc_inject_and_grouped_rmsnorm`（BF16 輸出）+ 滿載 48-SM `bf16x` HC Prefill 核**，避免對原生 BF16 活化做 4-bit FP4 量化造成 40 層 logits 失真，並經實測 `chunk=256/512/1024` 跨分塊 logits 完全逐位一致（`cos=1.00000000, max_abs=0.00e+00`）（實驗性 W4A4 FP4-TC MoE 保留於 `prefill_w4a4_moe=True`）。
 - **上下文規格與實機驗證範圍**：模型原生 `max_position_embeddings = 1,048,576`（1M，`rope_theta = 10,000,000`、`rope_type = "default"`）；DGX Spark 實機以 **`256K`（`262,144`）無損 FP16 KV 作為日常單路／多路調校基準**（已實測 `256K` 滿窗 3/3 召回、`B=4` 異質長上下文 `[16K, 32K, 64K, 128K]` 4/4 同步召回與 `B=1..8 × 256K` 滿配擴展），同時完整驗證原生 **`1M`（`1,048,576`）滿窗冷預填充、3/3 跨百萬召回與高位置解碼**。
@@ -106,7 +109,7 @@
 - **Prefix Checkpoint Cache + Chunked Prefill 交錯**：`PrefixCheckpointCache`（預設 `--max-checkpoints 16`、`--max-checkpoint-gb 4.0`）於預填充完成後對 GDN/PLE/QSA KV/`idx_k_blk`/`idx_k_ring` 尾段與 MTP KV 拍攝逐位無損主機快照（`max_abs = 0.0`），多輪請求命中時直接還原並以 1-token MTP 橋接；若有其他槽位正在解碼，新請求自動改以 1024-token chunk 與解碼步交錯執行避免頭端阻塞。
 - **GPU Top-64 精確取樣 + Compact `B=2` Decode Graph**：在圖內以 `cuda_topk_batch_f32`（`K=64`）輸出排序 top-64，對 `temperature > 0`、`1 <= top_k <= 64`、無 penalty 請求免除 4–12 MB FP32 logits DtoH；當 MTP 關閉或接近 `max_context` 尾段時自動退回 `batch_meta` 壓縮 `B=1/2/max_batch` CUDA Graph。
 - **端點、協定與遙測**：`GET /health`（含 `graphs_captured`、`prefix_cache`、`metrics` 累計統計）、`GET /v1/models`、`POST /v1/chat/completions`（非串流、SSE 串流、keepalive、`stream_options.include_usage`、`usage.prompt_tokens_details.cached_tokens`、控制 token ID 驅動的 `reasoning_content` / `content` / `tool_calls` 解析、斷線中斷預填充與解碼）、`POST /v1/completions`，以及 `logs/server.log` 單行請求遙測。
-- **預設配置（對應 Needlefish 與一般 OpenAI 客戶端）**：`max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`default_reasoning_effort=high`（自動相容 OpenAI `none/minimal/medium/high/xhigh` 與 `enable_thinking`）、`default_max_tokens=16384`、`default_temperature=0.6`、`default_top_k=20`。
+- **服務預設配置（契約 B，對應 Needlefish 與多輪 Agent 客戶端）**：`max_context=262144`、`max_batch=4`、`mtp=True (K=2)`、`PrefixCheckpointCache (16 / 4.0 GiB)`、`default_reasoning_effort=high`（自動相容 OpenAI `none/minimal/medium/high/xhigh` 與 `enable_thinking`）、`default_max_tokens=16384`、`default_temperature=0.6`、`default_top_p=0.95`、`default_top_k=20`（與核心 API `enable_mtp=False, B=1` 預設分開驗證，見下方 Gate 2b）。
 
 ### 40 層實機優化與 HTTP Smoke 實測（`:8892`，`:8891` 共存）
 
@@ -118,9 +121,9 @@
 | 40L `PrefixCheckpointCache`（`prefix=2290 mod4=2, suffix=38`，113.9 MB） | 還原 GPU state 與原槽位 **`max_abs = 0.0`**，Turn 2 prefill **`3.87×`** 加速（`1.192s → 0.308s`），15/15 MTP token 完全一致 |
 | 線上 HTTP 多輪 + 4 路併發 Batched MTP Smoke（`temp=0.6, top_k=20`） | Turn 1 `'391'` → Turn 2 `'400'`（`cached_tokens=185/185`）；4 路併發全數走 Batched MTP（`20–22 steps/req`，`avg_acc=1.18–1.35`），`PLE mincore = 0` |
 
-## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py`）
+## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py` + `verify_bf16_ref_40l.py`）
 
-以真實 `Qwen/Qwen4-35B-A3B` 權重進行兩階段對照驗證（全數通過）：
+以真實 `Qwen/Qwen4-35B-A3B` 40 層權重進行完整四階段對照驗證（全數通過，於同一最終 commit HEAD 留存 `.test_scratch/closure-*.log`）：
 
 ### Gate 1：單層實機打包引擎 vs HF 原始 BF16 HTTP Range 純 NumPy FP64 參考（8 個真實 `EN_math` token）
 
@@ -141,6 +144,18 @@
 | **40L Prefill（`chunk=1024`, `W8A8+W4A16`）vs `B=1` Decode** | `cos = 0.954530`，`top1 = True (16/16)`，`top5 = 5/5` | `cos = 0.980850`，`top1 = True (71093/71093)`，`top5 = 4/5` | PASS |
 | **40L `B=1` Decode vs `MTP(K=2, grouped)` Verify** | `step0 cos = 0.999999`，`tokens = 16/16` 完全一致 | `step0 cos = 0.999998`，`tokens = 16/16` 完全一致 | PASS |
 
+### Gate 2b：40 層多路 Batched MTP、Compact `B=2`、GPU Top-64 與 Prefix Cache 實權重驗證（契約 B）
+
+於真實 40 層 `248,320` 詞表權重上直接驗證所有 `server_qwen4.py` 新增核心路徑（`test_03_gate2b_40l_batched_mtp_compact_and_prefix_cache_parity`）：
+
+| 驗證項目 | 40 層實測指標 | 判定 |
+|---|---|---|
+| **Batched MTP 非連續槽位動態切換**（`[0]→[0,2]→[0,1,2,3]→[1,2,3]→[1,3]→[3]`，13 組快照） | 對單獨 `B=1` MTP：**`80/80` token 逐字一致**、`iso_cos >= 0.998485`；對 `B=1` GEMV：`min_cos = 0.991732`、`top1 = 13/13`；4 槽回滾 `sync_state_slot_to_base` 後：`min_cos = 0.997062`、`top1 = 4/4` | PASS |
+| **Compact `B=2` Decode（`batch_meta`，非連續槽 `[1,3]`）** | 對 `B=1` GEMV：`cos = (1.000000, 0.999933)`、`top1 = 2/2` | PASS |
+| **GPU Top-64 取樣 vs 完整 248,320-vocab Logits 取樣** | `80/80` Compact Decode（`top_p=0.95` 與 `1.0` 各 20 seeds）+ `2/2` Batched MTP 投機拒絕取樣 **100% 逐位一致** | PASS |
+| **PrefixCheckpointCache 還原 + Suffix vs 40L HF BF16 參考**（`split=7/11, mod4=3`） | 還原+Prefill：`cos = 0.989160, KL = 0.0334, top1 = True`；還原+Decode：`cos = 0.989366, KL = 0.0284, top1 = True`（對冷解碼 `cos = 1.00000000, max_abs = 0.000e+00`）；完整還原 `max_abs = 0.000e+00` | PASS |
+| **PrefixCheckpointCache 長上下文（`pos=3322 > 2048, mod4=2`，啟用 QSA 壓縮索引）** | 全 11 類 GPU 狀態快取（GDN/PLE/QSA KV/idx blk/ring + MTP KV/idx blk/ring）逐位 `max_abs = 0.0`、MTP 續寫 `10/10` token 一致、`PLE mincore = 0` | PASS |
+
 ### Gate 3：獨立 40 層串流未量化 HF BF16 參考前向（`verify_bf16_ref_40l.py`）
 
 以 16 執行緒 HTTP Range 串流完整 40 層原始 HF BF16 權重（逐層自行路由選取活躍專家，總傳輸 `13.807 GiB`，不留大檔），於 `"The answer to 17 * 23 is"`（`T=11`）對比 40 層打包引擎：
@@ -160,28 +175,28 @@ PY=/home/termtek/repos/tinygrad/.venv/bin/python
 # 1. 離線單元測試 + 112 個 sm_121a kernel 0-spill 稽核 + 4 層合成 parity（含多路 Batched MTP、Prefix Cache 與 HTTP server）
 $PY -m unittest -v test_m0_qwen4.py test_model_qwen4.py test_mtp_qwen4.py test_batch_multiway_qwen4.py test_server_qwen4.py
 
-# 2. 啟動 / 查詢 / 停止 OpenAI 相容 HTTP 服務（預設 http://127.0.0.1:8892）
+# 2. 啟動 / 查詢 / 停止 OpenAI 相容 HTTP 服務（契約 B，預設 http://127.0.0.1:8892）
 ./serve.sh start
 ./serve.sh status
 ./serve.sh stop
 
-# 2. 真實 checkpoint parity gate（需 /mnt/x10/qwen4-35b-a3b/packed 與網路連線 HF HTTP Range）
+# 3. 真實 checkpoint parity gate（Gate 1 + Gate 2 + Gate 2b；需 /mnt/x10/qwen4-35b-a3b/packed 與網路連線 HF HTTP Range）
 $PY -m unittest -v test_parity_real_qwen4.py
 
-# 3. 獨立 40 層串流未量化 HF BF16 參考 logits gate（加上 --reuse-cache 可重用本地 11.7 MiB 快取）
+# 4. 獨立 40 層串流未量化 HF BF16 參考 logits gate（Gate 3，契約 A enable_mtp=False；加上 --reuse-cache 可重用本地 11.7 MiB 快取）
 $PY verify_bf16_ref_40l.py --reuse-cache
 
-# 4. 預設純 B=1 推論（不載入 MTP）
+# 5. 契約 A 預設純 B=1 推論（不載入 MTP）
 $PY run_qwen4.py --max-context 32768 --ple-cache-mb 2048 --bench
 
-# 5. 啟用內建 Hybrid MTP（K=2, grouped compact MoE, NVFP4 draft LM head）
+# 6. 啟用內建 Hybrid MTP（K=2, grouped compact MoE, NVFP4 draft LM head）
 $PY run_qwen4.py --max-context 32768 --ple-cache-mb 2048 --mtp --bench
 
-# 6. 256K 無損 FP16 KV + MTP 驗證
+# 7. 256K 無損 FP16 KV + MTP 驗證
 $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --mtp --max-tokens 128 \
   --prompt "Write a concise Python function is_prime(n: int) -> bool using 6k+-1 optimization."
 
-# 7. 256K 基準多路並發擴展（B=1, 2, 4, 8 × 256K 無損 FP16 KV）
+# 8. 256K 基準多路並發擴展（B=1, 2, 4, 8 × 256K 無損 FP16 KV）
 $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --bench-batch 1,2,4,8 --max-tokens 128
 ```
 
@@ -191,6 +206,6 @@ $PY run_qwen4.py --max-context 262144 --ple-cache-mb 2048 --bench-batch 1,2,4,8 
 - `test_model_qwen4.py`（1 項）：4 層完整模型 Prefill vs Decode vs `TC-64` parity 與 CUDA Graph 決定性驗證。
 - `test_mtp_qwen4.py`（3 項）：M2 / M2.5 kernel FP64 驗證、4 層 MTP vs `B=1` 逐 token 一致性與狀態回滾、QSA `T=640 > 512` 子分塊 parity。
 - `test_batch_multiway_qwen4.py`（7 項）：4 層異質長度 `B=4` 單槽預填充＋多路重疊 CUDA Graph 解碼＋非活躍槽隔離 vs `B=1` parity、`B=2/8` `generate_batch_greedy` 逐 token 一致性、`B=2 × 1M`（`1,048,576`）`u64` QSA 召回驗證、超長 prompt 不破壞活躍槽與 `B=2→B=1` 切換回歸、混合 `B=4 + MTP(K=2)` 動態切換、`B=1↔B=2↔B=4` 多路 Batched MTP + GPU Top-64 + Compact `B=2` 逐 token 一致性，以及 `PrefixCheckpointCache`（非 4 倍數對齊）＋ chunked prefill 交錯逐 token 一致性驗證。
-- `test_server_qwen4.py`（3 項）：`reasoning_effort` 正規化、控制 token ID 驅動的 `<think>` / `<tool_call>` / `stop` 串流解析器，以及 4 層合成實機 HTTP `/health`（含 `batch_mtp` / `prefix_cache` / `metrics`）、`/v1/models`、非串流與多輪 prefix cache hit、SSE `include_usage`、`/v1/completions` 與 4 路併發 Batched MTP 逐字一致驗證。
-- `test_parity_real_qwen4.py`（2 項）：真實 40 層 checkpoint Gate 1（HF BF16 HTTP Range 單層對照）與 Gate 2（40 層 248,320 詞表全路徑 logits / token 對照）。
+- `test_server_qwen4.py`（3 項）：`reasoning_effort` 正規化、控制 token ID 驅動的 `<think>` / `<tool_call>` / `stop` 串流解析器，以及 4 層合成實機 HTTP `/health`（含 `batch_mtp` / `prefix_cache` / `metrics`）、`/v1/models`、非串流與多輪 prefix cache hit 對冷執行逐字一致、chunked prefill 中斷取消後立即槽位重用＋快取命中一致、SSE `include_usage`、`/v1/completions` 與 4 路併發 Batched MTP 逐字一致驗證。
+- `test_parity_real_qwen4.py`（3 項）：真實 40 層 checkpoint **Gate 1**（HF BF16 HTTP Range 單層對照）、**Gate 2**（40 層 248,320 詞表核心路徑 logits / token 對照）與 **Gate 2b**（40 層多路 Batched MTP 動態槽位切換與回滾、Compact `B=2`、GPU Top-64 逐位取樣與 PrefixCheckpointCache 對 HF BF16／`pos > 2048` 狀態稽核）。
 - `verify_bf16_ref_40l.py`：獨立 40 層串流未量化 HF BF16 參考 logits gate（Gate 3，內建 `--reuse-cache` prompt 校驗與門檻非零退出碼）。

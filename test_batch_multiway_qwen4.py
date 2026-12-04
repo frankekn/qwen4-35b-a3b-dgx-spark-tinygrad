@@ -608,20 +608,85 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
       self.assertEqual(seqs[3], refs[3][:len(seqs[3])], "Compact B=2 decode mismatch on slot 3")
       self.assertTrue(model._compact_decode_runners[2][0].is_captured)
 
-      # Phase 8: GPU Top-64 speculative sampling vs full-logits speculative sampling exact identity
+      # Phase 8: GPU Top-64 speculative & compact-decode sampling vs full-logits sampling exact bit-identity
+      from model_qwen4 import _filtered_distribution, sample_from_topk
+
       model.reset(batch_size=4)
       for s in (0, 1):
         lg = model.prefill_slot(s, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
         model.seed_mtp_slot(s, int(np.argmax(lg)))
+
+      # Compact decode GPU Top-64 vs full-logits exact identity across 20 RNG seeds (both top_p<1 and top_p=1.0)
+      _, (tv_c, ti_c), lg_c = model.decode_slots_batch_step([0, 1], [5, 7], return_logits=True)
+      assert lg_c is not None
+      for top_p_val in (0.95, 1.0):
+        for seed_i in range(20):
+          for r in (0, 1):
+            t_gpu = sample_from_topk(
+              tv_c[r], ti_c[r], temperature=0.6, top_p=top_p_val, top_k=20, min_p=0.02, rng=np.random.default_rng(100 + seed_i),
+            )
+            t_ref = sample_logits(
+              lg_c[r], temperature=0.6, top_p=top_p_val, top_k=20, min_p=0.02, rng=np.random.default_rng(100 + seed_i),
+            )
+            self.assertEqual(
+              t_gpu, t_ref, f"Compact decode GPU Top-64 != full-logits at top_p={top_p_val} seed={seed_i} row={r}",
+            )
+
+      # Re-seed MTP on slots [0, 1] and verify speculative rejection sampling matches full-logits bit-for-bit
+      model.reset(batch_size=4)
+      for s in (0, 1):
+        lg = model.prefill_slot(s, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
+        model.seed_mtp_slot(s, int(np.argmax(lg)))
+      cfg_s = {
+        0: {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.01, "seed": 777},
+        1: {"temperature": 0.6, "top_p": 0.9, "top_k": 16, "min_p": 0.0, "seed": 888},
+      }
       p_topk = {
-        0: {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "rng": np.random.default_rng(777)},
-        1: {"temperature": 0.6, "top_p": 0.9, "top_k": 16, "rng": np.random.default_rng(888)},
+        s: {
+          "temperature": c["temperature"], "top_p": c["top_p"], "top_k": c["top_k"], "min_p": c["min_p"],
+          "rng": np.random.default_rng(c["seed"]),
+        }
+        for s, c in cfg_s.items()
       }
       em_topk, acc_topk, _ = model.mtp_decode_batch_step([0, 1], params_by_slot=p_topk)
-      # Repeat with top_k=65 (forces full-logits fallback) and top_k=20 via same logits? Check deterministic reproducibility & valid bounds
-      for s in (0, 1):
-        self.assertEqual(len(em_topk[s]), acc_topk[s] + 1)
-        self.assertTrue(all(0 <= t < model.cfg.vocab_size for t in em_topk[s]))
+      runner2 = model._batch_mtp_runners[2][0]
+      cand_last = runner2._h_cand.copy()
+      v_lgs_full = runner2.read_vlogits()
+      for r, s in enumerate((0, 1)):
+        c = cfg_s[s]
+        rng_ref = np.random.default_rng(c["seed"])
+        n_acc_ref = 0
+        em_ref: list[int] = []
+        rejected = False
+        for k in range(model.mtp_k):
+          d_id = int(cand_last[r, k + 1])
+          idx_k, probs_k = _filtered_distribution(
+            v_lgs_full[r, k], temperature=c["temperature"], top_p=c["top_p"], top_k=c["top_k"], min_p=c["min_p"],
+          )
+          pos_arr = np.flatnonzero(idx_k == d_id)
+          p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+          if float(rng_ref.random()) < p_d:
+            em_ref.append(d_id)
+            n_acc_ref += 1
+          else:
+            if pos_arr.size > 0:
+              probs_k = probs_k.copy()
+              probs_k[pos_arr[0]] = 0.0
+              s_rem = float(np.sum(probs_k))
+              if s_rem > 1e-12:
+                probs_k /= s_rem
+              else:
+                probs_k[pos_arr[0]] = 1.0
+            em_ref.append(int(idx_k[int(rng_ref.choice(idx_k.size, p=probs_k))]))
+            rejected = True
+            break
+        if not rejected:
+          em_ref.append(sample_logits(
+            v_lgs_full[r, model.mtp_k], temperature=c["temperature"], top_p=c["top_p"], top_k=c["top_k"],
+            min_p=c["min_p"], rng=rng_ref,
+          ))
+        self.assertEqual(acc_topk[s], n_acc_ref, f"MTP Top-64 n_acc mismatch on slot {s}")
+        self.assertEqual(em_topk[s], em_ref, f"MTP Top-64 emitted mismatch on slot {s}")
       self.assertEqual(count_resident_pages(ple_bin), 0)
     finally:
       model.close()

@@ -10,6 +10,12 @@ Gate 2 (Full 40-layer 248,320-vocab logits parity on real prompts):
   - 40L B=1 CUDA Graph vs 40L B=1 Eager
   - 40L Prefill Graph (chunk=1024) vs 40L B=1 Decode
   - 40L B=1 Decode vs 40L MTP(K=2, grouped) Verify (logits + greedy token parity)
+
+Gate 2b (Full 40-layer multi-way Batched MTP, Compact B=2, GPU Top-64, and Prefix Checkpoint Cache parity):
+  - 40L Batched MTP(K=2) non-contiguous slot transitions ([0]->[0,2]->[0,1,2,3]->[1,2,3]->[1,3]->[3]) full logits + rollback vs B=1
+  - 40L Compact B=2 Decode (batch_meta, slots [1,3]) full logits vs B=1
+  - 40L GPU Top-64 sampling vs full-logits sampling exact bit-identity (248,320 vocab)
+  - 40L PrefixCheckpointCache restore + suffix vs independent 40L HF BF16 reference (.test_scratch/bf16_ref_40l.npz) & long pos > 2048
 """
 
 from __future__ import annotations
@@ -23,7 +29,14 @@ from tinygrad import Tensor, dtypes
 
 from checkpoint import QWEN4_35B_A3B, Shard, fetch_json
 from cuda_kernels_qwen4 import cuda_bf16_linear
-from model_qwen4 import Qwen4TinygradModel, load_qwen4_packed
+from model_qwen4 import (
+  PrefixCheckpointCache,
+  Qwen4TinygradModel,
+  _filtered_distribution,
+  load_qwen4_packed,
+  sample_from_topk,
+  sample_logits,
+)
 from ple_nvme import batch_row_ids, count_resident_pages
 from tokenizer_qwen4 import load_qwen4_tokenizer
 
@@ -613,6 +626,403 @@ class TestParityRealQwen4(unittest.TestCase):
     assert m.ple_meta is not None
     ple_path = PACKED_DIR / m.ple_meta["bin_file"]
     self.assertEqual(count_resident_pages(ple_path), 0, "PLE file leaked into OS page cache")
+
+  def test_03_gate2b_40l_batched_mtp_compact_and_prefix_cache_parity(self) -> None:
+    """Gate 2b: 40L Batched MTP transitions, Compact B=2, GPU Top-64 exact identity, and PrefixCache vs HF BF16."""
+    m = self.model
+    assert m.ple_meta is not None
+    ple_path = PACKED_DIR / m.ple_meta["bin_file"]
+
+    def _kl_f64(ref_l: np.ndarray, test_l: np.ndarray) -> float:
+      r = ref_l.astype(np.float64).reshape(-1)
+      t = test_l.astype(np.float64).reshape(-1)
+      r -= np.max(r)
+      t -= np.max(t)
+      pr = np.exp(r)
+      pr /= np.sum(pr)
+      log_pr = r - np.log(np.sum(np.exp(r)))
+      log_pt = t - np.log(np.sum(np.exp(t)))
+      return float(np.sum(pr * (log_pr - log_pt)))
+
+    def _b1_replay_logits(prompt: list[int], gen_prefix: list[int]) -> np.ndarray:
+      """Replay `prompt` via prefill_slot + `gen_prefix` via B=1 decode_slot_step and return final logits."""
+      m.reset(1)
+      lg = m.prefill_slot(0, prompt, reset_slot=True, sync_mtp=False).numpy()[0].copy()
+      for tk in gen_prefix:
+        _, lg_s = m.decode_slot_step(0, int(tk), return_logits=True)
+        assert lg_s is not None
+        lg = lg_s.copy()
+      return lg
+
+    prompts_txt = [
+      "What is 17 * 23? Answer with the number and one short sentence.",
+      "Write a concise Python function `is_prime(n: int) -> bool` using 6k+-1 optimization.",
+      "Summarize the key differences between Raft and Multi-Paxos consensus in two bullet points.",
+      "What causes TCP incast collapse in datacenter storage networks?",
+    ]
+    prompts = [
+      self.tok.render_messages([{"role": "user", "content": p}], add_generation_prompt=True, reasoning_effort="off")
+      for p in prompts_txt
+    ]
+
+    # ==========================================================================
+    # 1. 40L Batched MTP(K=2) non-contiguous slot transitions + rollback logits parity vs B=1
+    # ==========================================================================
+    # First collect standalone B=1 MTP reference sequences & step-by-step verify logits for all 4 prompts
+    alone_seqs: dict[int, list[int]] = {}
+    alone_steps: dict[int, list[tuple[list[int], np.ndarray]]] = {s: [] for s in range(4)}
+    for s in range(4):
+      m.reset(batch_size=4)
+      lg_a = m.prefill_slot(0, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
+      ft_a = int(np.argmax(lg_a))
+      m.seed_mtp_slot(0, ft_a)
+      seq_a = [ft_a]
+      for _ in range(10):
+        pre_a = list(seq_a)
+        em_a, _, _ = m.mtp_decode_batch_step([0])
+        vl_a = m._batch_mtp_runners[1][0].read_vlogits()[0, 0].copy()
+        alone_steps[s].append((pre_a, vl_a))
+        seq_a.extend(em_a[0])
+      alone_seqs[s] = seq_a
+
+    m.reset(batch_size=4)
+    seqs: dict[int, list[int]] = {}
+    step_idx = {s: 0 for s in range(4)}
+    phase_snapshots: list[tuple[str, int, int, list[int], np.ndarray]] = []
+
+    def _admit_mtp(slot: int) -> None:
+      lg = m.prefill_slot(slot, prompts[slot], reset_slot=True, sync_mtp=True).numpy()[0]
+      ft = int(np.argmax(lg))
+      seqs[slot] = [ft]
+      m.seed_mtp_slot(slot, ft)
+
+    def _run_phase(tag: str, active_sids: list[int], n_steps: int) -> None:
+      b_eff = 1 if len(active_sids) == 1 else (2 if len(active_sids) == 2 else 4)
+      for st in range(n_steps):
+        pre_gen = {s: (step_idx[s], list(seqs[s])) for s in active_sids}
+        em, acc, _ = m.mtp_decode_batch_step(active_sids)
+        for s in active_sids:
+          seqs[s].extend(em[s])
+          step_idx[s] += 1
+        if st == n_steps - 1:
+          vl = m._batch_mtp_runners[b_eff][0].read_vlogits()
+          for r, s in enumerate(active_sids):
+            phase_snapshots.append((tag, s, pre_gen[s][0], pre_gen[s][1], vl[r, 0].copy()))
+
+    _admit_mtp(0)
+    _run_phase("P1_B1_[0]", [0], 3)
+    _admit_mtp(2)
+    _run_phase("P2_B2_[0,2]", [0, 2], 3)
+    _admit_mtp(1)
+    _admit_mtp(3)
+    _run_phase("P3_B4_[0,1,2,3]", [0, 1, 2, 3], 3)
+    _run_phase("P4_B3_[1,2,3]", [1, 2, 3], 2)
+    _run_phase("P5_B2_[1,3]", [1, 3], 2)
+    _run_phase("P6_B1_[3]", [3], 2)
+
+    for b_eff in (1, 2, 4):
+      self.assertTrue(m._batch_mtp_runners[b_eff][0].is_captured, f"40L Batched MTP B={b_eff} graph not captured")
+
+    # Sync all 4 slots out of MTP rollback slots -> capture post-rollback B=1 decode logits
+    post_rb_snapshots: list[tuple[int, list[int], np.ndarray]] = []
+    for s in range(4):
+      m.sync_state_slot_to_base(s)
+      _, lg_rb = m.decode_slot_step(s, seqs[s][-1], return_logits=True)
+      assert lg_rb is not None
+      post_rb_snapshots.append((s, list(seqs[s]), lg_rb.copy()))
+
+    # 1a. Exact token parity across ALL 4 slots vs standalone B=1 MTP (zero cross-slot interference)
+    total_toks_checked = 0
+    for s in range(4):
+      k_cmp = min(len(seqs[s]), len(alone_seqs[s]))
+      self.assertEqual(seqs[s][:k_cmp], alone_seqs[s][:k_cmp], f"[Gate 2b] slot {s} tokens diverged from standalone B=1 MTP")
+      total_toks_checked += k_cmp
+
+    # 1b. Every transition snapshot vs standalone B=1 MTP (aligned steps) AND independent B=1 GEMV replay
+    min_iso_cos = 1.0
+    iso_checked = 0
+    min_bmtp_cos = 1.0
+    bmtp_top1_hits = 0
+    for tag, s, st_i, gen_pref, vl_s in phase_snapshots:
+      ref_lg = _b1_replay_logits(prompts[s], gen_pref)
+      c_b1 = _cos(vl_s, ref_lg)
+      min_bmtp_cos = min(min_bmtp_cos, c_b1)
+      t1 = int(np.argmax(vl_s)) == int(np.argmax(ref_lg))
+      bmtp_top1_hits += int(t1)
+      self.assertTrue(t1, f"[Gate 2b] {tag} slot {s} top1 mismatch vs B=1 GEMV")
+      self.assertGreaterEqual(c_b1, 0.990, f"[Gate 2b] {tag} slot {s} logits cos={c_b1:.6f} vs B=1 GEMV")
+      al_pref, al_vl = alone_steps[s][st_i]
+      if gen_pref == al_pref:
+        c_iso = _cos(vl_s, al_vl)
+        min_iso_cos = min(min_iso_cos, c_iso)
+        iso_checked += 1
+        self.assertGreaterEqual(c_iso, 0.998, f"[Gate 2b] {tag} slot {s} vs standalone B=1 MTP cos={c_iso:.6f}")
+        self.assertEqual(int(np.argmax(vl_s)), int(np.argmax(al_vl)))
+
+    min_rb_cos = 1.0
+    rb_top1_hits = 0
+    for s, gen_pref, lg_rb in post_rb_snapshots:
+      ref_lg = _b1_replay_logits(prompts[s], gen_pref)
+      c = _cos(lg_rb, ref_lg)
+      min_rb_cos = min(min_rb_cos, c)
+      t1 = int(np.argmax(lg_rb)) == int(np.argmax(ref_lg))
+      rb_top1_hits += int(t1)
+      self.assertTrue(t1, f"[Gate 2b] post-rollback slot {s} top1 mismatch vs B=1 GEMV")
+      self.assertGreaterEqual(c, 0.995, f"[Gate 2b] post-rollback slot {s} logits cos={c:.6f}")
+
+    print(
+      f"\n[Gate 2b] 40L Batched MTP non-contiguous transitions ({len(phase_snapshots)} checks across B=1/2/3/4): "
+      f"tokens_vs_alone_MTP={total_toks_checked}/{total_toks_checked} EXACT | "
+      f"iso_cos_vs_alone_MTP({iso_checked})>={min_iso_cos:.6f} | "
+      f"vs_B1_GEMV min_cos={min_bmtp_cos:.6f} top1={bmtp_top1_hits}/{len(phase_snapshots)} | "
+      f"post-rollback (4 slots): min_cos={min_rb_cos:.6f} top1={rb_top1_hits}/4",
+      flush=True,
+    )
+
+    # ==========================================================================
+    # 2. 40L Compact B=2 Decode (batch_meta, slots [1,3]) + GPU Top-64 exact identity
+    # ==========================================================================
+    m.reset(batch_size=4)
+    c_seqs: dict[int, list[int]] = {}
+    for s in (1, 3):
+      lg = m.prefill_slot(s, prompts[s], reset_slot=True, sync_mtp=False).numpy()[0]
+      c_seqs[s] = [int(np.argmax(lg))]
+    for _ in range(4):
+      nt, (tv_c, ti_c), lg_c = m.decode_slots_batch_step([1, 3], [c_seqs[1][-1], c_seqs[3][-1]], return_logits=True)
+      c_seqs[1].append(nt[0])
+      c_seqs[3].append(nt[1])
+    assert lg_c is not None
+    self.assertTrue(m._compact_decode_runners[2][0].is_captured)
+
+    # Verify GPU Top-64 sampling == full-logits sampling across 20 seeds (both top_p=0.95 and top_p=1.0) on 248,320 vocab
+    for top_p_val in (0.95, 1.0):
+      for seed_i in range(20):
+        for r in (0, 1):
+          t_gpu = sample_from_topk(
+            tv_c[r], ti_c[r], temperature=0.6, top_p=top_p_val, top_k=20, min_p=0.01, rng=np.random.default_rng(500 + seed_i),
+          )
+          t_ref = sample_logits(
+            lg_c[r], temperature=0.6, top_p=top_p_val, top_k=20, min_p=0.01, rng=np.random.default_rng(500 + seed_i),
+          )
+          self.assertEqual(
+            t_gpu, t_ref, f"[Gate 2b] 40L Compact decode Top-64 != full-logits (top_p={top_p_val} seed={seed_i} row={r})",
+          )
+
+    # Verify Compact B=2 final-step logits against independent B=1 replay
+    c2_cos_list = []
+    c2_top1_list = []
+    for r, s in enumerate((1, 3)):
+      ref_lg = _b1_replay_logits(prompts[s], c_seqs[s][:-1])
+      c = _cos(lg_c[r], ref_lg)
+      c2_cos_list.append(c)
+      c2_top1_list.append(int(np.argmax(lg_c[r])) == int(np.argmax(ref_lg)))
+      self.assertGreaterEqual(c, 0.9998, f"[Gate 2b] Compact B=2 slot {s} cos={c:.6f}")
+
+    # Verify 40L Batched MTP GPU Top-64 speculative rejection sampling == full-logits bit-for-bit
+    m.reset(batch_size=4)
+    for s in (0, 2):
+      lg = m.prefill_slot(s, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
+      m.seed_mtp_slot(s, int(np.argmax(lg)))
+    mtp_cfg = {
+      0: {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.01, "seed": 2026},
+      2: {"temperature": 0.7, "top_p": 0.90, "top_k": 16, "min_p": 0.0, "seed": 2027},
+    }
+    p_bmtp = {
+      s: {
+        "temperature": c["temperature"], "top_p": c["top_p"], "top_k": c["top_k"], "min_p": c["min_p"],
+        "rng": np.random.default_rng(c["seed"]),
+      }
+      for s, c in mtp_cfg.items()
+    }
+    em_gpu, acc_gpu, _ = m.mtp_decode_batch_step([0, 2], params_by_slot=p_bmtp)
+    r2_mtp = m._batch_mtp_runners[2][0]
+    cand_40l = r2_mtp._h_cand.copy()
+    vl_40l = r2_mtp.read_vlogits()
+    for r, s in enumerate((0, 2)):
+      c = mtp_cfg[s]
+      rng_ref = np.random.default_rng(c["seed"])
+      n_acc_ref = 0
+      em_ref: list[int] = []
+      rejected = False
+      for k in range(m.mtp_k):
+        d_id = int(cand_40l[r, k + 1])
+        idx_k, probs_k = _filtered_distribution(
+          vl_40l[r, k], temperature=c["temperature"], top_p=c["top_p"], top_k=c["top_k"], min_p=c["min_p"],
+        )
+        pos_arr = np.flatnonzero(idx_k == d_id)
+        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+        if float(rng_ref.random()) < p_d:
+          em_ref.append(d_id)
+          n_acc_ref += 1
+        else:
+          if pos_arr.size > 0:
+            probs_k = probs_k.copy()
+            probs_k[pos_arr[0]] = 0.0
+            s_rem = float(np.sum(probs_k))
+            if s_rem > 1e-12:
+              probs_k /= s_rem
+            else:
+              probs_k[pos_arr[0]] = 1.0
+          em_ref.append(int(idx_k[int(rng_ref.choice(idx_k.size, p=probs_k))]))
+          rejected = True
+          break
+      if not rejected:
+        em_ref.append(sample_logits(
+          vl_40l[r, m.mtp_k], temperature=c["temperature"], top_p=c["top_p"], top_k=c["top_k"],
+          min_p=c["min_p"], rng=rng_ref,
+        ))
+      self.assertEqual(acc_gpu[s], n_acc_ref, f"[Gate 2b] 40L MTP Top-64 n_acc mismatch on slot {s}")
+      self.assertEqual(em_gpu[s], em_ref, f"[Gate 2b] 40L MTP Top-64 emitted mismatch on slot {s}")
+    print(
+      f"[Gate 2b] 40L Compact B=2 [1,3]: cos=({c2_cos_list[0]:.6f}, {c2_cos_list[1]:.6f}) top1={c2_top1_list} | "
+      f"GPU Top-64 vs full-logits: 80/80 compact (top_p=0.95 & 1.0) + 2/2 MTP speculative EXACT MATCH",
+      flush=True,
+    )
+
+    # ==========================================================================
+    # 3. 40L PrefixCheckpointCache end-to-end vs independent 40L HF BF16 ref + pos > 2048
+    # ==========================================================================
+    ref_npz_path = Path(".test_scratch/bf16_ref_40l.npz")
+    self.assertTrue(ref_npz_path.is_file(), f"Missing 40L HF BF16 cache at {ref_npz_path}")
+    with np.load(ref_npz_path, allow_pickle=False) as ref_data:
+      ref_ids = [int(x) for x in ref_data["tokens"].tolist()]
+      ref_last_logits = ref_data["bf16_logits"][-1].astype(np.float32).copy()
+
+    split_pos = 7  # 7 % 4 == 3 (non-4-aligned: exercises idx_k_ring tail and mtp_idx_k_ring tail)
+    cache = PrefixCheckpointCache(max_checkpoints=4, max_bytes=2 * 1024**3)
+    m.reset(batch_size=4)
+    # Cold full prefill for exact-restore check
+    lg_cold_pf = m.prefill_slot(0, ref_ids, reset_slot=True, sync_mtp=True).numpy()[0].copy()
+    ckpt_full = m.capture_slot_checkpoint(0)
+    # Cold B=1 decode reference for split_pos + suffix check
+    m.reset(batch_size=4)
+    m.prefill_slot(1, ref_ids[:split_pos], reset_slot=True, sync_mtp=True)
+    ckpt_split = m.capture_slot_checkpoint(1)
+    cache.put(ckpt_split)
+    for tk in ref_ids[split_pos:-1]:
+      m.decode_slot_step(1, tk, return_logits=False)
+    _, lg_cold_dec = m.decode_slot_step(1, ref_ids[-1], return_logits=True)
+    assert lg_cold_dec is not None
+
+    # Restore split checkpoint onto slot 2 -> suffix prefill (with MTP bridge)
+    hit = cache.match(ref_ids, min_prefix=4, require_mtp=True)
+    self.assertIsNotNone(hit)
+    assert hit is not None
+    suffix_ref = ref_ids[split_pos:]
+    m.restore_slot_checkpoint(2, hit, next_token=suffix_ref[0], sync_mtp=True)
+    lg_rest_pf = m.prefill_slot(2, suffix_ref, reset_slot=False, sync_mtp=True).numpy()[0].copy()
+
+    # Restore split checkpoint onto slot 3 -> token-by-token decode
+    m.restore_slot_checkpoint(3, hit, next_token=None, sync_mtp=False)
+    for tk in suffix_ref[:-1]:
+      m.decode_slot_step(3, tk, return_logits=False)
+    _, lg_rest_dec = m.decode_slot_step(3, suffix_ref[-1], return_logits=True)
+    assert lg_rest_dec is not None
+
+    # Exact 100% restore onto slot 3
+    lg_exact_t = m.restore_slot_checkpoint(3, ckpt_full, next_token=None, sync_mtp=True)
+    assert lg_exact_t is not None
+    lg_exact = lg_exact_t.numpy()[0].copy()
+
+    cos_rest_pf_hf = _cos(lg_rest_pf, ref_last_logits)
+    kl_rest_pf_hf = _kl_f64(ref_last_logits, lg_rest_pf)
+    cos_rest_dec_hf = _cos(lg_rest_dec, ref_last_logits)
+    kl_rest_dec_hf = _kl_f64(ref_last_logits, lg_rest_dec)
+    cos_rest_dec_cold = _cos(lg_rest_dec, lg_cold_dec)
+    ma_rest_dec_cold = float(np.max(np.abs(lg_rest_dec - lg_cold_dec)))
+    ma_exact = float(np.max(np.abs(lg_exact - lg_cold_pf)))
+    t1_ref = int(np.argmax(ref_last_logits))
+    print(
+      f"[Gate 2b] 40L PrefixCache vs HF BF16 (split={split_pos}/11 mod4=3): "
+      f"rest_pf cos={cos_rest_pf_hf:.6f} KL={kl_rest_pf_hf:.4f} top1={int(np.argmax(lg_rest_pf))==t1_ref} | "
+      f"rest_dec cos={cos_rest_dec_hf:.6f} KL={kl_rest_dec_hf:.4f} top1={int(np.argmax(lg_rest_dec))==t1_ref} | "
+      f"rest_dec vs cold_dec: cos={cos_rest_dec_cold:.8f} max_abs={ma_rest_dec_cold:.3e} | "
+      f"exact_restore max_abs={ma_exact:.3e}",
+      flush=True,
+    )
+    self.assertGreaterEqual(cos_rest_pf_hf, 0.985)
+    self.assertLessEqual(kl_rest_pf_hf, 0.05)
+    self.assertEqual(int(np.argmax(lg_rest_pf)), t1_ref)
+    self.assertGreaterEqual(cos_rest_dec_hf, 0.985)
+    self.assertLessEqual(kl_rest_dec_hf, 0.05)
+    self.assertEqual(int(np.argmax(lg_rest_dec)), t1_ref)
+    self.assertGreaterEqual(cos_rest_dec_cold, 0.999999)
+    self.assertLessEqual(ma_rest_dec_cold, 1e-4)
+    self.assertEqual(ma_exact, 0.0)
+
+    # Long non-repeated prompt (pos > 2048 -> QSA compressed indexer active!) bit-exact state + MTP continuation
+    long_lines = [
+      f"Record {i:04d}: module_{i%37} checked invariant_v{(i*7)%97} with checksum {(i*131+17)%9973}."
+      for i in range(135)
+    ]
+    p_long = self.tok.render_messages(
+      [{"role": "user", "content": "\n".join(long_lines)}], add_generation_prompt=True, reasoning_effort="off",
+    )
+    # Trim/pad to a non-4-aligned length > 2060
+    if len(p_long) % 4 == 0:
+      p_long = p_long[:-1]
+    self.assertGreater(len(p_long), 2060)
+    self.assertNotEqual(len(p_long) % 4, 0)
+    m.reset(batch_size=4)
+    lg_l0 = m.prefill_slot(0, p_long, reset_slot=True, sync_mtp=True).numpy()[0].copy()
+    ckpt_long = m.capture_slot_checkpoint(0)
+    lg_l2_t = m.restore_slot_checkpoint(2, ckpt_long, next_token=None, sync_mtp=True)
+    assert lg_l2_t is not None
+    lg_l2 = lg_l2_t.numpy()[0].copy()
+    self.assertEqual(float(np.max(np.abs(lg_l0 - lg_l2))), 0.0)
+
+    # Bit-exact GPU tensor audit across all state caches for slot 0 vs restored slot 2
+    pos_l = len(p_long)
+    cr = m.cfg.indexer_compress_ratio
+    for st_dict in (m.gdn_conv_states, m.gdn_rec_states, m.ple_conv_states):
+      for st in st_dict.values():
+        arr = st.numpy()
+        self.assertEqual(float(np.max(np.abs(arr[0] - arr[2]))), 0.0)
+    for st_dict in (m.kv_k_caches, m.kv_v_caches):
+      for st in st_dict.values():
+        arr = st.numpy()
+        self.assertEqual(float(np.max(np.abs(arr[0, :, :pos_l].astype(np.float32) - arr[2, :, :pos_l].astype(np.float32)))), 0.0)
+    for st in m.idx_k_blk_caches.values():
+      arr = st.numpy()
+      nb = pos_l // cr
+      self.assertEqual(float(np.max(np.abs(arr[0, :nb].astype(np.float32) - arr[2, :nb].astype(np.float32)))), 0.0)
+    for st in m.idx_k_rings.values():
+      arr = st.numpy()
+      rs = arr.shape[1]
+      tail = pos_l % cr
+      r0 = (pos_l - tail) % rs
+      self.assertEqual(float(np.max(np.abs(arr[0, r0:r0 + tail].astype(np.float32) - arr[2, r0:r0 + tail].astype(np.float32)))), 0.0)
+    assert m.mtp_kv_k is not None and m.mtp_kv_v is not None and m.mtp_idx_k_blk is not None and m.mtp_idx_k_ring is not None
+    mpos = pos_l - 1
+    for st in (m.mtp_kv_k, m.mtp_kv_v):
+      arr = st.numpy()
+      self.assertEqual(float(np.max(np.abs(arr[0, :, :mpos].astype(np.float32) - arr[2, :, :mpos].astype(np.float32)))), 0.0)
+    mblk_arr = m.mtp_idx_k_blk.numpy()
+    mnb = mpos // cr
+    self.assertEqual(float(np.max(np.abs(mblk_arr[0, :mnb].astype(np.float32) - mblk_arr[2, :mnb].astype(np.float32)))), 0.0)
+    mring_arr = m.mtp_idx_k_ring.numpy()
+    mtail = mpos % cr
+    if mtail > 0:
+      mr0 = (mpos - mtail) % mring_arr.shape[1]
+      self.assertEqual(float(np.max(np.abs(mring_arr[0, mr0:mr0 + mtail].astype(np.float32) - mring_arr[2, mr0:mr0 + mtail].astype(np.float32)))), 0.0)
+
+    ft_l = int(np.argmax(lg_l0))
+    m.seed_mtp_slot(0, ft_l)
+    m.seed_mtp_slot(2, ft_l)
+    seq_l0 = [ft_l]
+    seq_l2 = [ft_l]
+    for _ in range(4):
+      em_l, _, _ = m.mtp_decode_batch_step([0, 2])
+      seq_l0.extend(em_l[0])
+      seq_l2.extend(em_l[2])
+    print(
+      f"[Gate 2b] 40L PrefixCache long (pos={pos_l} > 2048, mod4={pos_l%4}): "
+      f"GPU state max_abs=0.0 | MTP continuation match={seq_l0 == seq_l2} ({len(seq_l0)} toks)",
+      flush=True,
+    )
+    self.assertEqual(seq_l0, seq_l2)
+    self.assertEqual(count_resident_pages(ple_path), 0, "PLE file leaked into OS page cache")
+    m.reset(1)
 
 
 if __name__ == "__main__":

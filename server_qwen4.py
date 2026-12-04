@@ -416,11 +416,11 @@ class Qwen4ServerEngine:
   def graphs_captured(self) -> dict[str, typing.Any]:
     compact_map = {
       str(b): bool(entry[0].is_captured)
-      for b, entry in sorted(self.model._compact_decode_runners.items())
+      for b, entry in sorted(list(self.model._compact_decode_runners.items()))
     }
     bmtp_map = {
       str(b): bool(entry[0].is_captured)
-      for b, entry in sorted(self.model._batch_mtp_runners.items())
+      for b, entry in sorted(list(self.model._batch_mtp_runners.items()))
     }
     return {
       "prefill": bool(self.model._prefill_runner is not None and self.model._prefill_runner.is_captured),

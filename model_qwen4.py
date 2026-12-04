@@ -155,8 +155,17 @@ def _filtered_distribution(
   v = x.size
   inv_t = 1.0 / float(temperature)
   if top_k > 0 and top_k < v:
-    idx = np.argpartition(x, -top_k)[-top_k:].astype(np.int64)
-    sub = x[idx].astype(np.float64) * inv_t
+    x_sel = np.where(np.isnan(x), -np.inf, x) if np.isnan(x).any() else x
+    kth_val = float(np.partition(x_sel, -top_k)[-top_k])
+    gt_idx = np.flatnonzero(x_sel > kth_val)
+    if gt_idx.size < top_k:
+      eq_idx = np.flatnonzero(x_sel == kth_val)[:(top_k - gt_idx.size)]
+      idx = np.concatenate([gt_idx, eq_idx]).astype(np.int64)
+    else:
+      idx = gt_idx[:top_k].astype(np.int64)
+    order_k = np.lexsort((idx, -x_sel[idx]))
+    idx = idx[order_k]
+    sub = x_sel[idx].astype(np.float64) * inv_t
   else:
     idx = np.arange(v, dtype=np.int64)
     sub = x.astype(np.float64) * inv_t
@@ -176,7 +185,7 @@ def _filtered_distribution(
       probs /= float(np.sum(probs))
 
   if 0.0 < top_p < 1.0 and probs.size > 1:
-    order = np.argsort(probs)[::-1]
+    order = np.lexsort((idx, -probs))
     cs = np.cumsum(probs[order])
     cut = int(np.searchsorted(cs, float(top_p))) + 1
     keep = order[:max(1, min(cut, order.size))]

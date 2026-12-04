@@ -269,11 +269,27 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         self.assertEqual(txt_c, single_refs[p], f"Concurrent B=4 HTTP mismatch for prompt={p!r}")
         self.assertGreater(mtp_s, 0, f"Concurrent request {p!r} should use Batched MTP (mtp_steps={mtp_s})")
 
-      # 6. Multi-turn Prefix Checkpoint Cache hit check
+      # 6. Multi-turn Prefix Checkpoint Cache hit + exact cold parity + mid-chunked-prefill cancel reuse
       turn1_msgs = [
         {"role": "system", "content": "Helper"},
         {"role": "user", "content": "check code"},
       ]
+      turn2_msgs = turn1_msgs + [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "next"},
+      ]
+      # First get uncached cold reference for turn2 (cache doesn't contain turn1 yet)
+      engine.prefix_cache.clear()
+      st_t2_cold, r_t2_cold = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-test",
+        "messages": turn2_msgs,
+        "max_tokens": 6,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_t2_cold, 200)
+      self.assertEqual(int(r_t2_cold["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      engine.prefix_cache.clear()
+
       st_t1, r_t1 = _http_json(port, "POST", "/v1/chat/completions", {
         "model": "qwen4-synth-test",
         "messages": turn1_msgs,
@@ -281,10 +297,6 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         "temperature": 0.0,
       })
       self.assertEqual(st_t1, 200)
-      turn2_msgs = turn1_msgs + [
-        {"role": "assistant", "content": "ok"},
-        {"role": "user", "content": "next"},
-      ]
       st_t2, r_t2 = _http_json(port, "POST", "/v1/chat/completions", {
         "model": "qwen4-synth-test",
         "messages": turn2_msgs,
@@ -294,6 +306,63 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertEqual(st_t2, 200)
       cached_t2 = int(r_t2["usage"]["prompt_tokens_details"]["cached_tokens"])
       self.assertGreater(cached_t2, 0, f"Expected multi-turn prefix cache hit, got cached_tokens={cached_t2}")
+      self.assertEqual(
+        r_t2["choices"][0]["message"]["content"],
+        r_t2_cold["choices"][0]["message"]["content"],
+        "Multi-turn prefix cache hit output diverged from cold uncached reference",
+      )
+
+      # Mid-chunked-prefill cancel while another request decodes -> immediate slot reuse + prefix cache hit still exact
+      cancel_ev = threading.Event()
+      long_cancel_ids = list(range(10, 120))  # > prefill_chunk_size=64 -> spans 2 chunks
+      slow_ev = threading.Event()
+      slow_req = engine.submit(
+        engine.tok.render_messages(turn1_msgs, add_generation_prompt=True, reasoning_effort="off"),
+        max_tokens=16, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=None,
+        cancel_ev=slow_ev, req_id="keep-active", expect_think=False,
+      )
+      # Wait until slow_req emits first token (so it is actively decoding), then submit & cancel long_cancel_ids
+      first_ev = slow_req.out_q.get(timeout=10.0)
+      self.assertEqual(first_ev[0], "token")
+      c_req = engine.submit(
+        long_cancel_ids, max_tokens=4, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=None,
+        cancel_ev=cancel_ev, req_id="cancel-mid-pf", expect_think=False,
+      )
+      t_wait0 = time.perf_counter()
+      while engine._prefilling_req is not c_req and (time.perf_counter() - t_wait0) < 5.0:
+        time.sleep(0.002)
+      self.assertIs(engine._prefilling_req, c_req, "Expected cancel-mid-pf to enter interleaved chunked prefill")
+      cancel_ev.set()
+      c_done = None
+      for _ in range(32):
+        et, ev = c_req.out_q.get(timeout=10.0)
+        if et == "done":
+          c_done = ev
+          break
+      self.assertIsNotNone(c_done)
+      assert c_done is not None
+      self.assertEqual(c_done["finish_reason"], "cancelled")
+      slow_ev.set()
+      for _ in range(32):
+        et, _ = slow_req.out_q.get(timeout=10.0)
+        if et == "done":
+          break
+      # Immediately follow with a Turn 2 prefix-cache-hit HTTP request -> must match cold output exactly
+      st_after_c, r_after_c = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-test",
+        "messages": turn2_msgs,
+        "max_tokens": 6,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_after_c, 200)
+      self.assertGreater(int(r_after_c["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      self.assertEqual(
+        r_after_c["choices"][0]["message"]["content"],
+        r_t2_cold["choices"][0]["message"]["content"],
+        "Post-cancel slot reuse + prefix cache hit diverged from cold reference",
+      )
 
       st_h2, health2 = _http_json(port, "GET", "/health")
       self.assertEqual(st_h2, 200)

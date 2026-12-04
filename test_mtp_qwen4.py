@@ -337,12 +337,12 @@ class TestMTPQwen4(unittest.TestCase):
         flush=True,
       )
       self.assertEqual(res_mtp["tokens"], res_b1["tokens"], "MTP greedy tokens must match B=1 exactly")
-      self.assertIsNotNone(m_mtp._mtp_runner)
-      assert m_mtp._mtp_runner is not None
-      self.assertTrue(m_mtp._mtp_runner.is_captured)
-      self.assertGreater(m_mtp._mtp_runner.num_nodes_draft, 10)
-      self.assertGreater(m_mtp._mtp_runner.num_nodes_vpre, 10)
-      self.assertGreater(m_mtp._mtp_runner.num_nodes_vpost, 20)
+      self.assertIn(1, m_mtp._batch_mtp_runners)
+      m_runner = m_mtp._batch_mtp_runners[1][0]
+      self.assertTrue(m_runner.is_captured)
+      self.assertGreater(m_runner.num_nodes_draft, 10)
+      self.assertGreater(m_runner.num_nodes_vpre, 10)
+      self.assertGreater(m_runner.num_nodes_vpost, 20)
 
       # Second prompt after reset (tests clean state reset & reuse of all 3 captured graphs)
       prompt2 = [77, 99, 145, 256, 333, 444, 555]

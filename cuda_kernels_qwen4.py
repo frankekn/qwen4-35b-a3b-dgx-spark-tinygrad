@@ -3918,15 +3918,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   __shared__ unsigned int sh_prefix;
   __shared__ int sh_rem;
   __shared__ int sh_exact;
-  __shared__ unsigned int sh_gt_cnt;
-  __shared__ unsigned int sh_eq_cnt;
 
   if (tid == 0) {{
     sh_prefix = 0u;
     sh_rem = k_pick;
     sh_exact = 0;
-    sh_gt_cnt = 0u;
-    sh_eq_cnt = 0u;
   }}
   __syncthreads();
 
@@ -3986,40 +3982,76 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   }}
 
   unsigned int thresh = sh_prefix;
-  if (sh_exact) {{
-    // 精確邊界：單趟收集 bits >= thresh 剛好等於 k_pick 筆
-    for (int i = tid; i < n_blocks; i += 256) {{
+  int exact = sh_exact;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  unsigned int lane_mask = (1u << lane) - 1u;
+
+  // Deterministic 256-element tile ballot+scan (reusing hist[0..8], zero atomics, ascending block order)
+  int gt_cnt = 0;
+  for (int base = 0; base < n_blocks; base += 256) {{
+    int i = base + tid;
+    bool m = false;
+    if (i < n_blocks) {{
       float v = sc_row[i];
       unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
-      if (bits >= thresh) {{
-        unsigned int pos = atomicAdd(&sh_gt_cnt, 1u);
-        out_sb[pos] = i;
-      }}
+      m = exact ? (bits >= thresh) : (bits > thresh);
     }}
-  }} else {{
-    for (int i = tid; i < n_blocks; i += 256) {{
-      float v = sc_row[i];
-      unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
-      if (bits > thresh) {{
-        unsigned int pos = atomicAdd(&sh_gt_cnt, 1u);
-        out_sb[pos] = i;
+    unsigned int mask = __ballot_sync(0xffffffffu, m);
+    int lane_off = __popc(mask & lane_mask);
+    if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+    __syncthreads();
+    if (tid == 0) {{
+      unsigned int acc = 0u;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) {{
+        unsigned int c = hist[w];
+        hist[w] = acc;
+        acc += c;
       }}
+      hist[8] = acc;
     }}
     __syncthreads();
-    int gt_cnt = (int)sh_gt_cnt;
+    if (m) {{
+      int dst = gt_cnt + (int)hist[warp] + lane_off;
+      if (dst < k_pick) out_sb[dst] = i;
+    }}
+    gt_cnt += (int)hist[8];
+    __syncthreads();
+  }}
+
+  if (!exact && gt_cnt < k_pick) {{
     int need_eq = k_pick - gt_cnt;
-    if (need_eq > 0) {{
-      for (int i = tid; i < n_blocks; i += 256) {{
-        if ((int)sh_eq_cnt >= need_eq) break;
+    int eq_cnt = 0;
+    for (int base = 0; base < n_blocks && eq_cnt < need_eq; base += 256) {{
+      int i = base + tid;
+      bool m = false;
+      if (i < n_blocks) {{
         float v = sc_row[i];
         unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
-        if (bits == thresh) {{
-          unsigned int eq_p = atomicAdd(&sh_eq_cnt, 1u);
-          if ((int)eq_p < need_eq) {{
-            out_sb[gt_cnt + (int)eq_p] = i;
-          }}
-        }}
+        m = (bits == thresh);
       }}
+      unsigned int mask = __ballot_sync(0xffffffffu, m);
+      int lane_off = __popc(mask & lane_mask);
+      if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+      __syncthreads();
+      if (tid == 0) {{
+        unsigned int acc = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {{
+          unsigned int c = hist[w];
+          hist[w] = acc;
+          acc += c;
+        }}
+        hist[8] = acc;
+      }}
+      __syncthreads();
+      if (m) {{
+        int rel = eq_cnt + (int)hist[warp] + lane_off;
+        if (rel < need_eq) out_sb[gt_cnt + rel] = i;
+      }}
+      eq_cnt += (int)hist[8];
+      __syncthreads();
     }}
   }}
   if (tid == 0) {{

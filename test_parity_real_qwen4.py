@@ -589,12 +589,9 @@ class TestParityRealQwen4(unittest.TestCase):
       lg_p0 = m.forward_tokens([ids], reset=True).numpy()[0].copy()
       first_tok = int(np.argmax(lg_p0))
       m.seed_mtp(first_tok)
-      runner, _, _, _ = m._ensure_mtp_runner()
+      runner, _, _, _ = m._ensure_batch_mtp_runner(1)
       emitted0, n_acc0, _ = m.mtp_decode_step()
-      vhx0 = runner.v_hyper_x_buf.reshape(1, m.t_v, m.cfg.hc_count * m.cfg.hidden_size)
-      v_fh, _ = m._gated_residual_pre(vhx0, m.final_hc, pos_buf=None)
-      lg_mtp_all = m._lm_head(v_fh.reshape(m.t_v, m.cfg.hidden_size)).realize().numpy()
-      lg_mtp_step0 = lg_mtp_all[0].copy()
+      lg_mtp_step0 = runner.read_vlogits()[0, 0].copy()
 
       # Exact same step via TRUE B=1 CUDA Graph decode after prefill
       _ = m.forward_tokens([ids], reset=True)

@@ -322,10 +322,11 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
           cur_toks[b] = next_toks[b]
 
       # Verify dual-stage overlapped batch CUDA Graph was captured
-      assert model._batch_decode_runner is not None
-      self.assertTrue(model._batch_decode_runner.is_captured)
-      self.assertGreater(model._batch_decode_runner.num_graph_nodes_pre, 0)
-      self.assertGreater(model._batch_decode_runner.num_graph_nodes_post, 0)
+      self.assertIn(4, model._compact_decode_runners)
+      b4_runner = model._compact_decode_runners[4][0]
+      self.assertTrue(b4_runner.is_captured)
+      self.assertGreater(b4_runner.num_graph_nodes_pre, 0)
+      self.assertGreater(b4_runner.num_graph_nodes_post, 0)
       # Verify inactive slot 1 position did not advance after step 5
       self.assertEqual(model.seq_positions[1], len(prompts[1]) + 5)
       self.assertEqual(model.seq_positions[0], len(prompts[0]) + n_dec)
@@ -430,6 +431,17 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
     self.assertGreater(_cos(out2_np[0, 0], v_sigs[0] * 0.5), 0.9999)
     self.assertEqual(float(np.max(np.abs(out2_np[1]))), 0.0)
 
+    # Also verify batch_meta=True at 1M context with swapped slot mapping [1, 0]
+    bm_meta = Tensor(np.array([[slot_pos[1], 1, 1, 0], [slot_pos[0], 1, 0, 0]], dtype=np.int32), device="CUDA").realize()
+    iq_swap = Tensor(np.stack([np.tile(q_dirs[b][None, None, :], (1, IDX_H, 1)) for b in (1, 0)], axis=0), device="CUDA").realize()
+    q_swap = Tensor(np.stack([np.tile(k_sigs[b][None, None, :], (1, H_Q, 1)) for b in (1, 0)], axis=0), device="CUDA").realize()
+    sb_bm, sm_bm = cuda_qsa_indexer_topk(iq_swap, blks, bm_meta, BUDGET, CR, IDX_H, IDX_HD, batch_meta=True)
+    out_bm = cuda_qsa_flash_attn(q_swap, gate, kv_k, kv_v, sb_bm, sm_bm, bm_meta, H_Q, H_KV, HD, CR, BUDGET // CR, batch_meta=True)
+    Tensor.realize(sb_bm, sm_bm, out_bm)
+    out_bm_np = out_bm.numpy().reshape(B, H_Q, HD)
+    self.assertGreater(_cos(out_bm_np[0, 0], v_sigs[1] * 0.5), 0.9999)
+    self.assertGreater(_cos(out_bm_np[1, 0], v_sigs[0] * 0.5), 0.9999)
+
   def test_04_prefill_slot_overlong_preserves_state_and_b2_to_b1_switch(self):
     """Regression for review findings: overlong prompt must not wipe active slot; B=2 -> generate_greedy works."""
     model, ple_bin = _build_synthetic_4l(seed=2029, max_context=32, prefill_chunk=16)
@@ -480,11 +492,12 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
           break
       self.assertEqual(seq0, ref0[:len(seq0)], "Phase A (B=1 MTP inside batch_size=4) mismatch")
 
-      # Phase B: Second request arrives -> prefill_slot(1) auto-syncs slot 0 out of MTP, then B=4 batch decode
+      # Phase B: Second request arrives -> private MTP rollback slots let slot 0 stay MTP-active during prefill_slot(1),
+      # then decode_batch_greedy auto-syncs slot 0 out of MTP into canonical base slot 0 for B=4 batch decode.
       lg1 = model.prefill_slot(1, p1, reset_slot=True).numpy()[0]
       tok1 = int(np.argmax(lg1))
       seq1 = [tok1]
-      self.assertFalse(model._mtp_active)
+      self.assertTrue(model._mtp_active)
       self.assertEqual(model.seq_positions[0], len(p0) + len(seq0) - 1)
       self.assertEqual(model.seq_positions[1], len(p1))
 
@@ -495,6 +508,7 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
         seq1.append(nxt[1])
         cur_toks[0] = nxt[0]
         cur_toks[1] = nxt[1]
+      self.assertFalse(model._mtp_active)
       self.assertEqual(seq0, ref0[:len(seq0)], "Phase B (slot 0 after MTP->batch transition) mismatch")
       self.assertEqual(seq1, ref1[:len(seq1)], "Phase B (slot 1 during batch) mismatch")
 
@@ -792,9 +806,35 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
         em3, _, _ = model.mtp_decode_batch_step([3])
         exact_seq.extend(em3[3])
       self.assertEqual(exact_seq, ref_pref_seq, "Exact-match restored MTP sequence mismatch")
+
+      # 4. Multi-flush pinned staging test (force staging buffer smaller than checkpoint) + bit-exact verify
+      if model._ckpt_pin_ptr is not None:
+        from cuda_runtime import _free_pinned_ptr
+        from tinygrad import Device as _Dev
+        _free_pinned_ptr(_Dev[model.device], model._ckpt_pin_ptr)
+        model._ckpt_pin_ptr = None
+        model._ckpt_pin_u8 = None
+      model._ckpt_pin_default_bytes = 64 * 1024  # force multi-flush staging across tensors
+      model.prefill_slot(0, prefix, reset_slot=True, sync_mtp=True)
+      ckpt_mf = model.capture_slot_checkpoint(0)
+      for d_a, d_b in (
+        (ckpt_mf.gdn_conv, exact_hit.gdn_conv),
+        (ckpt_mf.gdn_rec, exact_hit.gdn_rec),
+        (ckpt_mf.ple_conv, exact_hit.ple_conv),
+        (ckpt_mf.kv_k, exact_hit.kv_k),
+        (ckpt_mf.kv_v, exact_hit.kv_v),
+        (ckpt_mf.idx_k_blk, exact_hit.idx_k_blk),
+        (ckpt_mf.idx_k_ring_tail, exact_hit.idx_k_ring_tail),
+      ):
+        for li in d_a:
+          np.testing.assert_array_equal(d_a[li], d_b[li])
+      mf_lg_t = model.restore_slot_checkpoint(3, ckpt_mf, next_token=None, sync_mtp=True)
+      assert mf_lg_t is not None
+      self.assertEqual(float(np.max(np.abs(mf_lg_t.numpy()[0] - exact_lg))), 0.0)
       self.assertEqual(count_resident_pages(ple_bin), 0)
     finally:
       model.close()
+      self.assertIsNone(model._ckpt_pin_ptr)
       ple_bin.unlink(missing_ok=True)
 
 

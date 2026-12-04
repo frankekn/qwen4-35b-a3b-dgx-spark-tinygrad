@@ -425,15 +425,9 @@ class Qwen4ServerEngine:
     return {
       "prefill": bool(self.model._prefill_runner is not None and self.model._prefill_runner.is_captured),
       "decode_b1": bool(self.model._decode_runner is not None and self.model._decode_runner.is_captured),
-      "decode_batch": (
-        any(compact_map.values())
-        or bool(self.model._batch_decode_runner is not None and self.model._batch_decode_runner.is_captured)
-      ),
+      "decode_batch": any(compact_map.values()),
       "decode_compact": compact_map,
-      "mtp": (
-        any(bmtp_map.values())
-        or bool(self.model._mtp_runner is not None and self.model._mtp_runner.is_captured)
-      ),
+      "mtp": any(bmtp_map.values()),
       "batch_mtp": bmtp_map,
     }
 
@@ -566,9 +560,6 @@ class Qwen4ServerEngine:
       self.model._mtp_active_slots[slot] = False
       self.model._mtp_slots[slot] = 0
       self.model._mtp_prev_emitted_slots[slot] = []
-      if slot == 0 and self.model._mtp_active:
-        self.model._mtp_active = False
-        self.model._mtp_slot = 0
       req.slot = -1
     t_now = time.perf_counter()
     pf_s = max(0.0, req.t_prefill_end - req.t_prefill_start) if req.t_prefill_end > 0.0 else 0.0

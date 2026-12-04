@@ -295,6 +295,43 @@ class TestM0Qwen4(unittest.TestCase):
     out_dec = run_seq([1] * T)
     self.assertLess(float(np.max(np.abs(out_pf - out_dec))), 2e-3)
 
+    # Deterministic Radix Top-K at pos=3322 > 2048 with heavy exact score ties at the 512th cutoff
+    MAX_CTX_L, BUDGET_L, CR_L = 4096, 2048, 4
+    N_BLKS_L = MAX_CTX_L // CR_L  # 1024
+    POS_L = 3322  # n_blocks = (3322 + 1) // 4 = 830 > 512
+    n_valid_blks = (POS_L + 1) // CR_L
+    iq_det = np.zeros((1, 1, IDX_H, IDX_D), dtype=np.float32)
+    iq_det[0, 0, :, 0] = 1.0
+    blks_det = np.zeros((1, N_BLKS_L, IDX_D), dtype=np.float16)
+    # 200 strictly higher-scoring blocks scattered across indices, 400 exact tie blocks, rest 0
+    high_ids = sorted(rng.choice(n_valid_blks, size=200, replace=False).tolist())
+    rem_ids = [i for i in range(n_valid_blks) if i not in set(high_ids)]
+    tie_ids = sorted(rng.choice(rem_ids, size=400, replace=False).tolist())
+    for rank, b_id in enumerate(high_ids):
+      blks_det[0, b_id, 0] = np.float16(2.0 + 0.01 * (rank % 37))
+    for b_id in tie_ids:
+      blks_det[0, b_id, 0] = np.float16(1.0)
+    iq_det_t = Tensor(iq_det, device="CUDA").realize()
+    blks_det_t = Tensor(blks_det, device="CUDA").realize()
+    pb_det = Tensor([POS_L, 1, 0, 0], dtype=dtypes.int32, device="CUDA").realize()
+    expected_sb = np.array(high_ids + tie_ids[:(512 - len(high_ids))], dtype=np.int32)
+    first_sb = None
+    for _ in range(10):
+      sb_t, sm_t = cuda_qsa_indexer_topk(
+        iq_det_t, blks_det_t, pb_det, indexer_budget=BUDGET_L, compress_ratio=CR_L,
+        idx_n_heads=IDX_H, idx_head_dim=IDX_D,
+      )
+      Tensor.realize(sb_t, sm_t)
+      sb_np = sb_t.numpy()[0].copy()
+      sm_np = sm_t.numpy()[0].copy()
+      self.assertEqual(int(sm_np[0]), 512)
+      self.assertEqual(int(sm_np[1]), n_valid_blks * CR_L)
+      np.testing.assert_array_equal(sb_np, expected_sb)
+      if first_sb is None:
+        first_sb = sb_np
+      else:
+        np.testing.assert_array_equal(sb_np, first_sb)
+
   def test_05_moe_qwen4_256e_top8(self):
     rng = np.random.default_rng(105)
     E, K, D, INTER = 256, 8, 2048, 512

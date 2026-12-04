@@ -527,7 +527,9 @@ class TestM0Qwen4(unittest.TestCase):
 
   def test_08_tokenizer_qwen4_golden(self):
     tok_dir = SCRATCH / "tok"
-    self.assertTrue((tok_dir / "tiktoken.model").is_file(), "Missing .test_scratch/tok/tiktoken.model")
+    if not (tok_dir / "tiktoken.model").is_file():
+      tok_dir = Path("/mnt/x10/qwen4-35b-a3b/packed")
+    self.assertTrue((tok_dir / "tiktoken.model").is_file(), "Missing tiktoken.model in .test_scratch/tok or /mnt/x10/qwen4-35b-a3b/packed")
     tok = load_qwen4_tokenizer(tok_dir)
     self.assertEqual(tok.vocab_size, 248320)
 

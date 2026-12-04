@@ -986,9 +986,11 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     const unsigned int* __restrict__ hdr_buf,
     const uint4* __restrict__ raw_buf,
     const float* __restrict__ x) {{
+  constexpr int M = {M};
   constexpr int O = {O};
   constexpr int LR = {LR};
   constexpr int HC = {HC};
+  constexpr int I = {I};
   constexpr int HAS_INJ = {has_inj};
   constexpr int KT = {KT};
   constexpr int WARPS = {warps};
@@ -1021,8 +1023,8 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     #pragma unroll
     for (int s = 0; s < 2; ++s) {{
       unsigned int a0 = 0u, a2 = 0u;
-      if (gq == 0) {{
-        int kb = kt * 32 + s * 16;
+      if (gq < M) {{
+        unsigned long long kb = (unsigned long long)gq * I + kt * 32 + s * 16;
         float2 x0 = *reinterpret_cast<const float2*>(x + kb + lt * 2);
         float2 x2 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);
         __nv_bfloat162 b0 = __floats2bfloat162_rn(x0.x, x0.y);
@@ -1038,22 +1040,24 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     cur_h = nxt_h;
   }}
 
-  __shared__ float sh_red[WARPS][8];
-  if (gq == 0) {{
-    sh_red[warp][2 * lt] = acc[0];
-    sh_red[warp][2 * lt + 1] = acc[1];
+  __shared__ float sh_red[WARPS][M][8];
+  if (gq < M) {{
+    sh_red[warp][gq][2 * lt] = acc[0];
+    sh_red[warp][gq][2 * lt + 1] = acc[1];
   }}
   __syncthreads();
 
-  if (tid < 8) {{
+  if (tid < M * 8) {{
+    int m = tid >> 3;
+    int col_in = tid & 7;
     float s = 0.0f;
     #pragma unroll
-    for (int w = 0; w < WARPS; ++w) s += sh_red[w][tid];
-    int c = n8 * 8 + tid;
+    for (int w = 0; w < WARPS; ++w) s += sh_red[w][m][col_in];
+    int c = n8 * 8 + col_in;
     if (c < O) {{
       float sv = s * INV_HC;
       if (c < LR) {{
-        mix_mid[c] = sv / (1.0f + expf(-sv));
+        mix_mid[(unsigned long long)m * LR + c] = sv / (1.0f + expf(-sv));
       }} else if (HAS_INJ && c < LR + HC) {{
         {inj_store}
       }}
@@ -1604,15 +1608,15 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
   O = LR + (HC if has_inject else 0)
   KT = I // 32
   N8 = ceildiv(O, 8)
-  if M == 1 and not has_pb and not x_is_bf16:
+  if M <= 8 and not has_pb and not x_is_bf16:
     warps = min(32, max(4, KT))
     threads = warps * 32
-    name = f"q38_bf16x_hc_di_m1_{O}_{LR}_{HC}_{I}_w{warps}_{int(has_inject)}"
+    name = f"q38_bf16x_hc_di_sm{M}_{O}_{LR}_{HC}_{I}_w{warps}_{int(has_inject)}"
     inj_param = "float* __restrict__ inj_w," if has_inject else ""
-    inj_store = "inj_w[c - LR] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
+    inj_store = "inj_w[(unsigned long long)m * HC + (c - LR)] = 2.0f / (1.0f + expf(-sv));" if has_inject else ""
     src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_M1_BODY.format(
       name=name, inj_param=inj_param, inj_store=inj_store,
-      O=O, LR=LR, HC=HC, has_inj=int(has_inject), KT=KT, warps=warps, threads=threads,
+      M=M, O=O, LR=LR, HC=HC, I=I, has_inj=int(has_inject), KT=KT, warps=warps, threads=threads,
     )
     return name, src, 1, threads, 1
 
@@ -1706,7 +1710,7 @@ def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw
   est = Estimates(ops=M * O * I * 2, mem=int(O * I * 1.54) + M * (I * (2 if x_is_bf16 else 4) + O * 4))
 
   extra_in: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
-  use_m1_fast = (M == 1 and not has_pb and not x_is_bf16)
+  use_m1_fast = (M <= 8 and not has_pb and not x_is_bf16)
 
   def fxn(*uops: UOp) -> UOp:
     lidx = UOp.special(threads, "lidx0")
@@ -1807,6 +1811,7 @@ def cuda_bf16x_hc_up_mix(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_b
 def get_bf16x_kernel_sources() -> dict[str, str]:
   """回傳 Qwen4-35B-A3B bf16x GatedResidual 代表性 kernel 供 nvcc 0-spill 稽核。"""
   _, s_di_1_inj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, True, False)
+  _, s_di_4_inj, *_ = build_bf16x_hc_down_inj_src(4, 256, 4, 8192, True, False)
   _, s_di_1_noinj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, False, False)
   _, s_di_64, *_ = build_bf16x_hc_down_inj_src(64, 256, 4, 8192, True, True)
   _, s_di_256_bf16, *_ = build_bf16x_hc_down_inj_src(256, 256, 4, 8192, True, True, x_is_bf16=True)
@@ -1815,6 +1820,7 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
   _, s_up_256_bf16, *_ = build_bf16x_hc_up_mix_src(256, 2048, 4, 256, True, xn_is_bf16=True)
   return {
     "bf16x_hc_down_inj_m1": s_di_1_inj,
+    "bf16x_hc_down_inj_m4": s_di_4_inj,
     "bf16x_hc_down_noinj_m1": s_di_1_noinj,
     "bf16x_hc_down_inj_m64": s_di_64,
     "bf16x_hc_down_inj_m256_1blk_bf16": s_di_256_bf16,

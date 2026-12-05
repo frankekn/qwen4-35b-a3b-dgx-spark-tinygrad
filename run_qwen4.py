@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -25,7 +26,7 @@ def _gpu_vram_mib() -> str:
 
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--model-dir", type=Path, default=Path("/mnt/x10/qwen4-35b-a3b/packed"))
+  ap.add_argument("--model-dir", type=Path, default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")))
   ap.add_argument("--ple-dir", type=Path, default=None)
   ap.add_argument("--max-context", type=int, default=32768)
   ap.add_argument("--ple-cache-mb", type=int, default=2048)

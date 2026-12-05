@@ -1,10 +1,11 @@
-"""Blackwell sm_121a 原生 CUDA kernel：直接吃 NVIDIA FP4-Local 分離式張量（不轉 GGUF）。
+"""Native Blackwell sm_121a CUDA/PTX kernels for Qwen4-35B-A3B (direct NVIDIA FP4-Local tensors).
 
-涵蓋 M0/M0b/M1 與 M1b 純基座極限優化（無草稿頭）：
-1. L1::no_allocate 串流載入：NVFP4 MoE 融合 gate+up+SiLU、MXFP8 融合投影與 Shared gate+up+SiLU、BF16 GEMV/GEMM
-2. 靜態可捕獲 Prefill（T_CHUNK=64）：BF16 Tensor Core MXFP8 GEMM、GPU 計數排序 Grouped NVFP4 MoE、全 GPU QSA Prefill Radix-Select + FlashAttention
-3. 原地靜態快取（支援偏移直讀與 pos_buf[1] 有效長度遮罩）：Conv1d+SiLU、融合 GDN Recurrence、Gated RMSNorm、QSA Prep/Block Update
-4. 兩階段 Argmax + Logits 複製、Gather Last Row
+Kernel coverage (T_CHUNK=1024, 132/132 representative kernels verified at 0B/0B register spills):
+1. NVFP4 routed MoE: compact_gu_silu, compact_down_nit1_r4, lossless W4A16 BF16-TC prefill, and sm_121a m16n8k64 NVFP4 TC
+2. MXFP8 dense / GDN / QSA / Shared Expert: smallm_fp32 (0-ULP M=1/4/8 parity), smallm_bf16tc, and 128x128 HW mxf8f6f4 TC
+3. 2-phase read-only GDN verify + commit, chunked WY-Transform TF32 TC recurrence, and in-place causal conv1d + SiLU
+4. QSA compressed FP16 indexer (Radix-Select Top-K) and lossless FP16 FlashAttention
+5. Hybrid MTP, DFlash2 block-diffusion drafter, GPU Top-K / two-stage argmax, and fused Hyper-Connections utilities
 """
 
 from __future__ import annotations
@@ -800,7 +801,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       if (nb < NB) __syncthreads();
     }}
 
-    // SMEM 轉置合併回寫：每 32 列由全部 8 warps 各自負責單一 tok 列，32 lanes 合併寫出 128B red.global.add.f32
+    // SMEM-transposed coalesced writeback: each of 8 warps handles one token row per 32 rows; 32 lanes emit coalesced 128B red.global.add.f32
     #pragma unroll
     for (int m_grp = 0; m_grp < 4; ++m_grp) {{
       if (m_grp * 32 >= sub_cnt) break;
@@ -2813,7 +2814,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   float dt_b_val = dt_bias[hv];
   const float4* conv4 = reinterpret_cast<const float4*>(conv_out);
 
-  // Step A: L2-norm q, k 與計算 beta, g（超出 n_tok 的尾槽全部清零以保持狀態不變）
+  // Step A: L2-norm q, k and compute beta, g (zero tail slots beyond n_tok to preserve state)
   for (int i = warp; i < 64; i += 4) {{
     int t_g = t_base + i;
     if (t_g < n_tok) {{
@@ -2863,7 +2864,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   }}
   __syncthreads();
 
-  // Step B: 計算 K @ K^T -> sh_T（嚴格下三角 L）與 Q @ K^T -> m_attn_buf（下三角）
+  // Step B: compute K @ K^T -> sh_T (strict lower triangular L) and Q @ K^T -> m_attn_buf (lower triangular)
   float acc_kk[8][4];
   float acc_qk[8][4];
   #pragma unroll
@@ -2930,7 +2931,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   }}
   __syncthreads();
 
-  // Step C: 精確 FP32 原地求逆 T = (I + L)^(-1)
+  // Step C: exact FP32 in-place inversion T = (I + L)^(-1)
   for (int i = 1; i < 64; ++i) {{
     if (tid < 64) sh_lrow[tid] = sh_T[i][tid];
     __syncthreads();
@@ -2942,10 +2943,10 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     __syncthreads();
   }}
 
-  // Step D: 分 4 個 32 維 slab 產生 W, U_pre, K_g, Q_g
+  // Step D: generate W, U_pre, K_g, Q_g across four 32-dim slabs
   float g_last = sh_G[63];
   for (int ks = 0; ks < 128; ks += 32) {{
-    // 1) 讀 K_norm -> 寫最終 K_g 並準備 beta * exp(G) * K_norm -> W = T @ slab
+    // 1) Read K_norm -> write final K_g and prepare beta * exp(G) * K_norm -> W = T @ slab
     for (int q = tid; q < 512; q += 128) {{
       int r = q >> 3;
       int c4 = (q & 7) * 4;
@@ -2979,7 +2980,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     }}
     __syncthreads();
 
-    // 2) 讀 V * beta -> U_pre = T @ slab；同時原地縮放 Q_g = exp(G) * Q_norm
+    // 2) Read V * beta -> U_pre = T @ slab; rescale Q_g = exp(G) * Q_norm in place
     for (int q = tid; q < 512; q += 128) {{
       int r = q >> 3;
       int c4 = (q & 7) * 4;
@@ -3054,7 +3055,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   if (n_tok > T) n_tok = T;
   int n_active_chunks = (n_tok + 63) / 64;
 
-  __shared__ float sh_s[32][132];   // 16.9 KiB：精確 FP32 狀態切片 [vc0..vc0+31, 0..127]
+  __shared__ float sh_s[32][132];   // 16.9 KiB: exact FP32 state slice [vc0..vc0+31, 0..127]
   __shared__ float sh_x[64][36];    // 9.2 KiB
   __shared__ float sh_u[64][36];    // 9.2 KiB
 
@@ -3187,7 +3188,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       }}
     }}
 
-    // 3. 精確 FP32 狀態更新：sh_s = exp(G_last) * sh_s + sh_u^T @ K_g
+    // 3. Exact FP32 state update: sh_s = exp(G_last) * sh_s + sh_u^T @ K_g
     float decay = expf(g_last_buf[(unsigned long long)bh * N_CHUNKS + c]);
     int mv = warp >> 1;  // 0..1 (16 rows of vc)
     int nk = warp & 1;   // 0..1 (16 cols of kd = 2 tiles of 8)
@@ -3799,7 +3800,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   __shared__ __align__(16) __half sh_q[64][136];  // 17.4 KiB
 
   int b_st = {b_st_expr};
-  // 一次載入 64 個 block 的 FP16 Key（零型別轉換）
+  // Load 64 blocks of FP16 Keys in one pass (zero type conversion)
   for (int q = tid; q < 1024; q += 256) {{
     int br = q >> 4;        // 0..63
     int kc8 = (q & 15) * 8; // 0, 8, ..., 120
@@ -4343,12 +4344,12 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   __shared__ __align__(16) __half sh_q[16][264];    // 8.4 KiB
   __shared__ __align__(16) union {{
     __half k[32][264];                              // 16.9 KiB
-    __half vt[256][34];                             // 17.4 KiB（4-byte 對齊、無 bank conflict）
+    __half vt[256][34];                             // 17.4 KiB (4-byte aligned, bank-conflict free)
   }} sh_kv;
   __shared__ float sh_s[16][32];                    // 2.0 KiB
   __shared__ __align__(16) __half sh_p[16][40];     // 1.3 KiB
 
-  // 一次載入 Q[0..GQA-1, 0..255] * INV_SQRT 轉為 FP16（行 GQA..15 清零）
+  // Load Q[0..GQA-1, 0..255] * INV_SQRT as FP16 in one pass (zero rows GQA..15)
   for (int q_i = tid; q_i < 16 * 64; q_i += 128) {{
     int r = q_i >> 6;
     int d4 = (q_i & 63) * 4;
@@ -4378,7 +4379,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     int cnt = total_toks - base_idx;
     if (cnt > 32) cnt = 32;
 
-    // 1. Coalesced uint4 載入無損 FP16 K 至 sh_kv.k[32][264]
+    // 1. Coalesced uint4 load of lossless FP16 K into sh_kv.k[32][264]
     for (int ti = warp; ti < 32; ti += 4) {{
       if (ti < cnt) {{
         int idx = base_idx + ti;
@@ -4390,7 +4391,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     }}
     __syncthreads();
 
-    // 2. S = Q @ K^T ([16, 256] @ [32, 256]^T)：每 warp 算 8 欄 (warp*8 .. warp*8+7)
+    // 2. S = Q @ K^T ([16, 256] @ [32, 256]^T): each warp computes 8 cols (warp*8 .. warp*8+7)
     float s_acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     #pragma unroll
     for (int k = 0; k < 256; k += 16) {{
@@ -4406,7 +4407,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     sh_s[gq + 8][sc0 + 1] = (sc0 + 1 < cnt) ? s_acc[3] : -1e30f;
     __syncthreads();
 
-    // 3. Online Softmax（r0 = gq, r1 = gq + 8；4 lanes 分擔 32 cols，shfl_xor 歸約）
+    // 3. Online Softmax (r0 = gq, r1 = gq + 8; 4 lanes split 32 cols with shfl_xor reduction)
     float sv0[8], sv1[8];
     float lm0 = -3.402823466e+38f, lm1 = -3.402823466e+38f;
     #pragma unroll
@@ -4452,10 +4453,10 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       o_acc[ni][0] *= alpha0; o_acc[ni][1] *= alpha0;
       o_acc[ni][2] *= alpha1; o_acc[ni][3] *= alpha1;
     }}
-    // 同步確保 sh_kv.k 已讀完與 sh_p 已寫完
+    // Synchronize to ensure sh_kv.k reads and sh_p writes have completed
     __syncthreads();
 
-    // 4. 載入無損 FP16 V 並轉置寫入 sh_kv.vt[256][34]
+    // 4. Load lossless FP16 V and transpose into sh_kv.vt[256][34]
     for (int ti = warp; ti < 32; ti += 4) {{
       if (ti < cnt) {{
         int idx = base_idx + ti;
@@ -4474,7 +4475,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     }}
     __syncthreads();
 
-    // 5. O_acc += P @ V：每 warp 負責 64 輸出欄 (d_base = warp*64, ni=0..7)
+    // 5. O_acc += P @ V: each warp computes 64 output cols (d_base = warp*64, ni=0..7)
     int d_base = warp * 64;
     #pragma unroll
     for (int k = 0; k < 32; k += 16) {{
@@ -5436,9 +5437,9 @@ def build_qsa_flash_decode_gqa_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, C
 
 def cuda_nvfp4_sep_gemv(w_u8: Tensor, w_scale_u8: Tensor, w_scale2_f32: Tensor, x: Tensor,
                         sel: Tensor | None = None, x_share: int = 1) -> Tensor:
-  """執行分離式 NVFP4 GEMV（支援單矩陣 [O, I//2] 與路由 MoE [E, O, I//2]）。"""
+  """Execute separated NVFP4 GEMV (supports single matrix [O, I//2] and routed MoE [E, O, I//2])."""
   dev = w_u8.device
-  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"CUDA device required, got {dev}"
   routed = sel is not None
   if routed:
     assert w_u8.ndim == 3 and w_scale_u8.ndim == 3
@@ -5481,7 +5482,7 @@ def cuda_nvfp4_sep_gemv(w_u8: Tensor, w_scale_u8: Tensor, w_scale2_f32: Tensor, 
 def cuda_nvfp4_moe_gate_up_silu(wg_u8: Tensor, sg_u8: Tensor, s2g: Tensor,
                                 wu_u8: Tensor, su_u8: Tensor, s2u: Tensor,
                                 x: Tensor, sel: Tensor, x_share: int = 10) -> Tensor:
-  """融合 MoE NVFP4 gate_proj + up_proj + SiLU(g)*u（單次啟動、x 只讀一次、L1::no_allocate）。"""
+  """Fused MoE NVFP4 gate_proj + up_proj + SiLU(g)*u (single launch, single x read, L1::no_allocate)."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   E, O, I_half = (int(d) for d in wg_u8.shape)
@@ -5513,7 +5514,7 @@ def cuda_moe_group_sort(sel: Tensor, pos_buf: Tensor,
                         expert_offsets_buf: Tensor | None = None,
                         sorted_pairs_buf: Tensor | None = None,
                         E: int = 0, K: int = 0, M: int = 0) -> tuple[Tensor, Tensor]:
-  """GPU 端依 expert_id 計數排序前 pos_buf[1]*K 筆路由對，輸出 (expert_offsets_after, sorted_pairs_after)。"""
+  """GPU counting sort of the first pos_buf[1]*K routing pairs by expert_id; returns (expert_offsets_after, sorted_pairs_after)."""
   dev = sel.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   if expert_offsets_buf is None:
@@ -5540,7 +5541,7 @@ def cuda_nvfp4_moe_grouped_gate_up_silu(wg_u8: Tensor, sg_u8: Tensor, s2g: Tenso
                                         wu_u8: Tensor, su_u8: Tensor, s2u: Tensor,
                                         x: Tensor, expert_offsets_after: Tensor,
                                         sorted_pairs_after: Tensor, E: int, K: int, M: int) -> Tensor:
-  """靜態格點 Grouped NVFP4 MoE Prefill（支援 8-warp BM=16 BF16 Tensor Core 與 BM=4 SIMT 後備）。"""
+  """Static-grid Grouped NVFP4 MoE Prefill (8-warp BM=16 BF16 Tensor Core with BM=4 SIMT fallback)."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   E_w, O, I_half = (int(d) for d in wg_u8.shape)
@@ -5576,7 +5577,7 @@ def cuda_nvfp4_moe_grouped_gate_up_silu(wg_u8: Tensor, sg_u8: Tensor, s2g: Tenso
 def cuda_nvfp4_moe_grouped_down(wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
                                 mid: Tensor, expert_offsets_after: Tensor,
                                 sorted_pairs_after: Tensor, E: int, K: int, M: int) -> Tensor:
-  """靜態格點 Grouped NVFP4 MoE Prefill down_proj（支援 8-warp BM=16 BF16 Tensor Core 與 BM=4 SIMT 後備）。"""
+  """Static-grid Grouped NVFP4 MoE Prefill down_proj (8-warp BM=16 BF16 Tensor Core with BM=4 SIMT fallback)."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   E_w, O, I_half = (int(d) for d in wd_u8.shape)
@@ -5610,7 +5611,7 @@ def cuda_nvfp4_moe_grouped_down(wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
 
 
 def cuda_quant_nvfp4(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int = 1) -> tuple[Tensor, Tensor, Tensor]:
-  """動態將 FP32 活化量化為 NVFP4（per-row 動態 row_s2 + block-16 UE4M3 + E2M1x2），供 sm_121a m16n8k64 TC 使用。"""
+  """Dynamically quantize FP32 activations to NVFP4 (per-row dynamic row_s2 + block-16 UE4M3 + E2M1x2) for sm_121a m16n8k64 TC."""
   I = int(x.shape[-1])
   assert I % 64 == 0
   m_rows = int(x.numel()) // I
@@ -5639,7 +5640,7 @@ def cuda_quant_nvfp4(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int
 
 def cuda_moe_group_sort_tiles(sel: Tensor, pos_buf: Tensor, E: int, K: int, M: int,
                               tile_m: int = 128) -> tuple[Tensor, Tensor, Tensor]:
-  """GPU 計數排序並依 TILE_M 切片產生負載均衡的 tile_meta [max_tiles, 3] = (eid, start, cnt)。"""
+  """GPU counting sort and TILE_M slicing to produce load-balanced tile_meta [max_tiles, 3] = (eid, start, cnt)."""
   dev = sel.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   max_tiles = (M * K) // tile_m + E
@@ -5665,7 +5666,7 @@ def cuda_moe_group_sort_tiles(sel: Tensor, pos_buf: Tensor, E: int, K: int, M: i
 def cuda_moe_init_shared_out(sh_out: Tensor, sh_gate: Tensor,
                              sh_gate_stride: int = 1, sh_gate_offset: int = 0,
                              pos_buf: Tensor | None = None) -> Tensor:
-  """以 sh_out * sigmoid(sh_gate) 初始化 [M, D] 輸出緩衝，供後續 NVFP4 FP4TC Down atomicAdd 累加。"""
+  """Initialize [M, D] output buffer with sh_out * sigmoid(sh_gate) for subsequent NVFP4 FP4TC Down atomicAdd accumulation."""
   dev = sh_out.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   M, D = int(sh_out.shape[0]), int(sh_out.shape[1])
@@ -5698,7 +5699,7 @@ def cuda_nvfp4_moe_grouped_fp4tc_gu(
     sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
     E: int, K: int, M: int,
 ) -> Tensor:
-  """Blackwell sm_121a 原生 m16n8k64 NVFP4 TC 分組融合 gate+up+SiLU，輸出 rank-ordered [M*K, O] FP32。"""
+  """Native Blackwell sm_121a m16n8k64 NVFP4 TC grouped fused gate+up+SiLU, outputting rank-ordered [M*K, O] FP32."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O = int(wg_u8.shape[1])
@@ -5731,7 +5732,7 @@ def cuda_nvfp4_moe_grouped_fp4tc_down_add(
     weights: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
     E: int, K: int, M: int,
 ) -> Tensor:
-  """Blackwell sm_121a 原生 m16n8k64 NVFP4 TC 分組 down_proj + 權重融合 atomicAdd 至 out_buf [M, O]。"""
+  """Native Blackwell sm_121a m16n8k64 NVFP4 TC grouped down_proj with weighted atomicAdd into out_buf [M, O]."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O = int(wd_u8.shape[1])
@@ -5758,9 +5759,9 @@ def cuda_nvfp4_moe_grouped_fp4tc_down_add(
 
 
 def cuda_mxfp8_dense_gemv(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor) -> Tensor:
-  """執行原生 MXFP8 Dense GEMV（w_u8 [O, I] E4M3FN + w_scale_u8 [O, I//32] UE8M0，L1::no_allocate）。"""
+  """Execute native MXFP8 Dense GEMV (w_u8 [O, I] E4M3FN + w_scale_u8 [O, I//32] UE8M0, L1::no_allocate)."""
   dev = w_u8.device
-  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"CUDA device required, got {dev}"
   assert w_u8.ndim == 2 and w_scale_u8.ndim == 2
   O, I = (int(d) for d in w_u8.shape)
   M = int(x.shape[0])
@@ -5789,7 +5790,7 @@ def cuda_mxfp8_dense_gemv(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor) -> Tensor
 
 
 def cuda_mxfp8_gate_up_silu(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """融合 Shared Expert MXFP8 gate+up+SiLU（1<=M<=12 走零 smem 精確 FP32 Small-M，確保 M=1/4/8 0-ULP 一致；M>12 走 TC + packed SiLU）。"""
+  """Fused Shared Expert MXFP8 gate+up+SiLU (1<=M<=12 uses zero-smem exact FP32 Small-M for M=1/4/8 0-ULP parity; M>12 uses TC + packed SiLU)."""
   M = int(x.shape[0])
   O2, I = (int(d) for d in w_gu_u8.shape)
   assert O2 % 2 == 0 and I % 32 == 0
@@ -5820,7 +5821,7 @@ def cuda_mxfp8_gate_up_silu(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Tensor, pos_buf
 
 
 def cuda_quant_mxfp8(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int = 1) -> tuple[Tensor, Tensor]:
-  """動態將 FP32 活化量化為 MXFP8（E4M3FN + block-32 UE8M0 尺度），供 sm_121a m16n8k32 硬體 TC 使用。"""
+  """Dynamically quantize FP32 activations to MXFP8 (E4M3FN + block-32 UE8M0 scales) for sm_121a m16n8k32 hardware TC."""
   I = int(x.shape[-1])
   assert I % 64 == 0
   m_rows = int(x.numel()) // I
@@ -5850,7 +5851,7 @@ def cuda_quant_mxfp8(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int
 
 def cuda_mxfp8_dense_gemm_128x128_hw(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor,
                                      pos_buf: Tensor | None = None) -> Tensor:
-  """Blackwell sm_121a 原生 m16n8k32.kind::mxf8f6f4 128x128 雙緩衝 L2-Swizzle Dense GEMM（支援原生 w_scale 與非 128 倍數 O）。"""
+  """Native Blackwell sm_121a m16n8k32.kind::mxf8f6f4 128x128 double-buffered L2-swizzled Dense GEMM (supports native w_scale and non-multiple-of-128 O)."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O, I = (int(d) for d in w_u8.shape)
@@ -5881,7 +5882,7 @@ def cuda_mxfp8_dense_gemm_128x128_hw(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor
 
 
 def cuda_mxfp8_dense_gemm_tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """Blackwell BF16 Tensor Core MXFP8 Prefill GEMM（M < 128 後備，支援 pos_buf[1] 遮罩）。"""
+  """Blackwell BF16 Tensor Core MXFP8 Prefill GEMM (M < 128 fallback, supports pos_buf[1] masking)."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O, I = (int(d) for d in w_u8.shape)
@@ -5913,7 +5914,7 @@ def cuda_mxfp8_dense_gemm_tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_bu
 
 
 def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """MXFP8 投影：1<=M<=12 走 256B Coalesced FP32 Small-M（確保 M=1/4/8 0-ULP 一致），13<=M<=16 走 W8A16 BF16 TC，17<=M<128 走 BF16 TC，M>=128 走 128x128 HW TC。"""
+  """MXFP8 projection: 1<=M<=12 uses 256B coalesced FP32 Small-M (0-ULP M=1/4/8 parity), 13<=M<=16 uses W8A16 BF16 TC, 17<=M<128 uses BF16 TC, M>=128 uses 128x128 HW TC."""
   M = int(x.shape[0])
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
@@ -5956,7 +5957,7 @@ def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: 
 
 
 def cuda_bf16_gemv(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none") -> Tensor:
-  """BF16 權重 x FP32 輸入的精確向量化 GEMV（L1::no_allocate）。"""
+  """Exact vectorized GEMV for BF16 weights x FP32 input (L1::no_allocate)."""
   dev = w_bf16.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O, I = (int(d) for d in w_bf16.shape)
@@ -5986,7 +5987,7 @@ def cuda_bf16_gemv(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "no
 
 def cuda_bf16_gemm_bm8(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none",
                        pos_buf: Tensor | None = None) -> Tensor:
-  """BF16 權重 x FP32 輸入的 BM=8 暫存器分塊 prefill GEMM（可選 pos_buf[1] 跳過 padding 列）。"""
+  """BM=8 register-tiled prefill GEMM for BF16 weights x FP32 input (optional pos_buf[1] to skip padded rows)."""
   dev = w_bf16.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O, I = (int(d) for d in w_bf16.shape)
@@ -6019,7 +6020,7 @@ def cuda_bf16_gemm_bm8(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str =
 
 def cuda_bf16_linear(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none",
                      pos_buf: Tensor | None = None) -> Tensor:
-  """BF16 線性投影入口：M < 4 走 GEMV，M >= 4 走 BM=8 GEMM。"""
+  """BF16 linear projection dispatch: M < 4 uses GEMV, M >= 4 uses BM=8 GEMM."""
   orig = x.shape[:-1]
   x2 = x.reshape(-1, int(x.shape[-1]))
   M = int(x2.shape[0])
@@ -6031,7 +6032,7 @@ def cuda_bf16_linear(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "
 
 
 def cuda_bf16_gemv_hc_mix(up_w: Tensor, mix_mid: Tensor, xn: Tensor, hc_count: int = 4) -> Tensor:
-  """融合 GatedResidual up_w + sigmoid + 乘 xn + hc_count 流平均（BF16 後備版本）。"""
+  """Fused GatedResidual up_w + sigmoid + multiply by xn + hc_count stream mean (BF16 fallback)."""
   dev = up_w.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   HC_D, LR = (int(d) for d in up_w.shape)
@@ -6063,7 +6064,7 @@ def cuda_bf16_gemv_hc_mix(up_w: Tensor, mix_mid: Tensor, xn: Tensor, hc_count: i
 
 def cuda_grouped_rmsnorm(x: Tensor, w: Tensor, count: int, dim: int, eps: float = 1e-6,
                          pos_buf: Tensor | None = None, out_bf16: bool = False) -> Tensor:
-  """分組 RMSNorm：x [..., count*dim] f32, w [count*dim] f32 -> f32（或 out_bf16=True 輸出 uint16 BF16，支援 pos_buf[1] 遮罩）。"""
+  """Grouped RMSNorm: x [..., count*dim] f32, w [count*dim] f32 -> f32 (or uint16 BF16 when out_bf16=True; supports pos_buf[1] masking)."""
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA") and dim % 4 == 0
   orig = x.shape[:-1]
@@ -6116,13 +6117,13 @@ def cuda_grouped_rmsnorm(x: Tensor, w: Tensor, count: int, dim: int, eps: float 
 
 def cuda_grouped_rmsnorm_bf16(x: Tensor, w: Tensor, count: int, dim: int, eps: float = 1e-6,
                               pos_buf: Tensor | None = None) -> Tensor:
-  """分組 RMSNorm 並直接輸出 BF16 (uint16)，將 Prefill GatedResidual 中繼頻寬減半。"""
+  """Grouped RMSNorm outputting BF16 (uint16) directly to halve prefill GatedResidual intermediate bandwidth."""
   return cuda_grouped_rmsnorm(x, w, count, dim, eps=eps, pos_buf=pos_buf, out_bf16=True)
 
 
 def cuda_hc_inject_add(hyper_x: Tensor, sub_out: Tensor, inj_w: Tensor, hc_count: int = 4,
                        pos_buf: Tensor | None = None) -> Tensor:
-  """融合 hyper_x + sub_out * inj_w（[M, HC*D]，支援 pos_buf[1] 遮罩）。"""
+  """Fused hyper_x + sub_out * inj_w ([M, HC*D], supports pos_buf[1] masking)."""
   dev = hyper_x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   orig = hyper_x.shape[:-1]
@@ -6158,7 +6159,7 @@ def cuda_hc_inject_add(hyper_x: Tensor, sub_out: Tensor, inj_w: Tensor, hc_count
 
 
 def cuda_expand_hyper_x(emb: Tensor, hc_count: int = 4, pos_buf: Tensor | None = None) -> Tensor:
-  """將 [B, T, D] 嵌入展開成 [B, T, HC*D]（支援 pos_buf[1] 遮罩，避免短提示拷貝整個 T_CHUNK）。"""
+  """Expand [B, T, D] embeddings to [B, T, HC*D] (supports pos_buf[1] masking to avoid copying full T_CHUNK on short prompts)."""
   dev = emb.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, D = (int(d) for d in emb.shape)
@@ -6189,7 +6190,7 @@ def cuda_expand_hyper_x(emb: Tensor, hc_count: int = 4, pos_buf: Tensor | None =
 
 def cuda_router_topk(logits: Tensor, k: int = 10, norm_topk: bool = True,
                      num_experts: int | None = None, pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
-  """GPU 端 FP32 Softmax + 精確 Top-K（支援 logits=[M, E+1] 融合 shared_gate 與 pos_buf[1] 遮罩）。"""
+  """GPU FP32 Softmax + exact Top-K (supports logits=[M, E+1] fused shared_gate and pos_buf[1] masking)."""
   dev = logits.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   M, stride = int(logits.shape[0]), int(logits.shape[1])
@@ -6217,7 +6218,7 @@ def cuda_router_topk(logits: Tensor, k: int = 10, norm_topk: bool = True,
 
 
 def cuda_silu_mul(g: Tensor, u: Tensor) -> Tensor:
-  """向量化 float4 SiLU(g) * u。"""
+  """Vectorized float4 SiLU(g) * u."""
   dev = g.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   n = int(g.numel())
@@ -6244,7 +6245,7 @@ def cuda_silu_mul(g: Tensor, u: Tensor) -> Tensor:
 
 
 def cuda_silu_mul_packed(gu: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """對合併張量 [M, 2*O] 執行 SiLU(gu[:, :O]) * gu[:, O:] -> [M, O]（支援 pos_buf[1] 遮罩）。"""
+  """Compute SiLU(gu[:, :O]) * gu[:, O:] -> [M, O] on packed [M, 2*O] tensor (supports pos_buf[1] masking)."""
   dev = gu.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   M, O2 = int(gu.shape[0]), int(gu.shape[1])
@@ -6276,7 +6277,7 @@ def cuda_silu_mul_packed(gu: Tensor, pos_buf: Tensor | None = None) -> Tensor:
 
 
 def cuda_add3(a: Tensor, b: Tensor, c: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """向量化 float4 a + b + c（支援 pos_buf[1] 遮罩）。"""
+  """Vectorized float4 a + b + c (supports pos_buf[1] masking)."""
   dev = a.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   n = int(a.numel())
@@ -6312,7 +6313,7 @@ def cuda_add3(a: Tensor, b: Tensor, c: Tensor, pos_buf: Tensor | None = None) ->
 
 
 def cuda_gather_last_row(x: Tensor, pos_buf: Tensor, out_last_buf: Tensor) -> Tensor:
-  """複製 x[0, pos_buf[1] - 1, :] 至 out_last_buf[0, 0, :]（用於靜態 T_CHUNK prefill 結尾）。"""
+  """Copy x[0, pos_buf[1] - 1, :] to out_last_buf[0, 0, :] (used at the end of static T_CHUNK prefill)."""
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   C = int(x.shape[-1])
@@ -6337,7 +6338,7 @@ def cuda_gather_last_row(x: Tensor, pos_buf: Tensor, out_last_buf: Tensor) -> Te
 def cuda_moe_weighted_sum_add(d: Tensor, weights: Tensor, sh_out: Tensor, sh_gate: Tensor,
                               k: int = 10, sh_gate_stride: int = 1, sh_gate_offset: int = 0,
                               pos_buf: Tensor | None = None) -> Tensor:
-  """融合 MoE top-k 加權加總與 shared expert sigmoid gate 殘差加總。"""
+  """Fused MoE top-k weighted sum and shared-expert sigmoid-gated residual addition."""
   dev = d.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   M, D = int(sh_out.shape[0]), int(sh_out.shape[1])
@@ -6378,7 +6379,7 @@ def cuda_nvfp4_ple_decode(raw_rows_u8: Tensor, scale2_f32: Tensor,
                           row_dim: int = 128) -> Tensor:
   """GPU decode [N_ROWS, row_dim//2 + row_dim//16] uint8 NVFP4 PLE rows to [N_ROWS, row_dim] float32."""
   dev = raw_rows_u8.device
-  assert isinstance(dev, str) and dev.startswith("CUDA"), f"僅支援 CUDA，實得 {dev}"
+  assert isinstance(dev, str) and dev.startswith("CUDA"), f"CUDA device required, got {dev}"
   row_bytes = row_dim // 2 + row_dim // 16
   assert raw_rows_u8.ndim == 2 and int(raw_rows_u8.shape[1]) == row_bytes, f"expected {row_bytes}, got {raw_rows_u8.shape}"
   n_rows = int(raw_rows_u8.shape[0])
@@ -6466,7 +6467,7 @@ def cuda_bf16_ple_decode(raw_rows_u8: Tensor, pos_buf: Tensor | None = None,
 def cuda_ple_gate_and_norm(k: Tensor, v: Tensor, q: Tensor, norm_conv_w: Tensor,
                            hc_count: int = 4, eps: float = 1e-6,
                            pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
-  """融合 PLE 閘控計算與 norm_conv 分組 RMSNorm，回傳 (gated, conv_in)（支援 pos_buf[1] 遮罩）。"""
+  """Fused PLE gating and norm_conv grouped RMSNorm; returns (gated, conv_in) (supports pos_buf[1] masking)."""
   dev = k.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, hc_d = (int(d) for d in k.shape)
@@ -6506,7 +6507,7 @@ def cuda_ple_gate_and_norm(k: Tensor, v: Tensor, q: Tensor, norm_conv_w: Tensor,
 
 def cuda_gdn_recurrence(q: Tensor, k: Tensor, v: Tensor, beta: Tensor, g: Tensor,
                         state: Tensor, reset: bool = False) -> tuple[Tensor, Tensor]:
-  """Gated DeltaNet 遞迴更新（M0b 非原地版本，保留相容性）。"""
+  """Gated DeltaNet recurrence update (out-of-place legacy variant kept for compatibility)."""
   dev = q.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, H_K, K_DIM = (int(d) for d in q.shape)
@@ -6547,7 +6548,7 @@ def cuda_gdn_recurrence_chunkwise_inplace(
     ba_stride: int | None = None, b_offset: int = 0, a_offset: int = 0,
     use_slot_id: bool = False,
 ) -> Tensor:
-  """分塊並行 WY-Transform GDN 遞迴（C=64 TF32 Tensor Core + 精確 FP32 狀態，支援尾塊遮罩與續接）。"""
+  """Chunk-parallel WY-Transform GDN recurrence (C=64 TF32 Tensor Core + exact FP32 state, supports tail masking and continuation)."""
   dev = conv_out.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, C = (int(d) for d in conv_out.shape)
@@ -6607,7 +6608,7 @@ def cuda_gdn_recurrence_fused_inplace(conv_out: Tensor, b_raw: Tensor, a_raw: Te
                                       force_sequential: bool = False,
                                       use_slot_id: bool = False, per_slot_pos: bool = False,
                                       batch_meta: bool = False) -> Tensor:
-  """原地融合 GDN 遞迴更新（T >= 64 且為 64 倍數時走分塊並行 WY TF32 TC；其餘走串列核）。"""
+  """In-place fused GDN recurrence update (uses chunk-parallel WY TF32 TC when T >= 64 and divisible by 64; serial kernel otherwise)."""
   dev = conv_out.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, C = (int(d) for d in conv_out.shape)
@@ -6653,7 +6654,7 @@ def cuda_gdn_recurrence_fused_inplace(conv_out: Tensor, b_raw: Tensor, a_raw: Te
 def cuda_rmsnorm_gated_sigmoid(core: Tensor, z: Tensor, norm_w: Tensor, eps: float = 1e-6,
                                z_stride: int | None = None, z_offset: int = 0,
                                pos_buf: Tensor | None = None) -> Tensor:
-  """融合 GDN 輸出 RMSNorm（直接權重，不加 1）x sigmoid(z)，支援偏移直讀合併 qkvza 與 pos_buf[1] 遮罩。"""
+  """Fused GDN output RMSNorm (direct weights, no +1 offset) * sigmoid(z); supports strided direct read from packed qkvza and pos_buf[1] masking."""
   dev = core.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, H_V, D = (int(d) for d in core.shape)
@@ -6693,7 +6694,7 @@ def cuda_rmsnorm_gated_sigmoid(core: Tensor, z: Tensor, norm_w: Tensor, eps: flo
 
 def cuda_causal_conv1d_silu(x: Tensor, weight: Tensor, state: Tensor, dilation: int = 1,
                             reset: bool = False) -> tuple[Tensor, Tensor]:
-  """因果 depthwise conv1d + SiLU（M0b 非原地版本，保留相容性）。"""
+  """Causal depthwise conv1d + SiLU (out-of-place legacy variant kept for compatibility)."""
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T, C = (int(d) for d in x.shape)
@@ -6728,7 +6729,7 @@ def cuda_causal_conv1d_silu_inplace(x: Tensor, weight: Tensor, state: Tensor, po
                                     dilation: int = 1, x_stride: int | None = None,
                                     use_slot_id: bool = False, per_slot_pos: bool = False,
                                     batch_meta: bool = False) -> Tensor:
-  """原地更新靜態快取的因果 depthwise conv1d + SiLU（支援偏移步距直讀與 pos_buf[1] 遮罩／多路 per-slot / batch_meta）。"""
+  """In-place static-cache causal depthwise conv1d + SiLU (supports strided direct reads, pos_buf[1] masking, and multi-way per-slot / batch_meta)."""
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T = int(x.shape[0]), int(x.shape[1])
@@ -6773,7 +6774,7 @@ def cuda_qsa_prep_and_cache_update_fused(
     use_slot_id: bool = False, per_slot_pos: bool = False,
     batch_meta: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-  """從合併的 fused_qkvi 直讀 Q/gate/K/V/idx_qk，執行 RMSNorm+RoPE、無損 FP16 KV 與環形 idx_k 快取更新。"""
+  """Read Q/gate/K/V/idx_qk directly from packed fused_qkvi, apply RMSNorm+RoPE, and update lossless FP16 KV and ring idx_k caches."""
   dev = fused_qkvi.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T = int(fused_qkvi.shape[0]), int(fused_qkvi.shape[1])
@@ -6823,7 +6824,7 @@ def cuda_qsa_update_idx_blocks(
     use_slot_id: bool = False, per_slot_pos: bool = False,
     batch_meta: bool = False, B_eff: int | None = None,
 ) -> Tensor:
-  """從環形 idx_k_ring 彙整已湊滿 compress_ratio token 的無損 FP16 QSA indexer 區塊鍵，回傳 AFTER 句柄。"""
+  """Aggregate completed compress_ratio-token lossless FP16 QSA indexer block keys from idx_k_ring; returns AFTER handle."""
   dev = idx_k_blk_cache.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   if batch_meta:
@@ -6866,7 +6867,7 @@ def cuda_qsa_indexer_topk(
     per_slot_pos: bool = False,
     batch_meta: bool = False,
 ) -> tuple[Tensor, Tensor]:
-  """靜態形狀 GPU 無損 FP16 QSA Indexer（T>=64 走 FP16 TC；多路 per_slot_pos / batch_meta 走持久化步進）+ 3-pass Radix-Select Top-K。"""
+  """Static-shape GPU lossless FP16 QSA Indexer (FP16 TC for T>=64; persistent stepping for multi-way per_slot_pos / batch_meta) + 3-pass Radix-Select Top-K."""
   dev = iq.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B = int(iq.shape[0])
@@ -7013,7 +7014,7 @@ def cuda_qsa_indexer_topk(
   return res_t[0], res_t[1]
 
 
-# 向後相容別名
+# Backward-compatibility alias
 cuda_qsa_indexer_topk_decode = cuda_qsa_indexer_topk
 
 
@@ -7026,7 +7027,7 @@ def cuda_qsa_flash_attn(
     per_slot_pos: bool = False,
     batch_meta: bool = False,
 ) -> Tensor:
-  """靜態形狀無損 FP16 QSA FlashAttention（支援 B=1、單槽預填充、B>1 per_slot_pos 解碼與 batch_meta 多路 MTP 驗證）。"""
+  """Static-shape lossless FP16 QSA FlashAttention (supports B=1, single-slot prefill, B>1 per_slot_pos decode, and batch_meta multi-way MTP verify)."""
   dev = q.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B = int(q.shape[0])
@@ -7133,7 +7134,7 @@ def cuda_qsa_flash_attn_decode(
 
 
 def cuda_argmax_f32(logits: Tensor, out_tok_buf: Tensor, logits_buf: Tensor) -> tuple[Tensor, Tensor]:
-  """兩階段 argmax 並同步將 logits 複製至 logits_buf，回傳 (out_tok_after, logits_buf_after)。"""
+  """Two-stage argmax with concurrent logits copy into logits_buf; returns (out_tok_after, logits_buf_after)."""
   dev = logits.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   V = int(logits.numel())
@@ -8199,7 +8200,7 @@ def build_mxfp8_gu_silu_smallm_fp32_src(M: int, O: int, I: int, has_pb: bool) ->
 
 def cuda_mxfp8_gate_up_silu_smallm_fp32(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Tensor,
                                         pos_buf: Tensor | None = None) -> Tensor:
-  """單核融合 Shared Expert MXFP8 gate+up+SiLU（零 smem 精確 FP32 Small-M）。"""
+  """Single-kernel fused Shared Expert MXFP8 gate+up+SiLU (zero-smem exact FP32 Small-M)."""
   dev = w_gu_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O2, I = (int(d) for d in w_gu_u8.shape)
@@ -9173,7 +9174,7 @@ def cuda_nvfp4_moe_down_wsum_t1(wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
                                 mid: Tensor, sel: Tensor, weights: Tensor,
                                 sh_out: Tensor, router_sh_logits: Tensor,
                                 sh_gate_off: int = 256) -> Tensor:
-  """逐位一致融合核（支援 M>=1）：K 專家 NVFP4 down + weighted_sum_add（省去中間緩衝與 gsort/wsum 核）。"""
+  """Bit-exact fused kernel (supports M>=1): K-expert NVFP4 down_proj + weighted_sum_add (eliminates intermediate buffer and gsort/wsum kernels)."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   E, O, I_half = (int(d) for d in wd_u8.shape)
@@ -9345,7 +9346,7 @@ def cuda_hc_inject_and_grouped_rmsnorm(hyper_x: Tensor, sub_out: Tensor, inj_w: 
                                        next_norm_w: Tensor, hc_count: int = 4,
                                        eps: float = 1e-6, out_bf16: bool = False,
                                        pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor]:
-  """Tier 1/Prefill 融合核：hc_inject_add + 下一層 grouped_rmsnorm（FP32 或 BF16 輸出，暫存器直通）。"""
+  """Tier 1/Prefill fused kernel: hc_inject_add + next-layer grouped_rmsnorm (FP32 or BF16 output via register pass-through)."""
   dev = hyper_x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   orig = hyper_x.shape[:-1]
@@ -9404,10 +9405,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   int start = tile_meta[tile_id * 3 + 1];
   int cnt = tile_meta[tile_id * 3 + 2];
   if (cnt <= 0) return;
-  int n_mt = (cnt + 15) >> 4;  // 1..4 動態 M-tile，零閒置 warp、零冗餘 MMA
+  int n_mt = (cnt + 15) >> 4;  // 1..4 dynamic M-tiles, zero idle warps, zero wasted MMA
 
   int tid = threadIdx.x;
-  int warp = tid >> 5;   // 0..7 沿 N（每 warp 8 欄 = 每 CTA 64 欄）
+  int warp = tid >> 5;   // 0..7 along N (8 cols per warp = 64 cols per CTA)
   int lane = tid & 31;
   int gq = lane >> 2;
   int lt = lane & 3;
@@ -9431,7 +9432,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
   auto stage_x = [&](int buf, int kc) {{
     int k_base = kc * 128;
-    int total = cnt * 32;  // 每列 128 float = 32 float4
+    int total = cnt * 32;  // 128 floats = 32 float4 per row
     for (int q = tid; q < total; q += 256) {{
       int r = q >> 5;
       int col4 = (q & 31) << 2;
@@ -9715,7 +9716,7 @@ def cuda_nvfp4_moe_tiled_bf16tc_gu(
     x: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
     E: int, K: int, M: int,
 ) -> Tensor:
-  """無損 W4A16 BF16-TC MoE Prefill（WN=8, K_CHUNK=128, TILE_M=64，輸出 rank-ordered [M*K, O]）。"""
+  """Lossless W4A16 BF16-TC MoE Prefill (WN=8, K_CHUNK=128, TILE_M=64, outputs rank-ordered [M*K, O])."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O = int(wg_u8.shape[1])
@@ -9747,7 +9748,7 @@ def cuda_nvfp4_moe_tiled_bf16tc_down(
     mid_rank: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
     E: int, K: int, M: int,
 ) -> Tensor:
-  """無損 W4A16 BF16-TC MoE Prefill Down（零 atomic、100% 決定性 128B 合併寫入 [M, K, O]）。"""
+  """Lossless W4A16 BF16-TC MoE Prefill Down (zero atomics, 100% deterministic 128B coalesced write to [M, K, O])."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O = int(wd_u8.shape[1])
@@ -11957,7 +11958,7 @@ def cuda_write_tap_slice_bf16(dst_taps_bf16: Tensor, src_f32: Tensor, tap_idx: i
 
 
 def get_kernel_sources() -> dict[str, str]:
-  """回傳 Qwen4-35B-A3B 供 nvcc -arch=sm_121a --ptxas-options=-v 稽核 spill 的所有代表性 kernel 原始碼。"""
+  """Return all representative Qwen4-35B-A3B kernel sources for nvcc -arch=sm_121a --ptxas-options=-v spill auditing."""
   _, s_nv_single = build_nvfp4_sep_gemv_src(512, 2048, 1, False, True)
   _, s_nv_routed = build_nvfp4_sep_gemv_src(2048, 512, 8, True, True)
   _, s_nv_gu = build_nvfp4_moe_gate_up_silu_src(512, 2048, 8, True)

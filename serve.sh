@@ -8,12 +8,15 @@ PGID_FILE="${PGID_FILE:-$LOG_DIR/server.pgid}"
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8892}"
-MODEL="${MODEL:-/mnt/x10/qwen4-35b-a3b/packed}"
+MODEL="${QWEN4_MODEL_DIR:-${MODEL:-./models/qwen4-35b-a3b/packed}}"
 MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
 MAX_CONTEXT="${MAX_CONTEXT:-262144}"
 MAX_BATCH="${MAX_BATCH:-4}"
 MTP="${MTP:-1}"
 MTP_K="${MTP_K:-2}"
+DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
+DFLASH2_FMT="${DFLASH2_FMT:-mxfp8}"
+ADAPTIVE_TV="${ADAPTIVE_TV:-1}"
 DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
 PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
@@ -22,19 +25,29 @@ DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
 MAX_CHECKPOINTS="${MAX_CHECKPOINTS:-16}"
 MAX_CHECKPOINT_GB="${MAX_CHECKPOINT_GB:-4.0}"
 WARMUP="${WARMUP:-1}"
-TINYGRAD_DIR="${TINYGRAD_DIR:-/home/termtek/repos/tinygrad}"
-PYTHON_BIN="${PYTHON_BIN:-/home/termtek/repos/tinygrad/.venv/bin/python}"
+TINYGRAD_DIR="${TINYGRAD_DIR:-}"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+    PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+  else
+    PYTHON_BIN="$(command -v python3)"
+  fi
+fi
 CUDA_BIN="${CUDA_BIN:-/usr/local/cuda/bin}"
 WAIT_SECONDS="${WAIT_SECONDS:-240}"
 
 if [[ -d "$CUDA_BIN" && ":$PATH:" != *":$CUDA_BIN:"* ]]; then
   export PATH="$CUDA_BIN:$PATH"
 fi
-export PYTHONPATH="$ROOT_DIR:$TINYGRAD_DIR${PYTHONPATH:+:$PYTHONPATH}"
+if [[ -n "$TINYGRAD_DIR" ]]; then
+  export PYTHONPATH="$ROOT_DIR:$TINYGRAD_DIR${PYTHONPATH:+:$PYTHONPATH}"
+else
+  export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 build_cmd() {
   if [[ ! -d "$MODEL" ]]; then
-    echo "error: model dir not found: $MODEL" >&2
+    echo "error: model dir not found: $MODEL (set QWEN4_MODEL_DIR or MODEL to your packed checkpoint directory)" >&2
     exit 1
   fi
   local mtp_flag="--mtp"
@@ -61,6 +74,16 @@ build_cmd() {
     --max-checkpoint-gb "$MAX_CHECKPOINT_GB"
     "$warmup_flag"
   )
+  if [[ -n "$DFLASH2" ]]; then
+    if [[ ! -d "$DFLASH2" ]]; then
+      echo "error: DFlash2 dir not found: $DFLASH2 (set QWEN4_DFLASH2_DIR or DFLASH2 to your drafter directory)" >&2
+      exit 1
+    fi
+    SERVER_CMD+=(--dflash2 "$DFLASH2" --dflash2-fmt "$DFLASH2_FMT")
+    if [[ "$ADAPTIVE_TV" == "0" ]]; then
+      SERVER_CMD+=(--no-adaptive-tv)
+    fi
+  fi
 }
 
 stop_server() {
@@ -110,7 +133,7 @@ start_background() {
 
   for i in $(seq "$WAIT_SECONDS"); do
     if curl -sf -m 2 "http://${probe_host}:${PORT}/health" >/dev/null 2>&1; then
-      echo "server ready in ${i}s (pgid=$pid, http://${probe_host}:${PORT}, model=$MODEL_ALIAS, max_ctx=$MAX_CONTEXT, max_batch=$MAX_BATCH, mtp=$MTP)"
+      echo "server ready in ${i}s (pgid=$pid, http://${probe_host}:${PORT}, model=$MODEL_ALIAS, max_ctx=$MAX_CONTEXT, max_batch=$MAX_BATCH, mtp=$MTP${DFLASH2:+, dflash2=$DFLASH2})"
       return 0
     fi
     if ! kill -0 "$pid" 2>/dev/null; then

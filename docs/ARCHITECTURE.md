@@ -1,0 +1,180 @@
+# Architecture & Kernel Systems Reference
+
+This document details the model layout, packed quantization formats, `sm_121a` CUDA/PTX kernel architecture, NVMe PLE streaming pipeline, CUDA Graph execution model, speculative decoding engines (Hybrid MTP and DFlash2), and HTTP serving internals of `qwen4-35b-a3b-dgx-spark-tinygrad`.
+
+## 1. Hardware Target & Dependency Model
+
+- **Target Hardware**: Single NVIDIA DGX Spark (GB10, Blackwell `sm_121a`, 48 SMs, 128 GiB unified LPDDR5X / ~121 GiB OS-visible, `273 GB/s` theoretical peak memory bandwidth, practical DRAM ceiling `~235–244 GB/s`).
+- **Software Stack**: Stock upstream [TinyGrad](https://github.com/tinygrad/tinygrad) (`tinygrad/tinygrad@bbb064c`, unmodified HCQ runtime), NumPy, and Python 3.12 standard library (`urllib3` optional only for `verify_bf16_ref_40l.py`). Zero PyTorch, zero `transformers`, zero `tiktoken`, zero `safetensors`, zero vLLM, and zero SGLang.
+- **Compilation & Graph Execution Strategy**: The engine prioritizes single-node GB10 throughput over pure-UOp backend portability. Hot kernels are emitted through TinyGrad `Tensor.custom_kernel` with `sm_121a` PTX (architecture overridable via `QWEN4_NVCC_ARCH`), audited at **132/132 kernels with `0B/0B` PTXAS register spills** and 0 `compute-sanitizer` (`memcheck` / `racecheck` / `synccheck`) errors/hazards, and dispatched via CUDA Driver `cuGraphLaunch` (`cuda_runtime.py`) to eliminate Python and kernel-launch overhead across 40 layers.
+- **Tokenizer & Chat Protocol**: `tokenizer_qwen4.py` loads `tiktoken.model` (`248,044` base BPE ranks) + `tokenizer_config.json` (`276` reserved/special slots -> `248,320` vocab) in pure Python. `encoding_qwen4.py` encodes OpenAI chat messages and tool schemas as typed `EncodeSegment(text, allow_special)` spans so user payload can never inject control tokens.
+
+## 2. Qwen4-35B-A3B Model Architecture & Packed Layout
+
+Source checkpoint: [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`qwen4_moe`, Apache-2.0, 33 safetensors shards, `1,466` tensors, `105.842 GiB` BF16).
+
+### Layer Topology (`40` Layers)
+
+```text
+Input token_id -> embed_tokens (248,320 x 2048, BF16) -> expand_hyper_x (4 streams)
+  Repeat 10 blocks (layers 0..39):
+    3 x Gated DeltaNet (GDN) layers  [layers 0,1,2; 4,5,6; ...; 36,37,38]
+      - Layer 1 additionally fuses Per-Layer N-gram Embedding (PLE) from NVMe
+    1 x Qwen Sparse Attention (QSA) layer [layers 3, 7, 11, ..., 39]
+    Every layer wraps Attention/Recurrence and 256E MoE inside 4-stream Hyper-Connections (HC)
+Final RMSNorm -> lm_head (248,320 x 2048, lossless 12-bit bf16x)
+Optional: Built-in 1-layer Hybrid MTP head OR standalone 5-layer DFlash2 drafter
+```
+
+| Subsystem | Architectural Dimensions | Precision / State Format |
+|---|---|---|
+| **Backbone** | `40` layers, `hidden_size = 2048`, `vocab_size = 248,320`, native `max_position_embeddings = 1,048,576` (1M) | Activations FP32 / BF16 |
+| **Gated DeltaNet (30L)** | `H_K = 16`, `H_V = 32` (`GROUP = 2`), `head_dim = 128`, `conv_kernel = 4` | MXFP8 projections; **FP32** recurrence state (`H_V x 128 x 128`) & conv state |
+| **Qwen Sparse Attention (10L)** | `H_Q = 16`, `H_KV = 2`, `head_dim = 256`, `partial_rotary_factor = 0.25` (RoPE 64 dims, `rope_theta = 10,000,000`). Compressed Indexer: `4Q / 1K`, `indexer_head_dim = 128`, `indexer_budget = 2048`, `indexer_compress_ratio = 4` | MXFP8 projections; **lossless FP16** KV cache + compressed indexer block/ring caches; deterministic radix Top-K when `pos > 2048` |
+| **Mixture of Experts (40L)** | `256` routed experts (`top-8`, `moe_intermediate_size = 512`) + `1` shared expert (`512`) | Routed experts **NVFP4** (`E2M1` + `E4M3` block-16 + FP32 tensor scale); shared expert **MXFP8**; router weights FP32/BF16 |
+| **Hyper-Connections (80x)** | `hc_count = 4` streams, `hc_lowrank = 256` (`attn_hc` + `mlp_hc` per layer) | **Lossless 12-bit `bf16x`** |
+| **PLE (`layers.1`)** | `128` shards -> `160,003,584 x 128` (`16` heads, `ngram_size = 3`, `D=3` dilated causal `conv_kernel = 4`) | **MXFP8** (`132 B/row`) flat NVMe file (`19.670 GiB`) |
+| **LM Head** | `248,320 x 2048` (`lm_head`), optional NVFP4 draft head for MTP/DFlash2 | Target: **lossless 12-bit `bf16x`**; Draft head: **NVFP4** |
+
+### Packed Artifact Breakdown (`41.02 GiB` Total)
+
+Built by `pack_qwen4.py` (skipping vision towers unless `--include-vision`):
+
+- **GPU Weight Shards (23 safetensors shards)**: **`21.347 GiB`** (all 40 layers + 1L Hybrid MTP + `embed_tokens` + `lm_head`).
+- **NVMe PLE Flat Table (`ple_packed_mxfp8.bin`)**: **`19.670 GiB`** (`160,003,584` rows x `132 B`).
+- **Verified Quantization Cosine Floor (`pack_report.json`)**:
+  - NVFP4 routed experts (`123/123` tensors): `min cos = 0.995468`
+  - MXFP8 dense projections (`328/328` tensors): `min cos = 0.999611`
+  - MXFP8 PLE table: `min cos = 0.999645`
+
+## 3. Kernel Suite Map
+
+`cuda_kernels_qwen4.py` (`12,179` LOC, `99` CUDA template definitions) paired with `bf16x_qwen4.py` (`1,691` LOC) and `quant_sm121.py` (`350` LOC) forms **132 audited `sm_121a` CUDA/PTX kernels**, every one verified at `0B/0B` PTXAS register spills via `test_m0_qwen4.py::test_02_sm121a_zero_spill_audit`.
+
+| Module & Line Range | Section / Functional Group | Key Kernels & Responsibilities |
+|---|---|---|
+| `cuda_kernels_qwen4.py:171–420` | Dynamic Activation Quantizers | `_QUANT_MXFP8_TMPL`, `_QUANT_NVFP4_TMPL` (on-the-fly MXFP8 `UE8M0` and NVFP4 block-16 quantizers for prefill TC paths) |
+| `cuda_kernels_qwen4.py:421–1572` | MoE Routing, Sort & NVFP4 Expert GEMV/GEMM | `_MOE_GROUP_SORT_TILES_TMPL`, `_NVFP4_SEP_GEMV_TMPL`, `_NVFP4_MOE_GATE_UP_SILU_TMPL`, `_NVFP4_MOE_GROUPED_TC_GU/DOWN_TMPL`, experimental FP4-TC MoE |
+| `cuda_kernels_qwen4.py:1573–2486` | Dense MXFP8/BF16 GEMV/GEMM & Core Ops | `_MXFP8_GEMV_TMPL`, `_MXFP8_GATE_UP_SILU_TMPL`, `_MXFP8_GEMM_TC_TMPL`, `_GROUPED_RMSNORM_TMPL`, `_HC_INJECT_ADD_TMPL`, `_ROUTER_TOPK_TMPL` (256E top-8), `_SILU_MUL_TMPL` |
+| `cuda_kernels_qwen4.py:2487–2594` | PLE Decode & Gated Norm | `_PLE_BF16_DECODE_TMPL`, `_PLE_GATE_AND_NORM_TMPL` (NVMe MXFP8/BF16 decode + `D=3` dilated conv1d + gating) |
+| `cuda_kernels_qwen4.py:2595–3382` | Gated DeltaNet (`GROUP=2`, FP32 State) | `_GDN_RECURRENCE_TMPL`, `_GDN_RECURRENCE_FUSED_INPLACE_TMPL`, `_GDN_CHUNK_PREP_WY_TMPL`, `_GDN_CHUNK_STATE_TF32_TMPL`, `_RMSNORM_GATED_SIGMOID_TMPL`, `_CAUSAL_CONV1D_SILU[_INPLACE]_TMPL` |
+| `cuda_kernels_qwen4.py:3383–4770` | QSA Sparse Attention, Indexer & Argmax | `_QSA_PREP_CACHE_FUSED_TMPL`, `_QSA_UPDATE_IDX_BLKS_TMPL`, `_QSA_IDX_SCORE[_BATCH/_TC]_TMPL`, `_QSA_IDX_RADIX_TOPK_TMPL` (deterministic 2048-budget radix Top-K), `_QSA_FLASH_PREFILL_GQA_TC_TMPL`, `_QSA_FLASH_DECODE_GQA_S1/S2_TMPL`, `_ARGMAX_STAGE1/2_TMPL` |
+| `cuda_kernels_qwen4.py:4771–7172` | Source Builders & Python Launchers | Parameterized kernel builders, dispatch routers (`cuda_mxfp8_dense_gemm`, MoE/GDN/QSA launchers), `Tensor.custom_kernel` wrappers |
+| `cuda_kernels_qwen4.py:7173–7868` | **M2**: 1-Layer Hybrid MTP & Multi-Slot Verify | `_EMBED_LOOKUP_TMPL`, `_RMSNORM_1D_TMPL`, `_MTP_ADD_BROADCAST_TMPL`, `_CAUSAL_CONV1D_SILU_VERIFY_TMPL`, `_GDN_RECURRENCE_VERIFY_TMPL`, `_ARGMAX_BATCH_STAGE1/2_TMPL`, `_COPY_SLOT_TO_ZERO_TMPL` |
+| `cuda_kernels_qwen4.py:7869–9776` | **M2.5 / Stage 2C**: Unified Exact-FP32 Small-M, Compact MoE & W4A16 Prefill MoE | `_MXFP8_GEMM_SMALLM_FP32[_2R]_TMPL`, `_MXFP8_GU_SILU_SMALLM_FP32_TMPL`, `_MXFP8_GEMM_SMALLM_BF16TC_TMPL` (`M=13..16`), `_MOE_GROUP_SORT_COMPACT_TMPL`, `_NVFP4_MOE_COMPACT_GU_SILU_TMPL`, `_NVFP4_MOE_COMPACT_DOWN[_NIT1_R4]_TMPL`, `_NVFP4_MOE_DOWN_WSUM_T1_TMPL`, `_HC_INJECT_GROUPED_RMSNORM_TMPL`, `_NVFP4_MOE_TILED_BF16TC_GU/DOWN_TMPL` (`TILE_M=64, WN=8`, zero-atomic) |
+| `cuda_kernels_qwen4.py:9777–11097` | **M3**: Multi-Way Batched Verify, `shx1r` Draft Head, 2-Phase RO GDN & GPU Top-K | `_NVFP4_SMALLM_GEMM[_SHX/_SHX1R]_TMPL`, `_CAUSAL_CONV1D_SILU_VERIFY_BATCH_TMPL`, `_GDN_RECURRENCE_VERIFY_RO_TMPL`, `_GDN_RECURRENCE_COMMIT_TMPL`, `_COPY_SLOT_TO_BASE_TMPL`, `_TOPK_BATCH_STAGE1/2_TMPL` (`K=64`) |
+| `cuda_kernels_qwen4.py:11098–12179` | **DFlash2**: Pure-TinyGrad Block-Diffusion Drafter Kernels | `_DFLASH2_CONV_TMPL`, `_DFLASH2_SWIGLU_TMPL`, `_DFLASH2_BLOCK_QKV_TMPL`, `_DFLASH2_CTX_KV_TMPL`, `_DFLASH2_ATTN_PART/MERGE_TMPL`, `_DFLASH2_TOP16_PART/MERGE_TMPL`, `_DFLASH2_SELECT_TMPL`, `_WRITE_TAP_SLICE_BF16_TMPL` |
+| `bf16x_qwen4.py:1–1691` | Lossless 12-Bit `bf16x` Format & HC/LM-Head Kernels | `pack_bf16_to_bf16x`, `cuda_dense_bf16x_gemm`, `cuda_bf16x_hc_down_inj`, `cuda_bf16x_hc_up_mix` |
+| `cuda_runtime.py:1–1205` | Compilation, Pinned Memory & CUDA Graph Runners | `Qwen4DecodeGraphRunner`, `Qwen4PrefillGraphRunner`, `Qwen4BatchDecodeGraphRunner`, `Qwen4BatchMTPGraphRunner`, `Qwen4DFlash2VerifyGraphRunner`, `SimpleCUDAGraph` |
+
+## 4. Lossless 12-Bit `bf16x` Compression
+
+`lm_head` (`248,320 x 2048` -> `970 MiB` in BF16) and the 80 Hyper-Connection projections (`hc_down` / `hc_up`) are sensitive to quantization error yet strictly memory-bandwidth-bound at small `M`. `bf16x_qwen4.py` compresses BF16 matrices to **12 bits per element (25% bandwidth reduction, 0-bit lossless reconstruction)**:
+
+1. **Tile Packing (`pack_bf16_to_bf16x`)**: Weights are grouped into `8 x 8` micro-tiles matching warp `ldmatrix` / `mma.sync.aligned.m16n8k16` geometry. For each tile:
+   - Each BF16 value splits into `(sign[1], exp[8], mantissa[7])`.
+   - The `sign + mantissa` (8 bits) packs verbatim into `sm_buf` (`uint2` per 8 elements).
+   - If the tile's exponent span fits within 4 bits relative to a per-tile base exponent `hb`, the 4-bit exponent deltas pack into `exp_buf` (`uint32` for 8 elements), and `hdr_buf` records `hb >= 0`.
+   - Outlier tiles whose exponent spread exceeds 15 set the sign bit in `hdr_buf` (`h < 0`) and store their exact raw BF16 values in `raw_buf` as a lossless fallback.
+2. **Inline PTX Streaming Decode**:
+   - `bf16x_ldg` issues predicated `ld.global.nc.L1::no_allocate` vector loads (`v4.u32` on raw fallback, `v2.u32 + u32` on compressed tiles) so streaming weight reads never thrash L1/L2 caches holding activations or KV caches.
+   - `bf16x_dec` reconstructs 8 exact BF16 values in registers using `__byte_perm` + `mad.lo.u32` (`bf16x_mad_imm`) with zero branches.
+3. **Prefill & Decode Specialization**:
+   - Decode LM head reaches **`230.3 GB/s`** inside the 40L CUDA Graph (`84.4%` of GB10 theoretical peak).
+   - `cuda_bf16x_hc_down_inj` handles `1 <= M <= 8` in decode (`198.5 GB/s`, `T=4 / T=1 = 1.01x`) and scales across all 48 SMs in prefill (`80x HC down_inj` at `T=1024`: `19.8 ms`).
+   - `cuda_bf16x_hc_up_mix` uses a register-reduced `64 x 64` tiling (`178 -> 80` regs, `0B` spills, `210.9 GB/s` decode, `26.5 ms` across 80 prefill calls at `T=1024`).
+
+## 5. NVMe PLE Pipeline and Two-Stage Graph Overlap
+
+Qwen4 places a `160,003,584 x 128` Per-Layer N-gram Embedding (PLE) table at `layers.1`. Storing it in unified LPDDR5X RAM would consume `19.67 GiB` (MXFP8) or `38.15 GiB` (BF16) and displace KV cache capacity. Worse, standard buffered Linux file I/O (`pread` / `mmap`) pulls accessed 4 KiB pages into the OS page cache, causing unbounded unified-memory pressure on DGX Spark.
+
+`ple_nvme.py` eliminates both problems:
+
+1. **`O_DIRECT` + `io_uring` Batch Reader (`_IoUringBatchReader`)**:
+   - Opens `ple_packed_mxfp8.bin` with `O_DIRECT` and allocates 4 KiB-aligned bounce buffers.
+   - Given a batch of token n-gram hashes (`row_ids` / `batch_row_ids`), missing rows are sorted by disk offset and coalesced into aligned 4 KiB page spans submitted in a single `io_uring_enter` syscall.
+   - Verified via Linux `mincore(2)` (`count_resident_pages`) across all tests, CLI runs, and multi-hour server benchmarks: **`mincore_pages = 0`**.
+2. **Bounded `2 GiB` S3-FIFO Hot Cache (`PLEStorage`)**:
+   - Uses a fixed-memory S3-FIFO (Small/Main/Ghost queues) cache sized by `--ple-cache-mb` (default `2048 MiB`, holding ~15M hot 132 B rows) in pinned/owned memory to serve recurring n-grams without disk I/O while keeping total host RAM strictly bounded.
+3. **Two-Stage CUDA Graph Overlap (`PLEPrefetcher` + Graph Runners)**:
+
+```text
+Host Thread (PLEPrefetcher) : [ compute n-gram row_ids -> S3-FIFO / O_DIRECT io_uring -> copy to pinned buf ]
+                                                    | (overlapped with Layer 0 GPU compute)
+GPU Stream (cuGraphLaunch)  : [ Pre-Graph: embed + Layer 0 (GDN+MoE+HC) ] --(event sync)--> [ Post-Graph: H2D PLE + Layers 1..39 + LM Head ]
+```
+
+Because `PLE` is consumed at `layers.1`, every decode and verify runner splits the 40-layer forward pass into a **Pre-Graph** (`embed_tokens` + `layers.0`, ~20 graph nodes) and a **Post-Graph** (`layers.1..39` + `lm_head`, ~708–786 graph nodes). Launching the Pre-Graph immediately hides NVMe `io_uring` latency behind Layer 0 compute.
+
+## 6. Zero-ULP Small-M Unification and Two-Phase GDN Verify
+
+### Unified Small-M MXFP8 & MoE Dispatch (Stage 2C)
+
+Naive speculative verification changes floating-point reduction trees between `M=1` (GEMV) and `M=4/8` (GEMM), introducing 1–2 ULP drift that can flip borderline argmax tokens across 40 layers. Stage 2C eliminates this divergence:
+
+- **MXFP8 Dense Projections (`cuda_mxfp8_dense_gemm`)**:
+  - `1 <= M <= 12`: Always dispatches `cuda_mxfp8_dense_gemm_smallm_fp32` (256B-coalesced weight loads, zero shared memory, exact FP32 warp reduction). Because `M=1`, `M=4`, `M=8`, and `M=12` execute identical K-reduction order per output row, target logits achieve **0-ULP bit-exact parity across `B=1 == T_v=4 == T_v=8`** (and `B=2 x T_v=4`, `M=8`).
+  - `13 <= M <= 16` (e.g., Batched DFlash2 `B=4 x T_v=4`, `M=16`): Dispatches zero-smem W8A16 BF16 Tensor Core `cuda_mxfp8_dense_gemm_smallm_bf16tc`.
+  - `17 <= M < 128`: Dispatches W8A16 BF16 Tensor Core `cuda_mxfp8_dense_gemm_tc`.
+  - `M >= 128` (Prefill): Dispatches `128 x 128` hardware `sm_121a` W8A8 MXFP8 Tensor Core (`cuda_mxfp8_dense_gemm_128x128_hw`).
+- **NVFP4 Routed MoE Dispatch**:
+  - `1 <= M <= 4` (decode): Single-kernel fused `cuda_nvfp4_moe_down_wsum_t1` (saves `1.6 ms` GPU time and `120` graph nodes vs compact-grouped on 40L).
+  - `5 <= M <= 16` (batch decode & speculative verify): Compact active-expert scheduler `cuda_moe_group_sort_compact` (`grid_y = min(E, M*K)`) + `compact_gu_silu` (`212.3 GB/s`) + `compact_down_nit1_r4` (`201.6 GB/s`, 4 rows/warp, 1 iteration).
+  - `M >= 128` (Prefill): **Lossless W4A16 BF16-TC Tiled MoE** (`TILE_M=64, WN=8, K_CHUNK=128`, zero atomics, 100% deterministic) paired with fused `hc_inject_and_grouped_rmsnorm` (BF16 output, `235 GB/s`). Avoids 4-bit activation quantization distortion while delivering bit-identical logits across `chunk = 256 / 512 / 1024` (`cos = 1.00000000`, `max_abs = 0.00e+00`).
+
+### Two-Phase Read-Only GDN Verify + Compact Commit
+
+In speculative decoding over 30 GDN layers, each layer holds an FP32 recurrent state of `32 x 128 x 128 x 4 B = 2.0 MiB` (`60 MiB` across 30 layers per slot). Writing speculative states for all `T_v` steps to separate rollback slots (`T_v x 60 MiB` of DRAM traffic) destroys memory bandwidth on GB10.
+
+Instead, the engine runs a **2-phase verify/commit protocol**:
+
+1. **Phase 1 — Read-Only Verify (`_GDN_RECURRENCE_VERIFY_RO_TMPL`)**: Reads each active slot's base FP32 GDN state **read-only** into registers, steps the recurrence through `t = 0 .. T_v-1` purely in registers to emit all `T_v` layer outputs, and writes only the tiny per-step scalar/vector projections (`q/k/v/beta/g`, `CACHE_STRIDE = H_K*128 + H_V*128 + 2*H_V` floats per step) to a compact `step_cache`. Zero extra state writes during verify.
+2. **Phase 2 — Compact Commit (`_GDN_RECURRENCE_COMMIT_TMPL`)**: After rejection sampling determines `n_accept` (`1 <= n_accept <= T_v`), a lightweight `SimpleCUDAGraph` replays only `n_accept` steps from `step_cache` in-place onto `state_base` across all 30 GDN layers in **`0.663 ms`** total GPU time.
+
+## 7. Speculative Decoding: Hybrid MTP & Multi-Way Batched DFlash2
+
+### Built-in 1-Layer Hybrid MTP (`--mtp`, default `K=2`)
+
+- Uses Qwen4's native 1-layer QSA MTP head (`MTPWeights`) plus an NVFP4 draft LM head (`cuda_nvfp4_smallm_gemm`).
+- Managed uniformly for `B in {1, 2, 4}` by `Qwen4BatchMTPGraphRunner`, with per-slot private rollback buffers (`phys(slot, t) = slot if t==0 else (max_batch + slot*(T_v-1) + (t-1))`) and seamless dynamic transitions across arbitrary slot subsets (`B=1 <-> B=2 <-> B=4`).
+
+### Pure-TinyGrad DFlash2 (`--dflash2`, `RadixArk/Qwen4-35B-A3B-Dflash2`)
+
+`dflash2_qwen4.py` implements the 5-layer block-diffusion speculative drafter (`block_size = 8`, `depth = 7` drafted tokens per cycle, `sliding_window = 2048`, `selector_rank = 256`, `selector_top_k = 16`, `head_dim = 128`, MXFP8 weights by default) completely in TinyGrad + `sm_121a` CUDA kernels:
+
+1. **Target Feature Taps**: During target prefill and verify, `_WRITE_TAP_SLICE_BF16_TMPL` captures post-HC-mix hidden states at `tap_capture_layers = tuple(k + 1 for k in target_layer_ids)` into a per-slot ring buffer (`win = 2048`) and ingests them via `_DFLASH2_CONV_TMPL` + `_DFLASH2_CTX_KV_TMPL` (`0.179 ms` GPU).
+2. **5-Layer Block-Diffusion Draft Graph**: Captured as a `SimpleCUDAGraph` executing all 5 drafter layers (`_DFLASH2_BLOCK_QKV_TMPL`, split-K `_DFLASH2_ATTN_PART/MERGE_TMPL`, `_DFLASH2_TOP16_PART/MERGE_TMPL` + `_DFLASH2_SELECT_TMPL`, `_DFLASH2_SWIGLU_TMPL`) followed by the NVFP4 draft LM head (`1.369 ms / 209.1 GB/s`). Total 5L `draft_graph` latency: **`2.931 ms`**.
+3. **Adaptive `T_v in {4, 8}` (`B=1`)**: Each request tracks an exponential moving average of accepted tokens (`dflash2_ema_acc`). High-acceptance regimes (code, structured reasoning) run `T_v=8` (`30.789 ms` full GPU step: `2.931 draft + 0.179 ingest + 0.663 commit + 27.016 verify`); low-acceptance regimes (dense prose, multilingual) dynamically drop to `T_v=4` (`26.825 ms` full GPU step: `23.052 ms` verify) without recompiling or breaking 0-ULP target parity (`B=1 == T_v=4 == T_v=8`).
+4. **Multi-Way Batched DFlash2 (`B=2` & `B=4` in `server_qwen4.py`)**:
+   - **`B=2` (`T_v=4, M=8`)**: Stays inside the `1 <= M <= 12` exact-FP32 MXFP8 regime, preserving **0-ULP bit-exact parity against `B=1`**.
+   - **`B=4` (`T_v=4, M=16`)**: Target verify uses zero-smem `cuda_mxfp8_dense_gemm_smallm_bf16tc` (`M=16`) and compact NVFP4 MoE; the batched drafter projects all `4 x 7 = 28` draft positions (`M=28`) in a **single weight-read** NVFP4 draft LM head kernel (`_NVFP4_SMALLM_GEMM_SHX1R_TMPL`, `shx1r` shared-X single-read).
+   - Warmup pre-captures graphs for `B=1` (`T_v=8` & `T_v=4`), `B=2` (`T_v=4`), and `B=max_batch` (`T_v=4`), plus compact decode fallback graphs for requests nearing `max_context`.
+
+## 8. Execution Contracts and Prefix Checkpoint Cache
+
+### Dual Execution Contracts
+
+The repository enforces two cleanly separated execution contracts so core model parity never drifts from serving defaults:
+
+- **Contract A (Core API & CLI: `load_qwen4_packed()`, `run_qwen4.py`)**:
+  - Defaults to `enable_mtp=False`, pure `B=1` 2-stage overlapped CUDA Graph (Gates 1, 2, 3).
+  - Speculative decoding is opt-in via `--mtp` (`K=2`, `verify_moe=grouped`, `draft_lm_head=nvfp4`) or `--dflash2 <dir>`.
+  - Multi-way batching (`generate_batch_greedy()` / `--bench-batch 1,2,4,8`) uses unified `batch_meta` heterogeneous-position graphs and automatically frees old KV buffers on `batch_size` resize.
+- **Contract B (OpenAI HTTP Server: `server_qwen4.py` / `serve.sh`)**:
+  - Defaults to `max_context=262144`, `max_batch=4`, `mtp=True (K=2)` (superseded when `--dflash2` is passed), `PrefixCheckpointCache` (`16` entries / `4.0 GiB`), chunked prefill interleaving (`1024`-token chunks interleaved between active decode steps to prevent head-of-line blocking), and Qwen4 thinking defaults (`default_reasoning_effort=high`, `default_max_tokens=16384`, `default_temperature=0.6`, `default_top_p=0.95`, `default_top_k=20`).
+  - **GPU Exact Top-64 Sampling**: Inside the CUDA Graph, `cuda_topk_batch_f32` (`K=64`) returns sorted top-64 probabilities/indices so requests with `temperature > 0`, `1 <= top_k <= 64`, and no frequency/presence/repetition penalties avoid `4–12 MB` FP32 logits DtoH transfers. Explicit `top_k=0`, `top_k > 64`, or any penalty falls back automatically to full 248,320-vocab FP32 sampling.
+- **Shared Contracts**:
+  - **Stop tokens**: Default `stop_ids = {eos_token_id, eot_token_id} = {248044, 248046}` whenever unspecified.
+  - **Prefill precision**: `prefill_w4a4_moe=False`, `prefill_chunk_size=1024` (W8A8 MXFP8 dense + lossless W4A16 BF16-TC MoE; bit-identical across `chunk=256/512/1024`). Experimental W4A4 FP4-TC MoE remains opt-in via `prefill_w4a4_moe=True`.
+  - **Context**: `256K` (`262,144`) lossless FP16 KV is the primary serving/tuning baseline; native `1M` (`1,048,576`, `u64` QSA index arithmetic) is verified end-to-end.
+
+### `PrefixCheckpointCache` (`32 MiB` Pinned Host Staging)
+
+Multi-turn agent loops repeatedly re-send long conversation prefixes. `PrefixCheckpointCache` (`model_qwen4.py`) snapshots and restores all **11 GPU state families** bit-for-bit (`max_abs = 0.0`):
+
+- 30L GDN FP32 recurrence states + causal conv1d tail states
+- Layer 1 PLE dilated conv1d state (`D=3`, exact `mod 4` phase preservation)
+- 10L QSA FP16 K/V caches + compressed indexer `idx_k_blk` & `idx_k_ring` tails (supporting `pos > 2048` and arbitrary non-4-aligned split positions)
+- Optional 1L MTP QSA KV + indexer state, OR DFlash2 target-tap ring buffer (`dflash2_ring_u16`)
+
+Transfers stream through a reusable **`32 MiB` pinned host staging buffer** (`_alloc_pinned_np`), cutting capture latency on a `113.9 MiB` (`pos=2290`) state snapshot from `~542 ms` (pageable) to **`30.7 ms` median (`9.5 ms` warm)** and restore to **`17.2 ms` median** (`17.7x–57x` speedup), with `0.0` bit error against cold execution.

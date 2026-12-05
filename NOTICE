@@ -1,0 +1,7 @@
+qwen4-35b-a3b-dgx-spark-tinygrad
+
+This product includes or interoperates with the following third-party works:
+
+- `encoding_qwen4.py`: adapted from `Qwen/Qwen4-35B-A3B` (Apache License 2.0).
+- Standalone DFlash2 block-diffusion drafter checkpoint format compatibility:
+  `RadixArk/Qwen4-35B-A3B-Dflash2`.

@@ -1,3 +1,4 @@
+# Adapted from Qwen/Qwen4-35B-A3B (Apache-2.0).
 """Qwen4 chat protocol encoder.
 
 Input  : OpenAI-compatible messages (+ optional ``tools``).
@@ -14,7 +15,7 @@ Why segments instead of a flat string + ``allowed_special="all"``?
 The module has no hard dependency on the tokenizer: segment construction is
 pure Python. Tokenization is done lazily through any object exposing
 ``tokenize_segment(text, allow_special=bool)`` (see
-``tokenization_qwen4.Qwen4Tokenizer``).
+``tokenizer_qwen4.Qwen4Tokenizer``).
 """
 
 from __future__ import annotations
@@ -81,7 +82,7 @@ class TokenizerProtocol(Protocol):
     `allow_special=True`  -> recognize special-token strings (scaffolding).
     `allow_special=False` -> encode ordinarily; special-looking substrings stay
                              plain bytes and are never treated as control tokens.
-    (`tokenization_qwen4.Qwen4Tokenizer` satisfies this.)
+    (`tokenizer_qwen4.Qwen4Tokenizer` satisfies this.)
     """
 
     def tokenize_segment(

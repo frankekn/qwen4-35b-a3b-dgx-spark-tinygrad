@@ -1,0 +1,16 @@
+[project]
+name = "qwen4-35b-a3b-dgx-spark-tinygrad"
+version = "0.1.0"
+description = "TinyGrad CUDA inference engine for Qwen4-35B-A3B on NVIDIA DGX Spark (GB10 sm_121a)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "numpy>=2.0",
+  "tinygrad",
+]
+
+[project.optional-dependencies]
+verify = [
+  "urllib3>=2.0",
+]

@@ -6,7 +6,8 @@ Architecture (verified against HF modeling_qwen4_moe.py):
 - 4-stream Hyper-Connections (hc_count=4, hc_lowrank=256, lossless 12-bit bf16x)
 - Layer 1 Per-Layer N-gram Embedding (PLE, 160M x 128, O_DIRECT + io_uring + S3-FIFO MXFP8/NVFP4/BF16)
 - Lossless 12-bit bf16x 248,320-vocab LM Head
-- Dual-stage overlapped B=1 CUDA Graph (Layer 0 overlapped with NVMe PLE) + Dual-slot async T_CHUNK CUDA Graph Prefill
+- Dual-stage overlapped B=1 CUDA Graph (Layer 0 overlapped with NVMe PLE), Dual-slot async T_CHUNK CUDA Graph Prefill,
+  PrefixCheckpointCache, Multi-Way Batch decoding, Hybrid MTP (K=2), and DFlash2 / Batched DFlash2 speculative decoding
 """
 
 from __future__ import annotations

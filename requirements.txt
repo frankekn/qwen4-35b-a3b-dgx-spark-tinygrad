@@ -1,0 +1,6 @@
+# Core runtime dependencies (verified on 40L with CUDA_HCQ_MAX_BATCH=0; no custom tinygrad fork required)
+numpy>=2.0
+tinygrad @ git+https://github.com/tinygrad/tinygrad.git@bbb064c
+
+# Optional: only required for verify_bf16_ref_40l.py (streaming HF BF16 HTTP-Range reference gate)
+# urllib3>=2.0

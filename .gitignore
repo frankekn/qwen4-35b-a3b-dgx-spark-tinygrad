@@ -1,8 +1,12 @@
 __pycache__/
 *.py[cod]
+*.egg-info/
+.venv/
 .pytest_cache/
 .test_scratch/
 logs/
+*.cubin
+*.ptx
 *.safetensors
 *.bin
 *.pt

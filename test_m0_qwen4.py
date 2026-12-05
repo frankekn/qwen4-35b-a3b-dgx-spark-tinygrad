@@ -124,14 +124,15 @@ class TestM0Qwen4(unittest.TestCase):
     sources = {}
     sources.update(get_kernel_sources())
     sources.update(get_quant_kernel_sources())
-    print(f"\n=== Qwen4-35B-A3B sm_121a PTXAS 0-Spill Audit ({len(sources)} kernels) ===", flush=True)
+    arch = os.environ.get("QWEN4_NVCC_ARCH", "sm_121a")
+    print(f"\n=== Qwen4-35B-A3B {arch} PTXAS 0-Spill Audit ({len(sources)} kernels) ===", flush=True)
     failures = []
     for kname, src in sources.items():
       cu_path = audit_dir / f"{kname}.cu"
       ptx_path = audit_dir / f"{kname}.ptx"
       cu_path.write_text(src, encoding="utf-8")
       proc = subprocess.run(
-        ["nvcc", "-arch=sm_121a", "--ptxas-options=-v", "-cubin", str(cu_path), "-o", str(ptx_path)],
+        ["nvcc", f"-arch={arch}", "--ptxas-options=-v", "-cubin", str(cu_path), "-o", str(ptx_path)],
         capture_output=True, text=True, check=False,
       )
       cu_path.unlink(missing_ok=True)
@@ -624,8 +625,11 @@ class TestM0Qwen4(unittest.TestCase):
   def test_08_tokenizer_qwen4_golden(self):
     tok_dir = SCRATCH / "tok"
     if not (tok_dir / "tiktoken.model").is_file():
-      tok_dir = Path("/mnt/x10/qwen4-35b-a3b/packed")
-    self.assertTrue((tok_dir / "tiktoken.model").is_file(), "Missing tiktoken.model in .test_scratch/tok or /mnt/x10/qwen4-35b-a3b/packed")
+      env_dir = os.environ.get("QWEN4_MODEL_DIR")
+      if env_dir:
+        tok_dir = Path(env_dir)
+    if not (tok_dir / "tiktoken.model").is_file():
+      self.skipTest("Set QWEN4_MODEL_DIR or place tiktoken.model in .test_scratch/tok")
     tok = load_qwen4_tokenizer(tok_dir)
     self.assertEqual(tok.vocab_size, 248320)
 

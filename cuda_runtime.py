@@ -1,6 +1,7 @@
-"""獨立的 tinygrad CUDA 編譯輔助與單次 cuGraphLaunch 解碼／Prefill 圖執行器。
+"""Standalone upstream-TinyGrad CUDA compilation helpers and single-cuGraphLaunch runners.
 
-僅依賴標準 upstream tinygrad API，不匯入 tinygrad.llm.* 私有分支模組。
+Provides CUDA Graph capture and execution runners for prefill, B=1 decode, compact multi-way batch,
+Batched MTP, and DFlash2 verification using standard upstream tinygrad APIs only.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ def _cuda_target_cached(device: str | tuple[str, ...] | None) -> str | None:
 
 
 def _as_contig(x: Tensor, dt: DType | None = None) -> Tensor:
-  """對已連續的 BUFFER/AFTER/PARAM/ALLOC 張量做零複製檢視，避免多餘 copy kernel。"""
+  """Zero-copy view for already-contiguous BUFFER/AFTER/PARAM/ALLOC tensors to avoid redundant copy kernels."""
   if dt is not None and x.dtype != dt:
     x = x.cast(dt)
   u = x.uop
@@ -78,7 +79,7 @@ __device__ __forceinline__ float2 hw_fp4x2_to_f2(unsigned int byte_val) {
 
 
 def _capture_strip_and_instantiate(dev, stream, launch_cb) -> tuple[object, int, int]:
-  """在 stream 上捕獲 CUDA Graph，保存並還原 timeline，剝除 MEM_OP 節點並重連依賴邊。"""
+  """Capture a CUDA Graph on stream, preserve/restore timeline state, strip MEM_OP nodes, and rewire dependencies."""
   from tinygrad.runtime.autogen import cuda
   from tinygrad.runtime.ops_cuda import check
 
@@ -139,7 +140,7 @@ def _capture_strip_and_instantiate(dev, stream, launch_cb) -> tuple[object, int,
 
 
 def _alloc_pinned_np(dev, shape: tuple[int, ...], dtype) -> tuple[np.ndarray, ctypes.c_void_p]:
-  """以 cuMemHostAlloc 配置頁鎖定主機緩衝並包成 NumPy 檢視，確保 H2D/D2H 真非同步。"""
+  """Allocate a page-locked host buffer via cuMemHostAlloc wrapped as a NumPy view for true async H2D/D2H transfers."""
   from tinygrad.runtime.autogen import cuda
   from tinygrad.runtime.ops_cuda import check
 
@@ -167,7 +168,7 @@ def _free_pinned_ptr(dev, ptr: ctypes.c_void_p | None) -> None:
 
 
 class Qwen4DecodeGraphRunner:
-  """捕獲靜態 B=1 T=1 TinyJit 解碼步為單一或雙段重疊 CUDA Graph（Layer 0 與 NVMe PLE 平行）。"""
+  """Capture a static B=1 T=1 TinyJit decode step as a single or dual-stage overlapped CUDA Graph (Layer 0 overlapped with NVMe PLE)."""
 
   def __init__(self, device: str, hidden_size: int, vocab_size: int, hc_count: int = 4,
                num_ple_heads: int = 16, ple_row_bytes: int = 72, top_k_out: int = 64):
@@ -266,7 +267,7 @@ class Qwen4DecodeGraphRunner:
 
   def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
                       seq_pos: int, return_logits: bool = False, slot_id: int = 0) -> tuple[int, np.ndarray | None, float, float]:
-    """雙段重疊解碼：先送出 Graph A (Layer 0) 並立即刷 doorbell，同時於 CPU 跑 io_uring NVMe PLE，再送 Graph B。"""
+    """Dual-stage overlapped decode: launch Graph A (Layer 0) and flush doorbell, run io_uring NVMe PLE on CPU in parallel, then launch Graph B."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -342,7 +343,7 @@ class Qwen4DecodeGraphRunner:
 
 
 class Qwen4PrefillGraphRunner:
-  """捕獲靜態 B=1 T=T_CHUNK TinyJit Prefill 分塊為單一 CUDA Graph，支援雙槽頁鎖定非同步管線。"""
+  """Capture a static B=1 T=T_CHUNK TinyJit prefill chunk as a single CUDA Graph with a dual-slot pinned async pipeline."""
 
   def __init__(self, device: str, t_chunk: int, hidden_size: int, hc_count: int = 4,
                num_ple_heads: int = 16, ple_row_bytes: int = 72, save_chunk_hx: bool = False,
@@ -413,7 +414,7 @@ class Qwen4PrefillGraphRunner:
 
   def stage_slot(self, slot: int, emb_f32_np: np.ndarray, ple_raw_u8_np: np.ndarray | None,
                  start_pos: int, n_valid: int, slot_id: int = 0) -> None:
-    """填入指定的頁鎖定槽位（若該槽位前次 H2D 尚未完成，先同步該槽位事件）。"""
+    """Populate the specified pinned host slot (synchronizing its event first if a prior H2D on that slot is still in flight)."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -442,7 +443,7 @@ class Qwen4PrefillGraphRunner:
     hpos[3] = 0
 
   def launch_slot(self, jit_fn, slot: int) -> None:
-    """將已備妥的槽位非同步送入 GPU stream（暖身階段同步執行，圖捕獲後全非同步重疊；僅拷貝 n_valid 有效列）。"""
+    """Launch a staged slot asynchronously on the GPU stream (synchronous during warmup, fully overlapped after capture; copies only n_valid rows)."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -492,7 +493,7 @@ class Qwen4PrefillGraphRunner:
       self._in_flight = True
 
   def sync(self) -> Tensor:
-    """等待所有非同步 Prefill 分塊完成並回傳 last_hx_buf。"""
+    """Wait for all in-flight async prefill chunks to complete and return last_hx_buf."""
     if self._in_flight:
       from tinygrad.runtime.autogen import cuda
       from tinygrad.runtime.ops_cuda import check
@@ -535,7 +536,7 @@ class Qwen4PrefillGraphRunner:
 
 
 class Qwen4BatchDecodeGraphRunner:
-  """捕獲靜態 B>=1 T=1 多路異質位置解碼步為單一或雙段重疊 CUDA Graph（支援 batch_meta 動態槽位映射與 GPU Top-K）。"""
+  """Capture a static B>=1 T=1 multi-way heterogeneous-position decode step as a single or dual-stage overlapped CUDA Graph (supports dynamic batch_meta slot mapping and GPU Top-K)."""
 
   def __init__(self, device: str, batch_size: int, hidden_size: int, vocab_size: int, hc_count: int = 4,
                num_ple_heads: int = 16, ple_row_bytes: int = 72, batch_meta: bool = True, top_k_out: int = 64):
@@ -645,7 +646,7 @@ class Qwen4BatchDecodeGraphRunner:
   def step_overlapped(self, jit_pre, jit_post, emb_f32_np: np.ndarray, ple_fetch_cb,
                       slot_positions: list[int], return_logits: bool = False,
                       slot_ids: list[int] | None = None) -> tuple[list[int], np.ndarray | None, float, float]:
-    """雙段重疊多路解碼：先送出 Graph A (Layer 0) 並立即刷 doorbell，同時於 CPU 跑多路 io_uring NVMe PLE，再送 Graph B。"""
+    """Dual-stage overlapped multi-way decode: launch Graph A (Layer 0) and flush doorbell, run multi-way io_uring NVMe PLE on CPU in parallel, then launch Graph B."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 

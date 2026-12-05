@@ -1,4 +1,8 @@
-"""獨立封裝的無損 12-bit bf16x 壓縮與 Blackwell Tensor Core GEMM（用於 LM Head）。"""
+"""Standalone lossless 12-bit bf16x compression and Blackwell Tensor Core GEMM kernels.
+
+Covers both the 248,320-vocab LM head and the 81x 4-stream Hyper-Connections
+GatedResidual projections (down_inj + up_mix).
+"""
 
 from __future__ import annotations
 
@@ -487,7 +491,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) {name}(
 
 
 def pack_bf16_to_bf16x(w_buf: Tensor, O: int, I: int) -> tuple[Tensor, Tensor, Tensor, Tensor, int, int]:
-  """在 GPU 上將連續 (O, I) BF16 權重無損壓縮為 12-bit bf16x tile。"""
+  """Losslessly pack contiguous (O, I) BF16 weights into 12-bit bf16x tiles on GPU."""
   assert I % 32 == 0 and O > 0 and w_buf.nbytes() == O * I * 2
   dev = w_buf.device
   assert isinstance(dev, str)
@@ -1479,7 +1483,7 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     return name, src, 1, threads, 1
 
   if M >= 128 and I % 64 == 0:
-    # 48-SM 滿載切塊（修正原 1blk g0=1 在 M=256 僅開 8 CTA 讓 40/48 SMs 閒置之瓶頸）
+    # Tile across all 48 SMs (fixes the 1blk g0=1 bottleneck that launched only 8 CTAs at M=256, idling 40/48 SMs)
     if M <= 512:
       WM, WN, MT, NT = 2, 2, 2, 1  # 64x16 tile, 128 threads, g0=ceildiv(N8,2)
     else:
@@ -1527,7 +1531,7 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     )
     return name, src, mt_total, threads, n8_cta
 
-  assert not x_is_bf16, "小批次 bf16x_hc_down_inj 僅支援 float32 x"
+  assert not x_is_bf16, "Small-batch bf16x_hc_down_inj supports float32 x only"
   MT = 1 if M <= 16 else (2 if M <= 32 else 4)
   name = f"q38_bf16x_hc_di_{M}_{O}_{LR}_{HC}_{I}_mt{MT}_{int(has_inject)}_{int(has_pb)}"
   inj_param = "float* __restrict__ inj_w," if has_inject else ""
@@ -1544,7 +1548,7 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
 def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_buf: Tensor, x: Tensor,
                            M: int, LR: int, HC: int, I: int, has_inject: bool = True,
                            pos_buf: Tensor | None = None, x_is_bf16: bool = False) -> tuple[Tensor, Tensor | None]:
-  """bf16x Tensor Core 融合 GatedResidual down_w(silu) + inject_w(sigmoid2)（M=1 零屏障；M>=128 單一 N-block 一次讀 xn）。"""
+  """bf16x Tensor Core fused GatedResidual down_w(silu) + inject_w(sigmoid2) (zero-barrier at M=1; single N-block reading xn once at M>=128)."""
   assert I % 32 == 0 and M > 0
   dev = sm_buf.device
   assert isinstance(dev, str)
@@ -1608,7 +1612,7 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
     )
     return name, src, 4, 4, 2, 256
 
-  assert not xn_is_bf16, "小批次 bf16x_hc_up_mix 僅支援 float32 xn"
+  assert not xn_is_bf16, "Small-batch bf16x_hc_up_mix supports float32 xn only"
   if M <= 8:
     MT, warps, NT = 1, 4, 1
     TC = 2 if KT % 2 == 0 else 1
@@ -1637,7 +1641,7 @@ def cuda_bf16x_hc_up_mix(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_b
                          mix_mid: Tensor, xn: Tensor, M: int, D: int, LR: int,
                          hc_count: int = 4, pos_buf: Tensor | None = None,
                          x_is_bf16: bool = False) -> Tensor:
-  """bf16x Tensor Core 融合 GatedResidual up_w（已重排 [D, HC, LR]）+ sigmoid * xn + HC 平均。"""
+  """bf16x Tensor Core fused GatedResidual up_w (pre-reordered [D, HC, LR]) + sigmoid * xn + HC stream mean."""
   dev = sm_buf.device
   assert isinstance(dev, str) and hc_count == 4
   O = D * hc_count
@@ -1668,7 +1672,7 @@ def cuda_bf16x_hc_up_mix(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_b
 
 
 def get_bf16x_kernel_sources() -> dict[str, str]:
-  """回傳 Qwen4-35B-A3B bf16x GatedResidual 代表性 kernel 供 nvcc 0-spill 稽核。"""
+  """Return representative Qwen4-35B-A3B bf16x GatedResidual kernel sources for nvcc 0-spill auditing."""
   _, s_di_1_inj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, True, False)
   _, s_di_4_inj, *_ = build_bf16x_hc_down_inj_src(4, 256, 4, 8192, True, False)
   _, s_di_1_noinj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, False, False)

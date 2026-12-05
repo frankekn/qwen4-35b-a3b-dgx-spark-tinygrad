@@ -1,4 +1,4 @@
-"""End-to-end HTTP, parser, and hybrid MTP/multi-way batch tests for server_qwen4.py."""
+"""End-to-end HTTP, parser, Hybrid MTP, Multi-Way Batch, and Batched DFlash2 (test_04) tests for server_qwen4.py."""
 
 from __future__ import annotations
 

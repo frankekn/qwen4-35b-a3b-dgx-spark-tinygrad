@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import threading
@@ -31,7 +32,7 @@ from ple_nvme import batch_row_ids, count_resident_pages
 from tokenizer_qwen4 import load_qwen4_tokenizer
 
 
-PACKED_DIR = Path("/mnt/x10/qwen4-35b-a3b/packed")
+DEFAULT_PACKED_DIR = Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed"))
 DEFAULT_PROMPT = "The answer to 17 * 23 is"
 DEFAULT_CACHE_NPZ = Path(".test_scratch/bf16_ref_40l.npz")
 
@@ -671,6 +672,7 @@ def compare_packed_vs_bf16(ref: dict, model_dir: Path, tok) -> dict:
 
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--model-dir", type=Path, default=DEFAULT_PACKED_DIR)
   ap.add_argument("--prompt", type=str, default=DEFAULT_PROMPT)
   ap.add_argument("--cache-npz", type=Path, default=DEFAULT_CACHE_NPZ)
   ap.add_argument("--reuse-cache", action="store_true", default=False, help="Reuse existing cached 40L BF16 reference NPZ")
@@ -680,9 +682,9 @@ def main() -> None:
   ap.add_argument("--max-last-kl", type=float, default=0.05)
   args = ap.parse_args()
 
-  tok = load_qwen4_tokenizer(PACKED_DIR)
-  cfg = Qwen4Config.from_hf_config(json.loads((PACKED_DIR / "config.json").read_text(encoding="utf-8")), max_context=4096)
-  ple_meta = json.loads((PACKED_DIR / "ple_packed.json").read_text(encoding="utf-8"))
+  tok = load_qwen4_tokenizer(args.model_dir)
+  cfg = Qwen4Config.from_hf_config(json.loads((args.model_dir / "config.json").read_text(encoding="utf-8")), max_context=4096)
+  ple_meta = json.loads((args.model_dir / "ple_packed.json").read_text(encoding="utf-8"))
   toks = tok.encode(args.prompt)
   print(f"[prompt] {args.prompt!r} -> {len(toks)} tokens: {toks}", flush=True)
 
@@ -714,7 +716,7 @@ def main() -> None:
     )
     print(f"[BF16-Ref] Cached golden reference ({args.cache_npz.stat().st_size/1024**2:.1f} MiB) -> {args.cache_npz}", flush=True)
 
-  res = compare_packed_vs_bf16(data, PACKED_DIR, tok)
+  res = compare_packed_vs_bf16(data, args.model_dir, tok)
   failures: list[str] = []
   if res["b1_last"]["cos"] < args.min_last_cos:
     failures.append(f"b1_last.cos={res['b1_last']['cos']:.6f} < {args.min_last_cos}")

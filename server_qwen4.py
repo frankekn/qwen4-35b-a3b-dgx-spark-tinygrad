@@ -1,10 +1,10 @@
 """OpenAI-compatible HTTP server for Qwen4-35B-A3B on DGX Spark (GB10, pure tinygrad).
 
-Hybrid dynamic serving architecture:
-- Single active request on idle server -> B=1 + Built-in 1L Hybrid MTP(K=2) (~83-96 tok/s)
-- Multiple concurrent requests (2..max_batch) -> zero-copy sync out of MTP + B=max_batch CUDA Graph (~92-135 tok/s)
-- Tail single active request on any slot > 0 -> B=1 single-slot CUDA Graph (~51 tok/s)
-- Lossless 256K FP16 KV (default max_context=262144, max_batch=4) + O_DIRECT io_uring NVMe PLE (mincore=0)
+Dynamic serving architecture:
+- Multi-Way Batched MTP (K=2) across B=1..max_batch concurrent requests
+- Multi-Way Batched DFlash2 block-diffusion speculative decoding (B=1 adaptive T_v in {4, 8}; B=2..4 T_v=4)
+- PrefixCheckpointCache with chunked prefill interleaving and GPU Top-64 sampling
+- Lossless 256K FP16 KV cache (default max_context=262144, max_batch=4) and O_DIRECT + io_uring NVMe PLE (mincore=0)
 
 Endpoints:
 - GET  /health
@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
 import select
@@ -1642,9 +1643,18 @@ def create_http_server(host: str, port: int, engine: Qwen4ServerEngine) -> Threa
 
 def main() -> None:
   ap = argparse.ArgumentParser(
-    description="OpenAI-compatible HTTP server for Qwen4-35B-A3B NVFP4 + Hybrid MTP + Multi-way Batch (pure tinygrad)."
+    description=(
+      "OpenAI-compatible HTTP server for Qwen4-35B-A3B on DGX Spark (pure tinygrad): "
+      "Multi-Way Batched MTP (K=2), Multi-Way Batched DFlash2 (B=1 adaptive T_v in {4, 8}; B=2..4 T_v=4), "
+      "PrefixCheckpointCache, chunked prefill interleaving, GPU Top-64 sampling, 256K FP16 KV, "
+      "and O_DIRECT + io_uring NVMe PLE (mincore=0)."
+    )
   )
-  ap.add_argument("--model", type=Path, default=Path("/mnt/x10/qwen4-35b-a3b/packed"))
+  ap.add_argument(
+    "--model",
+    type=Path,
+    default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")),
+  )
   ap.add_argument("--model-alias", type=str, default="qwen4-35b-a3b")
   ap.add_argument("--host", type=str, default="127.0.0.1")
   ap.add_argument("--port", type=int, default=8892)

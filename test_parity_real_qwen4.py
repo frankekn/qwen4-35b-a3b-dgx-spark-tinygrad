@@ -21,6 +21,7 @@ Gate 2b (Full 40-layer multi-way Batched MTP, Compact B=2, GPU Top-64, and Prefi
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import unittest
 
@@ -41,7 +42,7 @@ from ple_nvme import batch_row_ids, count_resident_pages
 from tokenizer_qwen4 import load_qwen4_tokenizer
 
 
-PACKED_DIR = Path("/mnt/x10/qwen4-35b-a3b/packed")
+PACKED_DIR = Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed"))
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -129,8 +130,10 @@ class _HFRangeClient:
     return _bf16_bytes_to_f64(raw, shape)
 
 
-@unittest.skipUnless(PACKED_DIR.is_dir() and (PACKED_DIR / "ple_packed.json").is_file(),
-                     "Packed Qwen4-35B-A3B checkpoint not present at /mnt/x10/qwen4-35b-a3b/packed")
+@unittest.skipUnless(
+  PACKED_DIR.is_dir() and (PACKED_DIR / "ple_packed.json").is_file(),
+  f"Packed Qwen4-35B-A3B checkpoint not present at {PACKED_DIR} (set QWEN4_MODEL_DIR)",
+)
 class TestParityRealQwen4(unittest.TestCase):
   model: Qwen4TinygradModel
   tok = None
@@ -880,7 +883,8 @@ class TestParityRealQwen4(unittest.TestCase):
     # 3. 40L PrefixCheckpointCache end-to-end vs independent 40L HF BF16 ref + pos > 2048
     # ==========================================================================
     ref_npz_path = Path(".test_scratch/bf16_ref_40l.npz")
-    self.assertTrue(ref_npz_path.is_file(), f"Missing 40L HF BF16 cache at {ref_npz_path}")
+    if not ref_npz_path.is_file():
+      self.skipTest("Missing 40L HF BF16 cache at .test_scratch/bf16_ref_40l.npz; run verify_bf16_ref_40l.py first")
     with np.load(ref_npz_path, allow_pickle=False) as ref_data:
       ref_ids = [int(x) for x in ref_data["tokens"].tolist()]
       ref_last_logits = ref_data["bf16_logits"][-1].astype(np.float32).copy()

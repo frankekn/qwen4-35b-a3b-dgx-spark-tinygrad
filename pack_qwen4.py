@@ -7,8 +7,8 @@ Streams the 33 BF16 Hugging Face shards (105.85 GiB) with overlapped 2-stage dow
   - Layer 1 PLE n-gram table (160,003,584 x 128): flat 4096B-aligned O_DIRECT MXFP8 binary (19.67 GiB)
   - Vision tower (model.visual.*): skipped by default for text-first inference
 
-Deletes each raw shard immediately after its packed output is fsynced (`--stream-delete-raw`),
-keeping peak /mnt/x10 disk usage around ~47 GiB instead of 147 GiB and avoiding OS page-cache bloat.
+Deletes each raw shard immediately after its packed output is fsynced (pass `--keep-raw` to retain raw shards),
+keeping peak disk usage around ~47 GiB instead of 147 GiB and avoiding OS page-cache bloat.
 """
 
 from __future__ import annotations
@@ -274,8 +274,8 @@ def _pack_dense_mxfp8(
 
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__)
-  ap.add_argument("--out-dir", type=Path, default=Path("/mnt/x10/qwen4-35b-a3b/packed"))
-  ap.add_argument("--raw-dir", type=Path, default=Path("/mnt/x10/qwen4-35b-a3b/raw"))
+  ap.add_argument("--out-dir", type=Path, default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")))
+  ap.add_argument("--raw-dir", type=Path, default=Path(os.environ.get("QWEN4_RAW_DIR", "./models/qwen4-35b-a3b/raw")))
   ap.add_argument("--ple-fmt", choices=("mxfp8", "bf16"), default="mxfp8")
   ap.add_argument("--keep-raw", action="store_true", default=False, help="Keep raw BF16 shards instead of deleting after packing")
   ap.add_argument("--include-vision", action="store_true", default=False)

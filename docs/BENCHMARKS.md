@@ -1,0 +1,208 @@
+# Benchmarks, Roofline Profiles & Parity Verification
+
+All measurements were recorded on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** with 128 GiB unified LPDDR5X (`273 GB/s` theoretical peak; practical DRAM ceiling `~235–244 GB/s`), stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ), full 40-layer `Qwen/Qwen4-35B-A3B` packed weights (`21.347 GiB` GPU + `19.670 GiB` NVMe PLE), lossless FP16 QSA KV cache, full `248,320`-token vocabulary, and `PLE mincore_pages = 0`.
+
+Kernel hygiene audited across all **132/132 `sm_121a` CUDA/PTX kernels**: **`0B/0B` PTXAS register spills** and **`compute-sanitizer`** (`memcheck`, `racecheck`, `synccheck`) **0 errors / 0 hazards**.
+
+---
+
+## 1. GB10 Inside-Graph Kernel Bandwidth Roofline (Stage 2C, Real 40L)
+
+Measured directly inside the captured 40-layer CUDA Graph on GB10 (`273 GB/s` theoretical peak; `~235–244 GB/s` practical LPDDR5X ceiling):
+
+| Kernel / Operation | Weight Format | Effective Bandwidth | % of 273 GB/s Peak |
+|---|---|---:|---:|
+| **GDN `out_proj`** | MXFP8 (`smallm_fp32`) | **243.6 GB/s** | **89.2%** |
+| **Target `lm_head`** | Lossless 12-bit `bf16x` | **230.3 GB/s** | **84.4%** |
+| **GDN `in_proj`** | MXFP8 (`smallm_fp32`) | **214.2 GB/s** | **78.5%** |
+| **MoE `compact_gu`** | NVFP4 (routed experts) | **212.3 GB/s** | **77.8%** |
+| **QSA `qkvi`** | MXFP8 (`smallm_fp32`) | **212.2 GB/s** | **77.7%** |
+| **HC `up_mix`** | Lossless 12-bit `bf16x` | **210.9 GB/s** | **77.3%** |
+| **NVFP4 Draft `lm_head`** | NVFP4 (`smallm_gemm`) | **209.1 GB/s** | **76.6%** |
+| **QSA `o_proj`** | MXFP8 (`smallm_fp32`) | **207.0 GB/s** | **75.8%** |
+| **MoE `compact_down_nit1_r4`** | NVFP4 (4 rows/warp) | **201.6 GB/s** | **73.8%** |
+| **HC `down_inj`** | Lossless 12-bit `bf16x` | **198.5 GB/s** | **72.7%** |
+
+---
+
+## 2. Pure `B=1` Decode, Built-in Hybrid MTP & Prefill Scaling
+
+### A. Pure `B=1` Decode vs Built-in 1-Layer Hybrid MTP (`K=2`)
+
+| Configuration (`ple-cache-mb 2048`, `prefill-chunk 1024`) | Context (FP16 KV) | Load Time | Steady Decode Throughput | Prefill 1K / 4K | Post-Run `MemAvail` | PLE `mincore` |
+|---|---:|---:|---|---:|---:|---:|
+| **Pure `B=1` (Stage 2C unified exact-FP32)** | `4K` / long-seq | — | **`52.7–53.2 tok/s`** (4K) / **`53.7–54.3 tok/s`** (long-seq diag) | — | — | `0` |
+| **Pure `B=1` (CLI baseline, 727 graph nodes)** | `32K` | `29.76s` | `48.10–50.85 tok/s` (cold peak `52.36`, `post_gpu med=18.26–19.60 ms`) | **`2,422.2 / 2,189.3 tok/s`**\* | `51.38 GiB` | `0` |
+| **Pure `B=1` (CLI baseline, 727 graph nodes)** | `256K` | `33.71s` | **`51.42 tok/s`** (`post_gpu med=18.67 ms`) | — | `50.72 GiB` | `0` |
+| **Built-in Hybrid MTP (`K=2`, `grouped`, `nvfp4` head)** | `32K` | `32.19s` | **`68.13–94.63 tok/s`** (5-prompt avg **`83.8 tok/s`**, `step med=27.26–28.26 ms`) | **`2,200.9 / 2,066.8 tok/s`**† | `51.02 GiB` | `0` |
+| **Built-in Hybrid MTP (`K=2`, `grouped`, `nvfp4` head)** | `256K` | `32.20s` | **`95.56 tok/s`** (`PY_code`, `acc=1.75/2`, `med=28.11 ms`) | — | `45.87 GiB` | `0` |
+
+> \* Default `W8A8 MXFP8 Dense + lossless W4A16 BF16-TC Tiled MoE` prefill (`chunk=1024`, without MTP KV sync). Replacing the 8-CTA `bf16x_hc_down_inj` bottleneck (`80x HC down_inj` `T=256`: `69.1 -> 14.2 ms`, `T=1024`: `69.9 -> 19.8 ms`), register-reduced `64x64` `bf16x_hc_up_mix` (`178 -> 80` regs, `40.8 -> 26.5 ms`), fused BF16 `hc_inject_and_grouped_rmsnorm` (`235 GB/s`), and zero-atomic `TILE_M=64, WN=8, K_CHUNK=128` W4A16 BF16-TC MoE (`40x MoE` `T=1024`: `328.3 -> 174.6 ms`) lifted 1K prefill by **`2.18x`** (`1,109.7 -> 2,422.2 tok/s`) and 4K prefill by **`2.03x`** (`1,078.9 -> 2,189.3 tok/s`).  
+> † Includes 1-layer MTP KV prefill sync (`1K`: `1,002.7 -> 2,200.9 tok/s`, **`2.19x`**; `4K`: `977.6 -> 2,066.8 tok/s`, **`2.11x`**).
+
+### B. 40-Layer Prefill Chunk Scaling & Component Breakdown (`W8A8 MXFP8 + W4A16 BF16-TC MoE`)
+
+| `prefill_chunk` | Short Prompt TTFT (45 tok) | `1K` Prefill | `4K` Prefill | Cross-Run Determinism | 40L Logits Diff vs `chunk=256` (512t / 1K) | `32K` `MemAvail` |
+|---:|---:|---:|---:|---|---|---:|
+| `256` | `82.8 ms` | `1,902.3 tok/s` (`538.3 ms`) | `1,844.9 tok/s` (`2,220.2 ms`) | `0.0e+00` | REF | `55.58 GiB` |
+| `512` | `85.5 ms` | `2,232.5 tok/s` (`458.7 ms`) | `2,152.1 tok/s` (`1,903.2 ms`) | `0.0e+00` | `cos=1.00000000, max_abs=0.00e+00` (bit-exact) | `55.46 GiB` |
+| **`1024` (default)** | **`82.6 ms`** | **`2,476.1 tok/s`** (`413.6 ms`) | **`2,297.6 tok/s`** (`1,782.7 ms`) | **`0.0e+00`** | **`cos=1.00000000, max_abs=0.00e+00` (bit-exact)** | **`54.80 GiB`** |
+
+40-layer pure GPU component breakdown at `T=1024` (total `398.1 ms` / `2,572.5 tok/s` pure GPU):
+
+| Component | Count | Pure GPU Time (`T=1024`) | Share |
+|---|---:|---:|---:|
+| Routed + Shared MoE (`routed 137.5 + sh/router 24.1 + wsum 13.0`) | `40x` | `174.6 ms` | `43.9%` |
+| Gated DeltaNet (`MXFP8` + chunk WY TF32) | `30x` | `114.2 ms` | `28.7%` |
+| Hyper-Connections (`down_inj 19.8 + up_mix 26.5 + inj_norm_bf16 31.4`) | `80x` | `77.7 ms` | `19.5%` |
+| Qwen Sparse Attention (`MXFP8` + GQA TC + Indexer) | `10x` | `31.4 ms` | `7.9%` |
+
+---
+
+## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
+
+### A. 40-Layer CUDA Graph Pure GPU Time: `T=1` vs `T=4`
+
+| Component | `T=1` | `T=4` (Pre-M2.5) | **`T=4` (M2.5)** | `T=4 / T=1` | Optimization |
+|---|---:|---:|---:|---:|---|
+| `81x HC_pre` (`bf16x`) | `3.38 ms` | `5.54 ms` | **`3.41 ms`** | **`1.01x`** | Extended `bf16x_hc_down_inj` to `1 <= M <= 8` |
+| `30x GDN` (`MXFP8`) | `6.55 ms` | `14.21 ms` | **`7.07 ms`** | **`1.08x`** | Zero-smem 256B-coalesced exact-FP32 `smallm_fp32` |
+| `10x QSA` (`MXFP8`) | `1.50 ms` | `3.78 ms` | **`1.64 ms`** | **`1.09x`** | Same (`~200 GB/s`, `1.03–1.05x` vs `M=1`) |
+| `40x MoE` (`NVFP4`) | `4.49 ms` | `14.66 ms` (old grp) | **`6.86 ms`** (`ung=8.77 ms`) | **`1.53x`** | Compact active-expert scheduler `grid_y = min(E, M*K)` |
+| `1x lm_head` (`bf16x`) | `3.26 ms` | `3.22 ms` | **`3.35 ms`** | **`1.03x`** | Native 12-bit lossless `bf16x` GEMM |
+| **40L Total GPU** | **`19.19 ms`** | `39.39 ms` (`2.08x`) | **`22.33 ms`** | **`1.16x`** | Saves **`17.06 ms`** (**`1.76x`** verify speedup) |
+
+### B. Built-in Hybrid MTP `K = 2, 3, 4, 5` Sweep (`32K`, `verify_moe=grouped`, `draft_lm_head=nvfp4`)
+
+| Prompt | `K=2` (`T_v=3`) | `K=3` (`T_v=4`) | `K=4` (`T_v=5`) | `K=5` (`T_v=6`) | Official CLI `K=2` (Post-Tier 1) |
+|---|---:|---:|---:|---:|---:|
+| `EN_math` | **`99.81 tok/s`** (`1.80/2`) | `83.42 tok/s` (`1.80/3`) | `78.92 tok/s` (`2.33/4`) | `75.17 tok/s` (`2.33/5`) | **`88.40 tok/s`** (`1.50/2`) |
+| `PY_code` | **`97.59 tok/s`** (`1.69/2`) | `92.42 tok/s` (`2.03/3`) | `83.75 tok/s` (`2.27/4`) | `73.72 tok/s` (`2.00/5`) | **`95.32 tok/s`** (`1.69/2`) |
+| `ZHTW_dgx` | **`79.51 tok/s`** (`1.19/2`) | `70.38 tok/s` (`1.29/3`) | `56.01 tok/s` (`1.13/4`) | `56.49 tok/s` (`1.29/5`) | **`79.40 tok/s`** (`1.21/2`) |
+| `THINK_dice` (`low`) | `80.99 tok/s` (`1.24/2`) | **`81.28 tok/s`** (`1.66/3`) | `70.70 tok/s` (`1.60/4`) | `66.29 tok/s` (`1.63/5`) | **`87.32 tok/s`** (`1.38/2`) |
+| `Steady 128-tok` | **`70.98 tok/s`** (`0.95/2`) | `64.14 tok/s` (`1.13/3`) | `60.18 tok/s` (`1.23/4`) | `44.60 tok/s` (`0.84/5`) | **`68.79 tok/s`** (`0.90/2`) |
+| **5-Prompt Average** | **`85.78 tok/s`** (`27.5 ms`) | `78.33 tok/s` (`32.2 ms`) | `69.91 tok/s` (`37.4 ms`) | `63.25 tok/s` (`40.2 ms`) | **`83.85 tok/s`** (`PLE mincore=0`) |
+
+---
+
+## 4. Pure-TinyGrad DFlash2 & Multi-Way Batched DFlash2
+
+Drafter checkpoint: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`5` layers, `block_size=8`, MXFP8 weights, NVFP4 draft LM head). Target verification achieves **0-ULP bit-exact parity across `B=1 == T_v=4 == T_v=8`**.
+
+### A. Inside-Graph 40-Layer GPU Step Breakdown (`B=1`)
+
+| Phase | GPU Time | Notes |
+|---|---:|---|
+| 5-Layer `draft_graph` (total) | **`2.931 ms`** | Includes NVFP4 draft LM head (`1.369 ms` / `209.1 GB/s`) |
+| Target tap `ingest` | **`0.179 ms`** | Conv + context KV ring ingestion |
+| 30-Layer `gdn_commit` | **`0.663 ms`** | Compact in-place commit of accepted steps only |
+| 40-Layer Target Verify (`T_v=8`) | **`27.016 ms`** | Full step GPU total: **`30.789 ms`** |
+| 40-Layer Target Verify (`T_v=4`) | **`23.052 ms`** | Full step GPU total: **`26.825 ms`** |
+
+### B. Single-Stream CLI Throughput (`4K` Warm & `32K` 5-Prompt Suite)
+
+| Prompt | `4K` Warm CLI (`adaptive_tv`) | `32K` CLI (`fixed8`) | `32K` CLI (`adaptive_tv`) | Lossless Exact Parity vs `B=1` |
+|---|---:|---:|---:|---|
+| `PY_code` | **`187.3 tok/s`** (`AL=6.33`) | **`176.0 tok/s`** | `172.6 tok/s` | **0-ULP bit-exact `96/96`** |
+| `THINK_dice` | — | **`147.2 tok/s`** | `144.6 tok/s` | **0-ULP bit-exact `256/256`** |
+| `EN_math` | **`110.1 tok/s`** | `71.2 tok/s` | **`72.1 tok/s`** | Exact greedy parity |
+| `ZHTW_dgx` | **`67.9 tok/s`** | `58.9 tok/s` | **`66.8 tok/s`** | Exact greedy parity |
+| `Steady` | — | `51.6 tok/s` | **`57.8 tok/s`** | Exact greedy parity |
+
+### C. Multi-Way Batched DFlash2 HTTP Server (`server_qwen4.py --dflash2`, 40L Live Warm)
+
+| Concurrency & Mode | Combined Decode | Wall-Clock Throughput | Per-Stream Breakdown & Key Kernels |
+|---|---:|---:|---|
+| **`B=1`** (`adaptive T_v in {4, 8}`, 0-ULP) | **`180.3 tok/s`** | — | `PY_code`: `180.3 tok/s`, `avg_acc = 5.53 / 7` |
+| **`B=2`** (`T_v=4, M=8`, **0-ULP bit-exact vs `B=1`**) | **`187.3 tok/s`** | `153.3 tok/s` | `100.2 + 87.1 tok/s`; stays in exact-FP32 `M <= 12` regime |
+| **`B=4`** (`T_v=4, M=16`, mixed 4-prompt workload) | **`167.4 tok/s`** | `125.7 tok/s` | `PY_code 50.6`, `THINK_dice 50.8`, `EN_math 43.3`, `ZHTW_dgx 22.7`; zero-smem `smallm_bf16tc` (`M=16`) + single-read `shx1r` (`M=28`) NVFP4 draft head; `PLE mincore_pages = 0` |
+
+---
+
+## 5. Long-Context (`256K` & Native `1M`), Multi-Way `2M` KV Scaling & HTTP Server
+
+### A. Full-Window Cold Prefill, NIAH Recall & High-Position Decode (`PLE mincore = 0`)
+
+| Window Configuration | Cold Prefill Length | Mean Prefill Speed (Elapsed) | NIAH Exact Recall (8-Digit Key) | High-Position Steady Decode | Post-Run `MemAvail` |
+|---|---:|---:|---|---|---:|
+| **`256K` (`262,144`, primary baseline)** | `262,016 tok` | **`1,951.5 tok/s`** (`134.3s`) | **`3/3 PASS`** (0% / 50% / 98% depth) | **`45.12 tok/s`** (`pos=262,112`, `step=22.16 ms`) | `50.5 GiB` |
+| **`B=4` Heterogeneous (`256K` slots)** | `[16K, 32K, 64K, 128K]` (`240K` KV) | **`2,103.3 tok/s`** (`116.8s`) | **`4/4 PASS`** (4 depths concurrently) | **`122.24 tok/s`** (`30.56/stream`, `step=32.72 ms`) | `35.3 GiB` |
+| **Native `1M` (`1,048,576`)** | `1,048,448 tok` | **`1,638.9 tok/s`** (`639.7s`) | **`3/3 PASS`** (incl. `1,048,432` tok back) | **`38.12 tok/s`** (`pos=1,048,544`, `step=26.23 ms`) | `33.31 GiB` |
+
+### B. Multi-Way `B=1..8 x 256K` Concurrency Scaling (`run_qwen4.py --max-context 262144 --bench-batch 1,2,4,8`)
+
+Each slot pre-allocates full `256K` lossless FP16 KV (`B=8` allocates `2M` total KV tokens) and runs `128`-token burst decode:
+
+| Batch & MoE Dispatch | Total KV | Aggregate Decode | Per-Stream | Step Latency (PLE / GPU) | Graph Nodes (pre / post) | Post-Run `MemAvail` | 40L Parity vs `B=1` |
+|---|---:|---:|---:|---|---|---:|---|
+| **`B=1 x 256K`** (`fused_down_wsum`) | `256K` | **`51.27 tok/s`** | `51.27 tok/s` | `19.50 ms` (`0.65 / 18.81 ms`) | `20 / 708` | `52.50 GiB` | REF |
+| **`B=2 x 256K`** (`fused_down_wsum`) | `512K` | **`87.91 tok/s`** (warm `91.76`) | `43.95 tok/s` | `22.75 ms` (`0.81 / 21.89 ms`) | `20 / 708` | `47.71 GiB` | Token-exact |
+| **`B=4 x 256K`** (`fused_down_wsum`) | `1M` | **`131.75 tok/s`** (warm `135.20`) | `32.94 tok/s` | `30.36 ms` (`1.55 / 28.73 ms`) | `20 / 708` | `37.30 GiB` | **`4/4` 100% token-exact** |
+| **`B=8 x 256K`** (`compact_grouped`) | **`2M`** | **`192.08 tok/s`** | `24.01 tok/s` | `41.65 ms` (`2.67 / 38.90 ms`) | `22 / 786` | **`16.24 GiB`** | Token-exact (`PLE mincore=0`) |
+
+> Hybrid MoE dispatch is empirically tuned on real 40L workloads: `1 <= M <= 4` uses fused single-kernel `cuda_nvfp4_moe_down_wsum_t1` (`1.6 ms` faster and `120` fewer graph nodes than `compact_grouped`); `5 <= M <= 16` switches to `compact_grouped` to exploit cross-request expert sharing (`3.02 ms` faster at `B=8`, lifting `168.95 -> 192.08 tok/s`), paired with fused zero-smem `cuda_mxfp8_gate_up_silu_smallm_fp32` (removing 40 shared-expert `silu_mul` launches).
+
+### C. OpenAI HTTP Server (`server_qwen4.py`) Batched MTP & Prefix Cache Metrics
+
+| Feature / Benchmark | Measured 40-Layer Result |
+|---|---|
+| Cold startup + 7 CUDA Graphs warmup (`prefill` / `decode_b1` / `decode_compact {2,4}` / `batch_mtp {1,2,4}`) | **`61s` ready**, `MemAvail = 30.0 GiB`, `PLE mincore = 0` |
+| 40L Batched MTP (`K=2`) steady throughput | `B=1`: **`74.7 tok/s`**; `B=2`: **`134.3 tok/s`** (`67.2/stream`); `B=4`: **`144.6 tok/s`** (`36.2/stream`, `avg_acc=1.28`) |
+| 40L Compact `B=2` Decode Graph (non-contiguous slots `[1,3]`, MTP fallback) | **`92.1 tok/s`** (`46.1/stream`) |
+| `PrefixCheckpointCache` (`32 MiB` pinned host staging, `pos=2290 mod4=2`, `113.9 MiB`) | `capture` median **`30.7 ms`** (warm **`9.5 ms`**, **`17.7x–57x`** faster than pageable `~542 ms`); `restore` median **`17.2 ms`**; GPU state **`max_abs = 0.0`**; Turn 2 prefill **`3.87x`** faster (`1.192s -> 0.308s`), 15/15 MTP tokens identical |
+| Deterministic QSA Radix Top-K (`pos=3322 > 2048`, repeated 2x) | `prefill_max_abs = 0.000e+00`, `decode_6steps_max_abs = 0.000e+00`, `7/7` tokens exact, `racecheck` **0 hazards**, `PLE mincore = 0` |
+
+---
+
+## 6. Real-Checkpoint Parity Gates (`verify_bf16_ref_40l.py` + `test_parity_real_qwen4.py`)
+
+### Gate 1: Single-Layer Packed Engine vs Raw HF BF16 HTTP Range Pure-NumPy FP64 Reference (`8` `EN_math` Tokens)
+
+| Layer / Operator | Metric | Status |
+|---|---|---|
+| `embed_tokens` (8 rows HTTP Range) | `max_abs = 0.000e+00` (bit-exact) | PASS |
+| Layer 0 GDN (`16k32v GROUP=2`, MXFP8 vs HF BF16) | `cos = 0.999707` | PASS (`>= 0.998`) |
+| Layer 0 MoE Router (`256E top-8`) | Isolated `max_abs = 1.176e-06` (`8.00/8.0`); chained `cos = 0.999999` (`7.75/8.0`) | PASS |
+| Layer 0 MoE + HC full output (`48` active experts NVFP4/MXFP8 vs HF BF16) | `moe_cos = 0.998288`, `full_L0_cos = 0.998875` | PASS (`>= 0.995`) |
+| Layer 1 PLE (`O_DIRECT` MXFP8 vs 128 HF BF16 rows + `D=3` conv1d) | `cos = 0.999993`, `mincore_pages = 0` | PASS (`>= 0.998`) |
+| Layer 3 QSA (`16q2kv D=256`) + Indexer (`4Q/1K D=128 CR=4`) + HC | `qsa_cos = 0.999153`, `idx_blk_cos = 0.999839`, `attn_blk_cos = 0.999975` | PASS (`>= 0.998`) |
+
+### Gate 2: Full 40-Layer `248,320`-Vocab Logits & Token Parity (Contract A)
+
+| Comparison | `EN_math` (42 prompt toks) | `PY_code` (46 prompt toks) | Status |
+|---|---|---|---|
+| **40L `B=1` CUDA Graph vs `B=1` Eager** (12 toks) | `cos = 1.00000000`, `max_abs = 0.000e+00`, `argmax = True` | — | PASS |
+| **40L Prefill (`chunk=1024`, `W8A8+W4A16`) vs `B=1` Decode** | `cos = 0.954530`, `top1 = True (16/16)`, `top5 = 5/5` | `cos = 0.980850`, `top1 = True (71093/71093)`, `top5 = 4/5` | PASS |
+| **40L `B=1` Decode vs `MTP(K=2, grouped)` Verify** | `step0 cos = 0.999999`, `tokens = 16/16` exact | `step0 cos = 0.999998`, `tokens = 16/16` exact | PASS |
+
+### Gate 2b: Full 40-Layer Batched MTP, Compact `B=2`, GPU Top-64 & Prefix Cache (Contract B)
+
+| Check | 40-Layer Measurement | Status |
+|---|---|---|
+| **Batched MTP non-contiguous dynamic transitions** (`[0]->[0,2]->[0,1,2,3]->[1,2,3]->[1,3]->[3]`, 13 snapshots) | vs isolated `B=1` MTP: **`80/80` tokens exact**, `iso_cos >= 0.998485`; vs `B=1` GEMV: `min_cos = 0.991732`, `top1 = 13/13`; after 4-slot rollback `sync_state_slot_to_base`: `min_cos = 0.997062`, `top1 = 4/4` | PASS |
+| **Compact `B=2` Decode (`batch_meta`, slots `[1,3]`)** | vs `B=1` GEMV: `cos = (1.000000, 0.999933)`, `top1 = 2/2` | PASS |
+| **GPU Top-64 Sampling vs Full 248,320-Vocab FP32 Sampling** | `80/80` Compact Decode (`top_p=0.95` & `1.0`, 20 seeds each) + `2/2` Batched MTP rejection sampling **100% bit-exact** | PASS |
+| **PrefixCheckpointCache Restore + Suffix vs 40L HF BF16 Ref** (`split=7/11, mod4=3`) | Restore+Prefill: `cos = 0.989160, KL = 0.0334, top1 = True`; Restore+Decode: `cos = 0.989366, KL = 0.0284, top1 = True` (vs cold decode `cos = 1.00000000, max_abs = 0.000e+00`); state restore `max_abs = 0.000e+00` | PASS |
+| **PrefixCheckpointCache Long Context (`pos=3322 > 2048, mod4=2`, QSA Indexer Active)** | All 11 GPU state families `max_abs = 0.0`, MTP continuation `10/10` tokens exact, `PLE mincore = 0` | PASS |
+
+### Gate 3: Independent 40-Layer Streaming Unquantized HF BF16 Reference (`verify_bf16_ref_40l.py`)
+
+Streams full unquantized 40-layer BF16 weights from Hugging Face via 16-thread HTTP Range (`13.807 GiB` streamed, independent router selection per layer) on `"The answer to 17 * 23 is"` (`T=11`):
+
+| Comparison | `cos` | `KL` | `top1` | `top5` / `top10` | Per-Layer `hyper_x` Cosine Curve |
+|---|---:|---:|---|---|---|
+| **40L Packed `B=1` vs 40L HF BF16** | **`0.989273`** | **`0.0328`** | **`True`** (`220 ' '`, 50.5% vs 53.4%) | **`5/5`** / **`8/10`** | `L00 0.9995 -> L07 0.9974 -> L15 0.9923 -> L39 0.9858` |
+| **40L Packed Prefill (`W8A8+W4A16`) vs 40L HF BF16** | **`0.989836`** | **`0.0300`** | **`True`** (`220 ' '`, 50.6% vs 53.4%) | **`4/5`** / **`8/10`** | All 11 positions mean `cos = 0.979534` (`min = 0.957651`), `PLE mincore = 0` |
+
+---
+
+## 7. Needlefish `public87` End-to-End Agent Evaluation
+
+Evaluated end-to-end against the OpenAI HTTP server (`server_qwen4.py`, 4-way concurrency, `256K` context, `PrefixCheckpointCache`, `reasoning_effort=high`, 3 draws per task = `261` draws on the frozen `public87` benchmark):
+
+| Serving Engine (`high-x3`, 4-Way HTTP) | Recall (`T1 / T2 / T3`) | False Positive | Balanced (`score-v2`) | Mean / Median | Wall Time & Server Telemetry |
+|---|---:|---:|---:|---:|---|
+| **Batched MTP (`K=2`)** (`public87`, 261 draws) | **`86.89%`** (`T1 95.24% / T2 88.89% / T3 79.63%`) | **`0.00%`** (`0/72`) | **`92.86%`** (`CI 88.9%–96.8%`) | **`121.6s` / `100.1s`** | **`2h14m55s`** uninterrupted; `1,385/1,385` reqs, `61.1%` prefix cache hit (`4.68M / 7.65M` prompt toks, `867` hits), `838.7K` completion toks, `mtp_avg_accepted = 1.31`, `length_truncations = 0`, `PLE mincore = 0`, `MemAvail = 53.94 GiB` |
+| **Batched DFlash2 (`--dflash2`)** (`public87`, 261 draws) | *Planned / upcoming* | *Planned* | *Planned* | *Planned* | Target: full 4-way Batched DFlash2 (`B=1/2/4`) `public87` run |
+
+> Extended 93-task reference sweep (`93 x 3 = 279` draws, different prompt hash, Batched MTP `K=2`): Recall `86.77%` (`95.24% / 90.35% / 75.93%`), FP `0.00%` (`0/84`), Balanced `93.39%`, Mean/Median `160.7s / 107.8s`, Wall `3h07m04s` (`1,824/1,824` reqs, `66.1%` prefix cache hit, `length_truncations = 0`, `PLE mincore = 0`).

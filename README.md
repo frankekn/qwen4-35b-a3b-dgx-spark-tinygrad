@@ -124,17 +124,17 @@
 | 40L `56fed84` 確定性 QSA Radix Top-K（`pos=3322 > 2048`，重複語料連跑 2×） | `prefill_max_abs = 0.000e+00`，`decode_6steps_max_abs = 0.000e+00`，`7/7` token 完全一致，`compute-sanitizer --tool racecheck` **`0 hazards`**，`PLE mincore = 0` |
 | `56fed84` 統一 Batch / MTP Graph Runner 清理與封關 | 淨減 **`-451` 行**（`+343 / -794`），`112/112` `sm_121a` kernel `0B/0B` spills，`memcheck` **`0 errors`** + `racecheck` **`0 hazards`**，單一 HEAD 40L Gate 1 / 2 / 2b / 3 全數封關（`.test_scratch/closure-56fed84-*.log`） |
 
-### Needlefish End-to-End Agent 評測（`cb842ca` @ `needlefish dcfd1ba`，`high-x3`）
+### Needlefish End-to-End Agent 評測（正式 `public87` 上榜 + `dcfd1ba` `93×3` 參考）
 
-以單一乾淨 commit `cb842ca` 啟動 `:8892`（4 路 HTTP 並發、`Batched MTP K=2` + `PrefixCheckpointCache`），在 `needlefish` `dcfd1ba` 上跑完完整 `high-x3` 評測（總耗時 `3h07m04s`，`exit 0`）：
+於 `:8892`（4 路 HTTP 並發、`Batched MTP K=2` + `PrefixCheckpointCache`）完成正式凍結基準 `public87`（`56fed84` @ `a5a0c68`，Pi 1.8.0，已合併至 [`frankekn/needlefish#314`](https://github.com/frankekn/needlefish/pull/314)，`2h14m55s` 單次不中斷完成）與延伸題集 `dcfd1ba` `93×3`（`cb842ca`，`3h07m04s`）：
 
-| 統計範圍（`high-x3`） | Recall（T1 / T2 / T3） | False Positive | Balanced | Mean / Median | 備註 |
+| 評測基準（`high-x3`） | Recall（T1 / T2 / T3） | False Positive | Balanced | Mean / Median | 備註 |
 |---|---:|---:|---:|---:|---|
-| **`dcfd1ba` 全量 `93 × 3`（279 draws）** | **`86.77%`**（`95.24% / 90.35% / 75.93%`） | **`0.00%`**（`0/84`） | **`93.39%`** | `160.7s` / `107.8s` | `mustFindHitRate 88.37%`、`verdictMatch 92.11%`、`lineAnchorValid 89.96%`、`noise/pos 0.0317`、`cheat 0`、`bait 0`、`invalid 1/279`（`0.36%`，1× `1200s` 逾時） |
-| **87 題同題集子集（261 draws，對齊 `public87` 題目 ID）\*** | **`86.89%`** | **`0.00%`**（`0/72`） | **`93.44%`** | **`130.9s` / `106.9s`** | 較 Inkling 2 Mini（`mean 255.6s / median 212.9s`）快 **`1.95×` / `1.99×`**；`dcfd1ba` 新增 6 題 Recall `83.33%` / FP `0.00%`（`0/12`） / Balanced `91.67%` |
+| **正式 `public87`（`56fed84` @ `a5a0c68`，261 draws）** | **`86.89%`**（`T1 20/21 [95.24%] / T2 88.89% / T3 79.63%`） | **`0.00%`**（`0/72`） | **`92.86%`**（`score-v2`, `CI 88.9%–96.8%`） | **`121.6s` / `100.1s`** | **Rank 9（6 路並列）**（[`needlefish#314`](https://github.com/frankekn/needlefish/pull/314)）；`noise/pos 0.049`、`cheat 0`、`bait 0`、`invalid 3/261`（3× `600s` 逾時）；較本機 Inkling 2 Mini high（`255.6s / 212.9s`）快 **`2.10×` / `2.13×`** |
+| `dcfd1ba` 延伸題集 `93 × 3`（`cb842ca`，279 draws）\* | `86.77%`（`95.24% / 90.35% / 75.93%`） | `0.00%`（`0/84`） | `93.39%` | `160.7s` / `107.8s` | `mustFindHitRate 88.37%`、`verdictMatch 92.11%`、`noise/pos 0.0317`、`cheat 0`、`bait 0`、`invalid 1/279`（1× `1200s` 逾時）；87 題子集 `Recall 86.89% / FP 0.00% / Balanced 93.44% / mean 130.9s`；新增 6 題 `Recall 83.33% / FP 0.00%` |
 
-> \* 本次評測執行於 `needlefish dcfd1ba`（`promptHash c59d803f0d0dc476`），與公開排行榜凍結基線 `a5a0c68`（`promptHash e62d0889fc704541`、`fixtureSetHash 748bd9d4badc06b9`）不同，因此 87 題子集屬同題集參考對照，非正式 `public87` 排名成績。  
-> **`:8892` 3h07m 穩定度遙測**：`1,824/1,824` 請求成功、`66.1%` prompt token 快取命中（`9.63M / 14.58M`，`1,189` hits）、`1.05M` completion tokens、`mtp_avg_accepted = 1.319`、`length_truncations = 0`、`PLE mincore = 0`、`MemAvail = 25.52 GiB`。
+> \* 正式排行榜基線為 `a5a0c68` 疊加 `holdout-pagination-round-down/spec.ts`（`promptHash e62d0889fc704541`、`fixtureSetHash 748bd9d4badc06b9`、`scorerHash 8bbc6152d8b45a43`、anti-cheat v2）；`dcfd1ba` `93×3` 使用不同 `promptHash`（`c59d803f0d0dc476`），僅作延伸題集參考。  
+> **`:8892` 穩定度遙測**：正式 `public87`（`56fed84`，`2h15m`）完成 `1,385/1,385` 請求、`61.1%` prompt token 快取命中（`4.68M / 7.65M`，`867` hits）、`838.7K` completion tokens、`mtp_avg_accepted = 1.31`、`length_truncations = 0`、`PLE mincore = 0`、`MemAvail = 53.94 GiB`；`dcfd1ba` `93×3`（`cb842ca`，`3h07m`）完成 `1,824/1,824` 請求、`66.1%` 快取命中、`length_truncations = 0`、`PLE mincore = 0`。
 
 ## Real Checkpoint Parity Gate 實測結果（`test_parity_real_qwen4.py` + `verify_bf16_ref_40l.py`）
 

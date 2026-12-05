@@ -115,7 +115,8 @@ Drafter checkpoint: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/Ra
 |---|---:|---:|---|
 | **`B=1`** (`adaptive T_v in {4, 8}`, 0-ULP) | **`180.3 tok/s`** | — | `PY_code`: `180.3 tok/s`, `avg_acc = 5.53 / 7` |
 | **`B=2`** (`T_v=4, M=8`, **0-ULP bit-exact vs `B=1`**) | **`187.3 tok/s`** | `153.3 tok/s` | `100.2 + 87.1 tok/s`; stays in exact-FP32 `M <= 12` regime |
-| **`B=4`** (`T_v=4, M=16`, mixed 4-prompt workload) | **`167.4 tok/s`** | `125.7 tok/s` | `PY_code 50.6`, `THINK_dice 50.8`, `EN_math 43.3`, `ZHTW_dgx 22.7`; zero-smem `smallm_bf16tc` (`M=16`) + single-read `shx1r` (`M=28`) NVFP4 draft head; `PLE mincore_pages = 0` |
+| **`B=4`** (`T_v=4, M=16`, mixed 4-prompt HTTP) | **`167.4 tok/s`** | `125.7 tok/s` | `PY_code 50.6`, `THINK_dice 50.8`, `EN_math 43.3`, `ZHTW_dgx 22.7`; `PLE mincore_pages = 0` |
+| **`B=4` v4 Zero-Loss** (`T_v=4 / T_v=8`, 40L warm, `temp=0.6`) | **`177.9 / 151.5 tok/s`** | `55.64 / 76.55 ms/step` | `4x4`: `64.78 -> 55.64 ms/step` (`44.48 tok/s/stream`); `4x8`: `87.42 -> 76.55 ms/step` (`37.89 tok/s/stream`); `10x` QSA radix top-K @ `pos=4096`: `1.84 -> 0.10 ms`; 2-bank deferred GDN commit `2.38 -> 0.00 ms`; `26/26` new kernels `0B/0B` spills; `B=1` 0-ULP bit-exact |
 
 ---
 
@@ -203,6 +204,6 @@ Evaluated end-to-end against the OpenAI HTTP server (`server_qwen4.py`, 4-way co
 | Serving Engine (`high-x3`, 4-Way HTTP) | Recall (`T1 / T2 / T3`) | False Positive | Balanced (`score-v2`) | Mean / Median | Wall Time & Server Telemetry |
 |---|---:|---:|---:|---:|---|
 | **Batched MTP (`K=2`)** (`public87`, 261 draws) | **`86.89%`** (`T1 95.24% / T2 88.89% / T3 79.63%`) | **`0.00%`** (`0/72`) | **`92.86%`** (`CI 88.9%–96.8%`) | **`121.6s` / `100.1s`** | **`2h14m55s`** uninterrupted; `1,385/1,385` reqs, `61.1%` prefix cache hit (`4.68M / 7.65M` prompt toks, `867` hits), `838.7K` completion toks, `mtp_avg_accepted = 1.31`, `length_truncations = 0`, `PLE mincore = 0`, `MemAvail = 53.94 GiB` |
-| **Batched DFlash2 (`--dflash2`)** (`public87`, 261 draws) | *Planned / upcoming* | *Planned* | *Planned* | *Planned* | Target: full 4-way Batched DFlash2 (`B=1/2/4`) `public87` run |
+| **Batched DFlash2 (`--dflash2`, v4 zero-loss)** (`public87`, 261 draws) | **`85.25%`** (`T1 90.48% / T2 89.81% / T3 74.07%`) | **`0.00%`** (`0/72`) | **`92.62%`** (`CI 88.8%–96.4%`) | **`100.8s` / `85.6s`** | **`1h49m51s`** uninterrupted (`-25m04s` / `1.23x` vs MTP `K=2`); `1,389/1,389` reqs (`33.71 tok/s` weighted decode), `62.1%` prefix cache hit (`4.80M / 7.73M` prompt toks, `873` hits), `810.3K` completion toks, `dflash2_avg_accepted = 1.567` (`tv4 307,497 / tv8 8,828`), `length_truncations = 0`, `PLE mincore = 0`, `MemAvail = 54.87 GiB` |
 
 > Extended 93-task reference sweep (`93 x 3 = 279` draws, different prompt hash, Batched MTP `K=2`): Recall `86.77%` (`95.24% / 90.35% / 75.93%`), FP `0.00%` (`0/84`), Balanced `93.39%`, Mean/Median `160.7s / 107.8s`, Wall `3h07m04s` (`1,824/1,824` reqs, `66.1%` prefix cache hit, `length_truncations = 0`, `PLE mincore = 0`).

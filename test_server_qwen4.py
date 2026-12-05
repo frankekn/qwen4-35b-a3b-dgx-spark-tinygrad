@@ -5,6 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+from pathlib import Path
+import shutil
 import threading
 import time
 import unittest
@@ -20,6 +22,7 @@ from server_qwen4 import (
   normalize_reasoning_effort,
 )
 from test_batch_multiway_qwen4 import _build_synthetic_4l
+from test_dflash2_qwen4 import _make_synth_dflash2_dir
 from tokenizer_qwen4 import Qwen4Tokenizer
 
 
@@ -382,6 +385,250 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       engine.close()
       model.close()
       ple_bin.unlink(missing_ok=True)
+
+  def test_04_live_synthetic_http_dflash2_stream_prefix_cache_and_concurrent_b2_fallback(self):
+    tok = _build_synthetic_tokenizer(1024)
+    model, ple_bin = _build_synthetic_4l(seed=2041, max_context=256, prefill_chunk=32, with_mtp=False)
+    df_dir = Path(__file__).resolve().parent / ".test_scratch" / "synth_df2_server_test"
+    if df_dir.exists():
+      shutil.rmtree(df_dir)
+    rng = np.random.default_rng(202612054)
+    _make_synth_dflash2_dir(
+      df_dir, rng, n_layers=2, hidden_size=2048, inter_size=6144,
+      vocab_size=model.cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=256, is_causal=True,
+    )
+    model.attach_dflash2(df_dir, weight_fmt="mxfp8")
+
+    # Standalone B=1 greedy reference before engine starts (clean single-slot parity baseline)
+    ref_prompts = ["hello", "world test", "alpha beta gamma"]
+    b1_ref_texts: dict[str, str] = {}
+    for p in ref_prompts:
+      pids = tok.render_messages([{"role": "user", "content": p}], add_generation_prompt=True, reasoning_effort="off")
+      r_b1 = model.generate_greedy(pids, max_new_tokens=12, stop_ids={tok.eos_id, tok.eot_id})
+      parser = Qwen4TokenStreamParser(tok, expect_think=False)
+      parts: list[str] = []
+      for tid in r_b1["tokens"]:
+        if tid in {tok.eos_id, tok.eot_id}:
+          break
+        for kind, val in parser.feed_token(int(tid)):
+          if kind == "content":
+            parts.append(str(val))
+      for kind, val in parser.finish():
+        if kind == "content":
+          parts.append(str(val))
+      b1_ref_texts[p] = "".join(parts)
+
+    engine = Qwen4ServerEngine(
+      model,
+      tok,
+      model_alias="qwen4-synth-df2",
+      max_batch=4,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_adaptive_tv=True,
+      ple_bin_path=ple_bin,
+      default_reasoning_effort="off",
+      default_max_tokens=16,
+      default_temperature=0.0,
+      min_prefix_cache_tokens=4,
+    )
+    srv = None
+    srv_thread = None
+    try:
+      engine.warmup()
+      engine.start()
+      srv = create_http_server("127.0.0.1", 0, engine)
+      port = int(srv.server_address[1])
+      srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      srv_thread.start()
+
+      # 1. GET /health verifies DFlash2 graphs (1x8 + 1x4), decode_b1, decode_batch, and 0 PLE page-cache pages
+      st, health = _http_json(port, "GET", "/health")
+      self.assertEqual(st, 200)
+      self.assertTrue(health["dflash2"])
+      self.assertFalse(health["mtp"])
+      self.assertEqual(health["dflash2_block_size"], 8)
+      self.assertTrue(health["dflash2_adaptive_tv"])
+      self.assertEqual(health["ple_mincore_pages"], 0)
+      self.assertTrue(health["graphs_captured"]["prefill"])
+      self.assertTrue(health["graphs_captured"]["decode_b1"])
+      self.assertTrue(health["graphs_captured"]["decode_batch"])
+      df2_g = health["graphs_captured"]["dflash2"]
+      self.assertTrue(df2_g["draft"].get("1"))
+      self.assertTrue(df2_g["draft"].get("2"))
+      self.assertTrue(df2_g["draft"].get("4"))
+      self.assertTrue(df2_g["ingest"])
+      self.assertTrue(df2_g["commit"].get("1"))
+      self.assertTrue(df2_g["commit"].get("2"))
+      self.assertTrue(df2_g["commit"].get("4"))
+      self.assertTrue(df2_g["verify"].get("1x8"))
+      self.assertTrue(df2_g["verify"].get("1x4"))
+      self.assertTrue(df2_g["verify"].get("2x4"))
+      self.assertTrue(df2_g["verify"].get("4x4"))
+
+      # 2. Single-request greedy non-stream & SSE stream -> exact parity against standalone B=1 greedy
+      st, r1 = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 12,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertGreater(r1["timings"]["dflash2_steps"], 0)
+      self.assertEqual(r1["choices"][0]["message"]["content"], b1_ref_texts["hello"])
+
+      st, sse_ev = _http_sse(port, "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": "world test"}],
+        "max_tokens": 12,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(sse_ev[-1], "[DONE]")
+      sse_txt = "".join(
+        str(e["choices"][0]["delta"].get("content", ""))
+        for e in sse_ev
+        if isinstance(e, dict) and e.get("choices")
+      )
+      self.assertEqual(sse_txt, b1_ref_texts["world test"])
+
+      # 3. Non-greedy lossless speculative sampling (Top-64 + penalty full-logits paths)
+      st, r_samp = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 10,
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 42,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(r_samp["usage"]["completion_tokens"], 10)
+      self.assertGreater(r_samp["timings"]["dflash2_steps"], 0)
+
+      st, r_pen = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 10,
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 20,
+        "repetition_penalty": 1.15,
+        "presence_penalty": 0.2,
+        "seed": 43,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(r_pen["usage"]["completion_tokens"], 10)
+      self.assertGreater(r_pen["timings"]["dflash2_steps"], 0)
+
+      # 4. Multi-turn Prefix Checkpoint Cache Hit + DFlash2 -> exact parity with uncached cold run
+      turn1_msgs = [
+        {"role": "system", "content": "Helper"},
+        {"role": "user", "content": "check code"},
+      ]
+      turn2_msgs = turn1_msgs + [
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "next"},
+      ]
+      engine.prefix_cache.clear()
+      st_cold, r_t2_cold = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": turn2_msgs,
+        "max_tokens": 10,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_cold, 200)
+      self.assertEqual(int(r_t2_cold["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      engine.prefix_cache.clear()
+
+      st_t1, _ = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": turn1_msgs,
+        "max_tokens": 6,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_t1, 200)
+      st_t2, r_t2_hit = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": turn2_msgs,
+        "max_tokens": 10,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_t2, 200)
+      self.assertGreater(int(r_t2_hit["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      self.assertGreater(r_t2_hit["timings"]["dflash2_steps"], 0)
+      self.assertEqual(
+        r_t2_hit["choices"][0]["message"]["content"],
+        r_t2_cold["choices"][0]["message"]["content"],
+        "DFlash2 prefix cache hit diverged from cold uncached reference",
+      )
+
+      # 5. Dynamic B=1 -> B=2 (0-ULP exact) -> B=4 concurrent Batched DFlash2 -> follow-up B=1 DFlash2
+      engine.prefix_cache.clear()
+
+      def _call_staggered(item: tuple[str, float]) -> tuple[str, int, str, int]:
+        p, delay_s = item
+        if delay_s > 0:
+          time.sleep(delay_s)
+        st_c, r_c = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-synth-df2",
+          "messages": [{"role": "user", "content": p}],
+          "max_tokens": 12,
+          "temperature": 0.0,
+        })
+        return p, st_c, r_c["choices"][0]["message"]["content"], int(r_c["timings"]["dflash2_steps"])
+
+      # 2-way concurrent Batched DFlash2 (M=8, 0-ULP exact parity vs B=1)
+      with ThreadPoolExecutor(max_workers=2) as pool:
+        conc2_res = list(pool.map(_call_staggered, [("hello", 0.0), ("alpha beta gamma", 0.01)]))
+      for p, st_c, txt_c, df_steps in conc2_res:
+        self.assertEqual(st_c, 200)
+        self.assertGreater(df_steps, 0, f"B=2 concurrent request {p!r} should use Batched DFlash2")
+        self.assertEqual(txt_c, b1_ref_texts[p], f"B=2 Batched DFlash2 mismatch for {p!r}")
+
+      # 4-way concurrent Batched DFlash2 (exercises B=1..4 transitions and B=3 padded to 4)
+      engine.prefix_cache.clear()
+      with ThreadPoolExecutor(max_workers=4) as pool:
+        conc4_res = list(pool.map(_call_staggered, [
+          ("hello", 0.0),
+          ("world test", 0.005),
+          ("alpha beta gamma", 0.01),
+          ("hello", 0.015),
+        ]))
+      for p, st_c, txt_c, df_steps in conc4_res:
+        self.assertEqual(st_c, 200)
+        self.assertGreater(df_steps, 0, f"B=4 concurrent request {p!r} should use Batched DFlash2")
+        self.assertGreater(len(txt_c), 0)
+
+      # Follow-up single request must resume B=1 DFlash2 cleanly with exact B=1 parity
+      st_post, r_post = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": "world test"}],
+        "max_tokens": 12,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_post, 200)
+      self.assertGreater(r_post["timings"]["dflash2_steps"], 0)
+      self.assertEqual(r_post["choices"][0]["message"]["content"], b1_ref_texts["world test"])
+
+      st_h2, health2 = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h2, 200)
+      self.assertGreater(health2["metrics"]["dflash2_steps"], 0)
+      self.assertGreaterEqual(health2["prefix_cache"]["hits"], 1)
+      self.assertEqual(health2["ple_mincore_pages"], 0)
+      self.assertEqual(count_resident_pages(ple_bin), 0)
+    finally:
+      if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+      if srv_thread is not None:
+        srv_thread.join(timeout=5.0)
+      engine.close()
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+      shutil.rmtree(df_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -240,8 +240,21 @@ class DFlash2Qwen4Drafter:
       self.block_size, self.num_taps, self.hidden_size, dtype=dtypes.bfloat16, device=dev,
     ).realize()
     self._ingest_meta_buf = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
-    self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
+    self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (self.max_batch, 4), np.int32)
 
+    self._ingest_blk_graph = self._build_ingest_blk_graph()
+
+    # Prefill chunk ingest state (TinyJit keyed by chunk buffer length N_buf)
+    self._ingest_pf_meta = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+    self._ingest_pf_pb = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+    self._h_pf_meta, self._p_pf_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
+    self._h_pf_pb, self._p_pf_pb = _alloc_pinned_np(dev_obj, (4,), np.int32)
+    self._ingest_pf_jits: dict[int, TinyJit] = {}
+
+    # Block draft state per active batch size S
+    self._draft_states: dict[int, tuple] = {}
+
+  def _build_ingest_blk_graph(self) -> SimpleCUDAGraph:
     @TinyJit
     def _jit_ingest_blk():
       x = self._ingest_taps_buf.reshape(self.block_size, self.num_taps * self.hidden_size).cast(dtypes.float32)
@@ -255,17 +268,31 @@ class DFlash2Qwen4Drafter:
         )
       ring.realize()
 
-    self._ingest_blk_graph = SimpleCUDAGraph(dev, _jit_ingest_blk)
+    return SimpleCUDAGraph(self.device, _jit_ingest_blk)
 
-    # Prefill chunk ingest state (TinyJit keyed by chunk buffer length N_buf)
-    self._ingest_pf_meta = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
-    self._ingest_pf_pb = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
-    self._h_pf_meta, self._p_pf_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
-    self._h_pf_pb, self._p_pf_pb = _alloc_pinned_np(dev_obj, (4,), np.int32)
-    self._ingest_pf_jits: dict[int, TinyJit] = {}
-
-    # Block draft state per active batch size S
-    self._draft_states: dict[int, tuple] = {}
+  def resize_batch(self, new_max_batch: int) -> None:
+    """Grow per-slot BF16 context KV ring and reset captured graphs when target batch_size expands."""
+    new_b = int(new_max_batch)
+    if new_b <= self.max_batch:
+      return
+    dev_obj = Device[self.device]
+    self._ingest_blk_graph.close()
+    self._ingest_pf_jits.clear()
+    for st in self._draft_states.values():
+      st[0].close()
+      for p in st[-1]:
+        _free_pinned_ptr(dev_obj, p)
+    self._draft_states.clear()
+    self.max_batch = new_b
+    _free_pinned_ptr(dev_obj, self._p_ingest_meta)
+    self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (self.max_batch, 4), np.int32)
+    self.ring_bf16 = Tensor.zeros(
+      self.max_batch, self.n_layers, 2, self.win, self.kv_heads, self.head_dim,
+      dtype=dtypes.bfloat16, device=self.device,
+    ).realize()
+    self.ring_from = [0] * self.max_batch
+    self.ring_end = [0] * self.max_batch
+    self._ingest_blk_graph = self._build_ingest_blk_graph()
 
   def _lin(self, lw: _LinearWeight, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
     if lw.fmt == "mxfp8":
@@ -315,8 +342,8 @@ class DFlash2Qwen4Drafter:
       dst_base = self._ingest_taps_buf.uop.buffer._buf
       dst_ptr = int(dst_base.value) if hasattr(dst_base, "value") else int(dst_base)
       check(cuda.cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, n_valid * row_bytes, stream))
-      self._h_ingest_meta[:] = (int(slot_id), int(pos0), int(n_valid), 0)
-      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_meta_buf.uop.buffer._buf, self._h_ingest_meta.ctypes.data, 16, stream))
+      self._h_ingest_meta[slot_id, :] = (int(slot_id), int(pos0), int(n_valid), 0)
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_meta_buf.uop.buffer._buf, self._h_ingest_meta[slot_id].ctypes.data, 16, stream))
       self._ingest_blk_graph.run()
       if sync:
         check(cuda.cuStreamSynchronize(stream))
@@ -430,8 +457,15 @@ class DFlash2Qwen4Drafter:
     ) = self._ensure_draft_state(S)
 
     for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
-      assert self.ring_end[slot] == anc, f"DFlash2 context gap on slot {slot}: ring_end={self.ring_end[slot]} != anchor={anc}"
       base_r = si * self.block_size
+      if int(anc) < 0:
+        h_ids[base_r : base_r + self.block_size] = 0
+        h_bpos[base_r : base_r + self.block_size] = -1
+        h_smeta[si, :] = (0, -1, 0)
+        h_anc[si] = -1
+        h_keys[si, :] = (0, 0, 0, 0)
+        continue
+      assert self.ring_end[slot] == anc, f"DFlash2 context gap on slot {slot}: ring_end={self.ring_end[slot]} != anchor={anc}"
       h_ids[base_r] = int(pend)
       h_bpos[base_r] = int(anc)
       for t in range(1, self.block_size):

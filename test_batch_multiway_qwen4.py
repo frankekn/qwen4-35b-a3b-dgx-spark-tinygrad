@@ -110,7 +110,7 @@ def _build_synthetic_4l(seed: int = 2027, max_context: int = 128, prefill_chunk:
   )
 
   SCRATCH.mkdir(parents=True, exist_ok=True)
-  ple_bin = SCRATCH / f"batch4l_ple_{seed}.bin"
+  ple_bin = SCRATCH / f"batch4l_ple_{seed}_{os.getpid()}.bin"
   sizes = [251] * 16
   offsets = [i * 251 for i in range(16)]
   total_rows = sum(sizes)

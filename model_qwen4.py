@@ -295,12 +295,19 @@ class PrefixCheckpoint:
   mtp_kv_v: np.ndarray | None = None
   mtp_idx_k_blk: np.ndarray | None = None
   mtp_idx_k_ring_tail: np.ndarray | None = None
+  dflash2_ring_u16: np.ndarray | None = None
+  dflash2_ring_from: int = 0
+  dflash2_ring_end: int = 0
   last_hyper_x: np.ndarray | None = None
   nbytes: int = 0
 
   @property
   def has_mtp(self) -> bool:
     return self.mtp_kv_k is not None and self.last_hyper_x is not None
+
+  @property
+  def has_dflash2(self) -> bool:
+    return self.dflash2_ring_u16 is not None and self.dflash2_ring_end == len(self.tokens)
 
 
 class PrefixCheckpointCache:
@@ -339,6 +346,7 @@ class PrefixCheckpointCache:
     prompt_ids: list[int],
     min_prefix: int = 64,
     require_mtp: bool = False,
+    require_dflash2: bool = False,
     allow_exact: bool = True,
   ) -> PrefixCheckpoint | None:
     """Find the longest cached checkpoint that is a prefix of prompt_ids."""
@@ -351,6 +359,8 @@ class PrefixCheckpointCache:
     n_p = len(pt)
     for key, ckpt in self._store.items():
       if require_mtp and not ckpt.has_mtp:
+        continue
+      if require_dflash2 and not ckpt.has_dflash2:
         continue
       lk = len(key)
       max_ok = n_p if (allow_exact and ckpt.last_hyper_x is not None) else (n_p - 1)
@@ -795,10 +805,13 @@ class Qwen4TinygradModel:
     self._mtp_base_positions: list[int] = [0 for _ in range(batch_size)]
     self._mtp_prev_emitted_slots: list[list[int]] = [[] for _ in range(batch_size)]
     self._mtp_active_slots: list[bool] = [False for _ in range(batch_size)]
+    self._dflash2_active_slots: list[bool] = [False for _ in range(batch_size)]
     self._slot_last_hyper_x: list[np.ndarray | None] = [None for _ in range(batch_size)]
     self._slot_mtp_synced_pos: list[int] = [-1 for _ in range(batch_size)]
     self._last_slot_topk: tuple[np.ndarray, np.ndarray] | None = None
     self._last_hyper_x: np.ndarray | None = None
+    if self.dflash2 is not None and self.dflash2.max_batch < batch_size:
+      self.dflash2.resize_batch(batch_size)
 
     n_slots = (batch_size * self.t_v) if (self.mtp is not None or self.dflash2 is not None or self.t_v > 1) else batch_size
     n_rec_slots = (batch_size * self.t_v) if (self.mtp is not None) else batch_size
@@ -893,6 +906,7 @@ class Qwen4TinygradModel:
     self._mtp_base_positions = [0 for _ in range(batch_size)]
     self._mtp_prev_emitted_slots = [[] for _ in range(batch_size)]
     self._mtp_active_slots = [False for _ in range(batch_size)]
+    self._dflash2_active_slots = [False for _ in range(batch_size)]
     self._slot_last_hyper_x = [None for _ in range(batch_size)]
     self._slot_mtp_synced_pos = [-1 for _ in range(batch_size)]
     self._last_slot_topk = None
@@ -914,7 +928,7 @@ class Qwen4TinygradModel:
       for st in self.gdn_conv_states.values():
         outs.append(cuda_copy_slot_to_base(st, sd))
       for st in self.gdn_rec_states.values():
-        if int(st.shape[0]) > self.batch_size:
+        if int(st.shape[0]) > self.batch_size and not self._dflash2_active_slots[slot]:
           outs.append(cuda_copy_slot_to_base(st, sd))
       for st in self.ple_conv_states.values():
         outs.append(cuda_copy_slot_to_base(st, sd))
@@ -922,6 +936,7 @@ class Qwen4TinygradModel:
         Tensor.realize(*outs)
     self._mtp_slots[slot] = 0
     self._mtp_active_slots[slot] = False
+    self._dflash2_active_slots[slot] = False
     if slot == 0:
       self.seq_pos = self.seq_positions[0]
 
@@ -2324,6 +2339,7 @@ class Qwen4TinygradModel:
       self._mtp_base_positions[slot] = 0
       self._mtp_prev_emitted_slots[slot] = []
       self._mtp_active_slots[slot] = False
+      self._dflash2_active_slots[slot] = False
       self._slot_last_hyper_x[slot] = None
       self._slot_mtp_synced_pos[slot] = -1
       if self.dflash2 is not None and slot < self.dflash2.max_batch:
@@ -2483,6 +2499,7 @@ class Qwen4TinygradModel:
     offset: int,
     reset_slot: bool = False,
     sync_mtp: bool = False,
+    sync_dflash2: bool = False,
   ) -> tuple[int, Tensor | None]:
     """Run one prefill chunk (<= prefill_chunk_size tokens) on `slot` for decode-interleaved chunked prefill."""
     T = len(tokens)
@@ -2501,13 +2518,17 @@ class Qwen4TinygradModel:
         self._mtp_base_positions[slot] = 0
         self._mtp_prev_emitted_slots[slot] = []
         self._mtp_active_slots[slot] = False
+        self._dflash2_active_slots[slot] = False
         self._slot_last_hyper_x[slot] = None
         self._slot_mtp_synced_pos[slot] = -1
+        if self.dflash2 is not None and slot < self.dflash2.max_batch:
+          self.dflash2.reset_slot(slot)
         if slot == 0:
           self.seq_pos = 0
           self._last_hyper_x = None
 
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
+    do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
     chunk = self.prefill_chunk_size
     end = min(T, offset + chunk)
     sub_toks = tokens[offset:end]
@@ -2530,6 +2551,9 @@ class Qwen4TinygradModel:
           self._mtp_prefill_kv(
             next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, slot_id=slot,
           )
+      if do_df2_sync:
+        assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
+        self.dflash2.ingest_taps(slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_valid, src_batch_idx=0)
       self.seq_positions[slot] += n_valid
       self.token_histories[slot].extend(sub_toks)
       if slot == 0:
@@ -2544,6 +2568,10 @@ class Qwen4TinygradModel:
       return end, None
 
     last_hx_eager: Tensor | None = None
+    taps_1 = (
+      Tensor.zeros((1, 1, self.dflash2.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
+      if (do_df2_sync and self.dflash2 is not None) else None
+    )
     for idx_rel, tok in enumerate(sub_toks):
       idx_abs = offset + idx_rel
       pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
@@ -2554,11 +2582,17 @@ class Qwen4TinygradModel:
         Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
         if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
       )
-      hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
+      hx = self._run_layers_static(
+        emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
+        taps_bf16_buf=taps_1,
+        tap_layer_map=(self.dflash2.tap_layer_map if (taps_1 is not None and self.dflash2 is not None) else None),
+      )
       last_hx_eager = hx
       if do_mtp_sync and idx_abs + 1 < T:
         next_pad = np.array([tokens[idx_abs + 1]], dtype=np.int32)
         self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
+      if taps_1 is not None and self.dflash2 is not None:
+        self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
       self.seq_positions[slot] += 1
       self.token_histories[slot].append(int(tok))
     if slot == 0:
@@ -3239,7 +3273,8 @@ class Qwen4TinygradModel:
     for li, st in self.gdn_rec_states.items():
       row_shape = tuple(int(d) for d in st.shape[1:])
       arr = np.empty(row_shape, dtype=np.float32)
-      _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
+      rec_phys = slot if (int(st.shape[0]) <= self.batch_size or self._dflash2_active_slots[slot]) else phys
+      _enqueue_d2h(int(st.uop.buffer._buf) + rec_phys * arr.nbytes, arr)
       gdn_rec[li] = arr
       nbytes += arr.nbytes
 
@@ -3327,6 +3362,31 @@ class Qwen4TinygradModel:
         _enqueue_d2h(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, mtp_ring_arr)
       nbytes += mtp_kv_k_arr.nbytes + mtp_kv_v_arr.nbytes + mtp_blk_arr.nbytes + mtp_ring_arr.nbytes
 
+    df2_ring_arr: np.ndarray | None = None
+    df2_ring_from = 0
+    df2_ring_end = 0
+    if (
+      self.dflash2 is not None
+      and slot < self.dflash2.max_batch
+      and self.dflash2.ring_end[slot] == pos
+    ):
+      df = self.dflash2
+      ring_base = int(df.ring_bf16.uop.buffer._buf)
+      elem_row_bytes = df.kv_heads * df.head_dim * 2
+      kv_plane_bytes = df.win * elem_row_bytes
+      slot_bytes = df.n_layers * 2 * kv_plane_bytes
+      if pos < df.win and df.ring_from[slot] == 0:
+        df2_ring_arr = np.empty((df.n_layers, 2, pos, df.kv_heads, df.head_dim), dtype=np.uint16)
+        for li in range(df.n_layers):
+          for kv in range(2):
+            _enqueue_d2h(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_ring_arr[li, kv])
+      else:
+        df2_ring_arr = np.empty((df.n_layers, 2, df.win, df.kv_heads, df.head_dim), dtype=np.uint16)
+        _enqueue_d2h(ring_base + slot * slot_bytes, df2_ring_arr)
+      df2_ring_from = int(df.ring_from[slot])
+      df2_ring_end = int(df.ring_end[slot])
+      nbytes += df2_ring_arr.nbytes
+
     _flush_d2h()
     return PrefixCheckpoint(
       tokens=tuple(int(t) for t in self.token_histories[slot]),
@@ -3341,6 +3401,9 @@ class Qwen4TinygradModel:
       mtp_kv_v=mtp_kv_v_arr,
       mtp_idx_k_blk=mtp_blk_arr,
       mtp_idx_k_ring_tail=mtp_ring_arr,
+      dflash2_ring_u16=df2_ring_arr,
+      dflash2_ring_from=df2_ring_from,
+      dflash2_ring_end=df2_ring_end,
       last_hyper_x=last_hx,
       nbytes=nbytes,
     )
@@ -3351,8 +3414,9 @@ class Qwen4TinygradModel:
     ckpt: PrefixCheckpoint,
     next_token: int | None = None,
     sync_mtp: bool = True,
+    sync_dflash2: bool = False,
   ) -> Tensor | None:
-    """Restore a PrefixCheckpoint into `slot` (bit-exact target + optional MTP KV bridge for `next_token`)."""
+    """Restore a PrefixCheckpoint into `slot` (bit-exact target + optional MTP/DFlash2 KV bridge)."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -3364,6 +3428,7 @@ class Qwen4TinygradModel:
     self._mtp_base_positions[slot] = 0
     self._mtp_prev_emitted_slots[slot] = []
     self._mtp_active_slots[slot] = False
+    self._dflash2_active_slots[slot] = False
 
     dev = Device[self.device]
     stream = dev.streams[0]
@@ -3463,7 +3528,31 @@ class Qwen4TinygradModel:
         mr_off = (slot * m_ring_size + mr0) * idx_hd * 2
         _enqueue_h2d(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, ckpt.mtp_idx_k_ring_tail)
 
+    restore_df2 = bool(
+      sync_dflash2 and self.dflash2 is not None and slot < self.dflash2.max_batch and ckpt.has_dflash2
+    )
+    if restore_df2:
+      assert self.dflash2 is not None and ckpt.dflash2_ring_u16 is not None
+      df = self.dflash2
+      df2_arr = ckpt.dflash2_ring_u16
+      ring_base = int(df.ring_bf16.uop.buffer._buf)
+      elem_row_bytes = df.kv_heads * df.head_dim * 2
+      kv_plane_bytes = df.win * elem_row_bytes
+      slot_bytes = df.n_layers * 2 * kv_plane_bytes
+      if int(df2_arr.shape[2]) == df.win:
+        _enqueue_h2d(ring_base + slot * slot_bytes, df2_arr)
+      else:
+        for li in range(df.n_layers):
+          for kv in range(2):
+            _enqueue_h2d(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_arr[li, kv])
+
     check(cuda.cuStreamSynchronize(stream))
+    if restore_df2:
+      assert self.dflash2 is not None
+      self.dflash2.ring_from[slot] = int(ckpt.dflash2_ring_from)
+      self.dflash2.ring_end[slot] = int(ckpt.dflash2_ring_end)
+    elif self.dflash2 is not None and slot < self.dflash2.max_batch:
+      self.dflash2.reset_slot(slot)
     self.seq_positions[slot] = pos
     self.token_histories[slot] = list(ckpt.tokens)
     self._slot_last_hyper_x[slot] = ckpt.last_hyper_x.copy() if ckpt.last_hyper_x is not None else None
@@ -3575,6 +3664,434 @@ class Qwen4TinygradModel:
       "stripped_nodes": m_runner.num_stripped_nodes if m_runner is not None else 0,
     }
 
+  def dflash2_decode_step(
+    self,
+    slot: int,
+    pending_tok: int,
+    *,
+    cur_tv: int = 8,
+    params: dict[str, Any] | None = None,
+    sync_commit: bool = False,
+  ) -> tuple[list[int], int, dict[str, float]]:
+    """Run one lossless DFlash2 draft + verify + commit step on `slot` (supports greedy, Top-64, and full-logits sampling)."""
+    assert self.dflash2 is not None and 0 <= slot < self.batch_size
+    df = self.dflash2
+    assert cur_tv in (4, df.block_size) and cur_tv <= self.t_v
+    anchor = int(self.seq_positions[slot])
+    assert anchor + cur_tv <= self.cfg.max_context, (
+      f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={anchor}, cur_tv={cur_tv})"
+    )
+    prev_slot = int(self._mtp_slots[slot]) if self._mtp_active_slots[slot] else 0
+
+    ts0 = time.perf_counter()
+    walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0])
+    cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+    ts1 = time.perf_counter()
+
+    v_runner = None
+    lg_eager: np.ndarray | None = None
+    if self.use_cuda_graph:
+      v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
+      topv, topi, v_taps_buf, v_timing = v_runner.step(
+        vpre_jit, vpost_jit, [slot], cand_arr, [anchor], [prev_slot],
+        lambda h_cand: self._lookup_ple_raw([[int(t) for t in h_cand[0]]], slot_ids=[slot]),
+      )
+      ple_s = v_timing["ple_overlap_s"]
+      vpost_s = v_timing["verify_post_s"]
+      top_k_out = int(v_runner.top_k_out)
+    else:
+      t_e0 = time.perf_counter()
+      ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[slot])
+      ple_t = (
+        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+      )
+      cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+      meta_t = Tensor(np.array([[anchor, cur_tv, slot, prev_slot]], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
+      v_taps_buf = Tensor.zeros((1, cur_tv, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
+      t_e1 = time.perf_counter()
+      hx, extra, final_xn = self._run_layers_verify_batch(
+        cand_t, ple_t, meta_t, start_layer=0, end_layer=len(self.layers),
+        final_hc_norm_w=self.final_hc.hc_norm_w,
+        taps_bf16_buf=v_taps_buf, tap_layer_map=df.tap_layer_map,
+        t_v_override=cur_tv, use_ro_gdn=True,
+      )
+      fh, _ = self._gated_residual_pre(hx, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+      lg = self._lm_head(fh.reshape(cur_tv, self.cfg.hidden_size))
+      Tensor.realize(lg, *extra)
+      lg_eager = lg.numpy().reshape(1, cur_tv, self.cfg.vocab_size)
+      topi = np.argmax(lg_eager, axis=-1).astype(np.int32).reshape(1, cur_tv, 1)
+      topv = np.take_along_axis(lg_eager, topi, axis=-1)
+      t_e2 = time.perf_counter()
+      ple_s = t_e1 - t_e0
+      vpost_s = t_e2 - t_e1
+      top_k_out = 0
+
+    p = params or {}
+    temperature = float(p.get("temperature", 0.0))
+    top_p = float(p.get("top_p", 1.0))
+    top_k = int(p.get("top_k", 0))
+    min_p = float(p.get("min_p", 0.0))
+    rep_pen = float(p.get("repetition_penalty", 1.0))
+    pres_pen = float(p.get("presence_penalty", 0.0))
+    seen_tokens = p.get("seen_tokens")
+    rng = p.get("rng")
+
+    v_depth = cur_tv - 1
+    no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
+    if temperature <= 0.0 and no_penalties:
+      n_acc = 0
+      emitted: list[int] = []
+      for k in range(v_depth):
+        t_pred = int(topi[0, k, 0])
+        if t_pred == int(cand_arr[0, k + 1]):
+          emitted.append(t_pred)
+          n_acc += 1
+        else:
+          emitted.append(t_pred)
+          break
+      else:
+        emitted.append(int(topi[0, v_depth, 0]))
+    elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
+      if rng is None:
+        rng = np.random.default_rng()
+      n_acc = 0
+      emitted = []
+      rejected = False
+      for k in range(v_depth):
+        d_id = int(cand_arr[0, k + 1])
+        idx_k, probs_k = _filtered_distribution_from_topk(
+          topv[0, k], topi[0, k],
+          temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+        )
+        pos_arr = np.flatnonzero(idx_k == d_id)
+        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+        if float(rng.random()) < p_d:
+          emitted.append(d_id)
+          n_acc += 1
+        else:
+          if pos_arr.size > 0:
+            probs_k = probs_k.copy()
+            probs_k[pos_arr[0]] = 0.0
+            s_rem = float(np.sum(probs_k))
+            if s_rem > 1e-12:
+              probs_k /= s_rem
+            else:
+              probs_k[pos_arr[0]] = 1.0
+          corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
+          emitted.append(corr)
+          rejected = True
+          break
+      if not rejected:
+        bonus = sample_from_topk(
+          topv[0, v_depth], topi[0, v_depth],
+          temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
+        )
+        emitted.append(bonus)
+    else:
+      v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
+      assert v_logits_full is not None
+      if rng is None:
+        rng = np.random.default_rng()
+      local_seen = set(seen_tokens) if seen_tokens is not None else None
+      n_acc = 0
+      emitted = []
+      rejected = False
+      for k in range(v_depth):
+        d_id = int(cand_arr[0, k + 1])
+        idx_k, probs_k = _filtered_distribution(
+          v_logits_full[0, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+          repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
+        )
+        pos_arr = np.flatnonzero(idx_k == d_id)
+        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+        if float(rng.random()) < p_d:
+          emitted.append(d_id)
+          n_acc += 1
+          if local_seen is not None:
+            local_seen.add(d_id)
+        else:
+          if pos_arr.size > 0:
+            probs_k = probs_k.copy()
+            probs_k[pos_arr[0]] = 0.0
+            s_rem = float(np.sum(probs_k))
+            if s_rem > 1e-12:
+              probs_k /= s_rem
+            else:
+              probs_k[pos_arr[0]] = 1.0
+          corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
+          emitted.append(corr)
+          rejected = True
+          break
+      if not rejected:
+        bonus = sample_logits(
+          v_logits_full[0, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+          repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
+        )
+        emitted.append(bonus)
+
+    n_keep = n_acc + 1
+    self.token_histories[slot].extend(int(cand_arr[0, j]) for j in range(n_keep))
+    self.seq_positions[slot] = anchor + n_keep
+    if slot == 0:
+      self.seq_pos = self.seq_positions[0]
+    self._mtp_slots[slot] = n_acc
+    self._mtp_active_slots[slot] = True
+    self._dflash2_active_slots[slot] = True
+    self._mtp_base_positions[slot] = anchor
+    self._mtp_prev_emitted_slots[slot] = emitted
+    self._slot_mtp_synced_pos[slot] = -1
+
+    ti0 = time.perf_counter()
+    do_sync = bool(sync_commit or not self.use_cuda_graph)
+    self._run_gdn_commit([slot], [anchor], [n_keep], sync=do_sync)
+    df.ingest_taps(slot, v_taps_buf, anchor, n_keep, src_batch_idx=0, sync=do_sync)
+    ti1 = time.perf_counter()
+
+    return emitted, n_acc, {
+      "draft_s": ts1 - ts0,
+      "ple_overlap_s": ple_s,
+      "verify_post_s": vpost_s,
+      "ingest_s": ti1 - ti0,
+      "step_s": ti1 - ts0,
+    }
+
+  def dflash2_decode_batch_step(
+    self,
+    slot_ids: list[int],
+    pending_toks: list[int],
+    *,
+    cur_tv: int = 4,
+    params_by_slot: dict[int, dict[str, Any]] | None = None,
+    sync_commit: bool = False,
+  ) -> tuple[dict[int, list[int]], dict[int, int], dict[str, float]]:
+    """Run one lossless Multi-Way Batched DFlash2 draft + verify + commit step across active slots (B_eff in {1, 2, batch_size})."""
+    assert self.dflash2 is not None
+    df = self.dflash2
+    n_act = len(slot_ids)
+    assert 1 <= n_act <= self.batch_size and len(pending_toks) == n_act
+    assert cur_tv in (4, df.block_size) and cur_tv <= self.t_v
+    for sid in slot_ids:
+      assert 0 <= sid < self.batch_size
+      assert int(self.seq_positions[sid]) + cur_tv <= self.cfg.max_context, (
+        f"Slot {sid} exceeded max_context={self.cfg.max_context} (pos={self.seq_positions[sid]}, cur_tv={cur_tv})"
+      )
+
+    if n_act == 1:
+      b_eff = 1
+    elif n_act == 2 and self.batch_size >= 2:
+      b_eff = 2
+    else:
+      b_eff = self.batch_size
+
+    n_pad = b_eff - n_act
+    padded_sids = [int(s) for s in slot_ids] + [0] * n_pad
+    padded_pends = [int(t) for t in pending_toks] + [0] * n_pad
+    padded_anchors = [int(self.seq_positions[s]) for s in slot_ids] + [-1] * n_pad
+    padded_prev_slots = [
+      (int(self._mtp_slots[s]) if self._mtp_active_slots[s] else 0) for s in slot_ids
+    ] + [0] * n_pad
+    padded_temps = [0.0] * b_eff
+    padded_seeds = [0] * b_eff
+
+    ts0 = time.perf_counter()
+    walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds)
+    cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+    if n_pad > 0:
+      cand_arr[n_act:, :] = 0
+    ts1 = time.perf_counter()
+
+    v_runner = None
+    lg_eager: np.ndarray | None = None
+    if self.use_cuda_graph:
+      v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(b_eff, t_v=cur_tv)
+      topv, topi, v_taps_buf, v_timing = v_runner.step(
+        vpre_jit, vpost_jit, padded_sids, cand_arr, padded_anchors, padded_prev_slots,
+        lambda h_cand: self._lookup_ple_raw(h_cand.tolist(), slot_ids=padded_sids),
+      )
+      ple_s = v_timing["ple_overlap_s"]
+      vpost_s = v_timing["verify_post_s"]
+      top_k_out = int(v_runner.top_k_out)
+    else:
+      t_e0 = time.perf_counter()
+      ple_raw = self._lookup_ple_raw(cand_arr.tolist(), slot_ids=padded_sids)
+      ple_t = (
+        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        if ple_raw is not None else Tensor.zeros((b_eff * cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+      )
+      cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+      meta_np = np.zeros((b_eff, 4), dtype=np.int32)
+      for r in range(b_eff):
+        if padded_anchors[r] < 0:
+          meta_np[r, :] = (-1, 0, padded_sids[r], 0)
+        else:
+          meta_np[r, :] = (padded_anchors[r], cur_tv, padded_sids[r], padded_prev_slots[r])
+      meta_t = Tensor(meta_np, dtype=dtypes.int32, device=self.device).realize()
+      v_taps_buf = Tensor.zeros((b_eff, cur_tv, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
+      t_e1 = time.perf_counter()
+      hx, extra, final_xn = self._run_layers_verify_batch(
+        cand_t, ple_t, meta_t, start_layer=0, end_layer=len(self.layers),
+        final_hc_norm_w=self.final_hc.hc_norm_w,
+        taps_bf16_buf=v_taps_buf, tap_layer_map=df.tap_layer_map,
+        t_v_override=cur_tv, use_ro_gdn=True,
+      )
+      fh, _ = self._gated_residual_pre(hx, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+      lg = self._lm_head(fh.reshape(b_eff * cur_tv, self.cfg.hidden_size))
+      Tensor.realize(lg, *extra)
+      lg_eager = lg.numpy().reshape(b_eff, cur_tv, self.cfg.vocab_size)
+      topi = np.argmax(lg_eager, axis=-1).astype(np.int32).reshape(b_eff, cur_tv, 1)
+      topv = np.take_along_axis(lg_eager, topi, axis=-1)
+      t_e2 = time.perf_counter()
+      ple_s = t_e1 - t_e0
+      vpost_s = t_e2 - t_e1
+      top_k_out = 0
+
+    v_logits_full: np.ndarray | None = None
+    emitted_by_slot: dict[int, list[int]] = {}
+    acc_by_slot: dict[int, int] = {}
+    padded_nkeeps = [0] * b_eff
+    params_map = params_by_slot or {}
+    v_depth = cur_tv - 1
+
+    for r, sid in enumerate(slot_ids):
+      p = params_map.get(sid) or {}
+      temperature = float(p.get("temperature", 0.0))
+      top_p = float(p.get("top_p", 1.0))
+      top_k = int(p.get("top_k", 0))
+      min_p = float(p.get("min_p", 0.0))
+      rep_pen = float(p.get("repetition_penalty", 1.0))
+      pres_pen = float(p.get("presence_penalty", 0.0))
+      seen_tokens = p.get("seen_tokens")
+      rng = p.get("rng")
+
+      no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
+      if temperature <= 0.0 and no_penalties:
+        n_acc = 0
+        emitted: list[int] = []
+        for k in range(v_depth):
+          t_pred = int(topi[r, k, 0])
+          if t_pred == int(cand_arr[r, k + 1]):
+            emitted.append(t_pred)
+            n_acc += 1
+          else:
+            emitted.append(t_pred)
+            break
+        else:
+          emitted.append(int(topi[r, v_depth, 0]))
+      elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
+        if rng is None:
+          rng = np.random.default_rng()
+        n_acc = 0
+        emitted = []
+        rejected = False
+        for k in range(v_depth):
+          d_id = int(cand_arr[r, k + 1])
+          idx_k, probs_k = _filtered_distribution_from_topk(
+            topv[r, k], topi[r, k],
+            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+          )
+          pos_arr = np.flatnonzero(idx_k == d_id)
+          p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+          if float(rng.random()) < p_d:
+            emitted.append(d_id)
+            n_acc += 1
+          else:
+            if pos_arr.size > 0:
+              probs_k = probs_k.copy()
+              probs_k[pos_arr[0]] = 0.0
+              s_rem = float(np.sum(probs_k))
+              if s_rem > 1e-12:
+                probs_k /= s_rem
+              else:
+                probs_k[pos_arr[0]] = 1.0
+            corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
+            emitted.append(corr)
+            rejected = True
+            break
+        if not rejected:
+          bonus = sample_from_topk(
+            topv[r, v_depth], topi[r, v_depth],
+            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
+          )
+          emitted.append(bonus)
+      else:
+        if v_logits_full is None:
+          v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
+          assert v_logits_full is not None
+        if rng is None:
+          rng = np.random.default_rng()
+        local_seen = set(seen_tokens) if seen_tokens is not None else None
+        n_acc = 0
+        emitted = []
+        rejected = False
+        for k in range(v_depth):
+          d_id = int(cand_arr[r, k + 1])
+          idx_k, probs_k = _filtered_distribution(
+            v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
+          )
+          pos_arr = np.flatnonzero(idx_k == d_id)
+          p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+          if float(rng.random()) < p_d:
+            emitted.append(d_id)
+            n_acc += 1
+            if local_seen is not None:
+              local_seen.add(d_id)
+          else:
+            if pos_arr.size > 0:
+              probs_k = probs_k.copy()
+              probs_k[pos_arr[0]] = 0.0
+              s_rem = float(np.sum(probs_k))
+              if s_rem > 1e-12:
+                probs_k /= s_rem
+              else:
+                probs_k[pos_arr[0]] = 1.0
+            corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
+            emitted.append(corr)
+            rejected = True
+            break
+        if not rejected:
+          bonus = sample_logits(
+            v_logits_full[r, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
+          )
+          emitted.append(bonus)
+
+      anchor = padded_anchors[r]
+      n_keep = n_acc + 1
+      padded_nkeeps[r] = n_keep
+      self.token_histories[sid].extend(int(cand_arr[r, j]) for j in range(n_keep))
+      self.seq_positions[sid] = anchor + n_keep
+      if sid == 0:
+        self.seq_pos = self.seq_positions[0]
+      self._mtp_slots[sid] = n_acc
+      self._mtp_active_slots[sid] = True
+      self._dflash2_active_slots[sid] = True
+      self._mtp_base_positions[sid] = anchor
+      self._mtp_prev_emitted_slots[sid] = emitted
+      self._slot_mtp_synced_pos[sid] = -1
+      emitted_by_slot[sid] = emitted
+      acc_by_slot[sid] = n_acc
+
+    ti0 = time.perf_counter()
+    do_sync = bool(sync_commit or not self.use_cuda_graph)
+    self._run_gdn_commit(padded_sids, padded_anchors, padded_nkeeps, sync=False)
+    for r, sid in enumerate(slot_ids):
+      df.ingest_taps(
+        sid, v_taps_buf, padded_anchors[r], padded_nkeeps[r],
+        src_batch_idx=r, sync=(do_sync and r == n_act - 1),
+      )
+    ti1 = time.perf_counter()
+
+    return emitted_by_slot, acc_by_slot, {
+      "draft_s": ts1 - ts0,
+      "ple_overlap_s": ple_s,
+      "verify_post_s": vpost_s,
+      "ingest_s": ti1 - ti0,
+      "step_s": ti1 - ts0,
+      "b_eff": float(b_eff),
+    }
+
   def generate_dflash2(self, prompt_tokens: list[int], max_new_tokens: int = 128,
                        stop_ids: set[int] | None = None, adaptive_tv: bool = True) -> dict:
     """Lossless greedy generation using standalone DFlash2 block-diffusion drafter (block_size=8, adaptive T_v in {4, 8})."""
@@ -3604,6 +4121,7 @@ class Qwen4TinygradModel:
     prev_slot = 0
     self._mtp_slots[0] = 0
     self._mtp_active_slots[0] = True
+    self._dflash2_active_slots[0] = True
     anchor = int(self.seq_positions[0])
     cur_tv = df.block_size
     ema_acc = 3.5

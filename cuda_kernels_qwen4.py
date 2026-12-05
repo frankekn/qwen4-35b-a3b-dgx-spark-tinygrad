@@ -5913,7 +5913,7 @@ def cuda_mxfp8_dense_gemm_tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_bu
 
 
 def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
-  """MXFP8 投影：1<=M<=12 走 256B Coalesced FP32 Small-M（確保 M=1/4/8 0-ULP 一致），13<=M<16 走 W8A16 BF16 TC，16<=M<128 走 BF16 TC，M>=128 走 128x128 HW TC。"""
+  """MXFP8 投影：1<=M<=12 走 256B Coalesced FP32 Small-M（確保 M=1/4/8 0-ULP 一致），13<=M<=16 走 W8A16 BF16 TC，17<=M<128 走 BF16 TC，M>=128 走 128x128 HW TC。"""
   M = int(x.shape[0])
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
@@ -5922,7 +5922,7 @@ def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: 
     return cuda_mxfp8_dense_gemm_smallm_fp32(w_u8, w_scale_u8, x, pos_buf=pos_buf)
   if M == 1:
     return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
-  if 13 <= M < 16 and I % 32 == 0:
+  if 13 <= M <= 16 and I % 32 == 0:
     return cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
   if M < 4:
     return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
@@ -7848,11 +7848,22 @@ def cuda_copy_slot_to_zero(state_slots: Tensor, pos_buf: Tensor) -> Tensor:
 
 
 def cuda_nvfp4_draft_lm_head(w_u8: Tensor, s_u8: Tensor, s2: Tensor, x: Tensor, sel0: Tensor) -> Tensor:
-  """Fast NVFP4 draft LM head: M=1 sep GEMV (~1.35 ms) or M=2..8 single-weight-read small-M GEMM."""
-  M = int(x.shape[0])
-  if 2 <= M <= 8:
+  """Fast NVFP4 draft LM head: M=1 sep GEMV (~1.35 ms), M=2..32 single-read small-M GEMM, or chunked fallback."""
+  M, I = int(x.shape[0]), int(x.shape[1])
+  if M == 1:
+    return cuda_nvfp4_sep_gemv(w_u8, s_u8, s2, x, sel=sel0, x_share=1).reshape(1, int(w_u8.shape[1]))
+  if 2 <= M <= 8 or (9 <= M <= 32 and I % 512 == 0):
     return cuda_nvfp4_smallm_gemm(w_u8, s_u8, s2, x)
-  return cuda_nvfp4_sep_gemv(w_u8, s_u8, s2, x, sel=sel0, x_share=1).reshape(1, int(w_u8.shape[1]))
+  # Fallback for arbitrary M > 32 or non-512-aligned I: tile into <=8-row chunks.
+  chunks: list[Tensor] = []
+  for r0 in range(0, M, 8):
+    r1 = min(M, r0 + 8)
+    xr = x[r0:r1].contiguous()
+    if r1 - r0 == 1:
+      chunks.append(cuda_nvfp4_sep_gemv(w_u8, s_u8, s2, xr, sel=sel0, x_share=1).reshape(1, int(w_u8.shape[1])))
+    else:
+      chunks.append(cuda_nvfp4_smallm_gemm(w_u8, s_u8, s2, xr))
+  return Tensor.cat(*chunks, dim=0)
 
 
 # ==============================================================================
@@ -9986,24 +9997,134 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_NVFP4_SMALLM_GEMM_SHX1R_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ w_scale_u8,
+    const float* __restrict__ w_scale2,
+    const float* __restrict__ x) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int NUM_SUBS = I / 16;
+  constexpr int N_CHUNKS = I / 512;
+
+  __shared__ __align__(16) uint4 sh_xa[M][32];
+  __shared__ __align__(16) uint4 sh_xb[M][32];
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int o0 = blockIdx.x * 8 + warp_id;
+  bool valid0 = (o0 < O);
+
+  const uint2* row0_q = valid0 ? reinterpret_cast<const uint2*>(w_u8 + (unsigned long long)o0 * (I / 2)) : nullptr;
+  const unsigned char* row0_s = valid0 ? (w_scale_u8 + (unsigned long long)o0 * NUM_SUBS) : nullptr;
+
+  float acc0[M];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {{ acc0[m] = 0.0f; }}
+
+  for (int ch = 0; ch < N_CHUNKS; ++ch) {{
+    int k_base = ch * 512;
+    for (int idx = tid; idx < M * 32; idx += 256) {{
+      int m = idx >> 5;
+      int sub_l = idx & 31;
+      const float4* xp = reinterpret_cast<const float4*>(x + (unsigned long long)m * I + k_base + sub_l * 16);
+      float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+      __half2 ha[4] = {{
+        __floats2half2_rn(x0.x, x0.y), __floats2half2_rn(x0.z, x0.w),
+        __floats2half2_rn(x1.x, x1.y), __floats2half2_rn(x1.z, x1.w)
+      }};
+      __half2 hb[4] = {{
+        __floats2half2_rn(x2.x, x2.y), __floats2half2_rn(x2.z, x2.w),
+        __floats2half2_rn(x3.x, x3.y), __floats2half2_rn(x3.z, x3.w)
+      }};
+      sh_xa[m][sub_l] = *reinterpret_cast<const uint4*>(ha);
+      sh_xb[m][sub_l] = *reinterpret_cast<const uint4*>(hb);
+    }}
+    __syncthreads();
+
+    if (valid0) {{
+      int sub_l = lane;
+      int sub = ch * 32 + sub_l;
+      uint2 q0 = ldg_nc_u2(row0_q + sub);
+      float d0 = decode_e4m3fn_pos(ldg_nc_u8(row0_s + sub));
+
+      __half2 w0 = fp4x2_to_h2(q0.x & 0xFFu);
+      __half2 w1 = fp4x2_to_h2((q0.x >> 8) & 0xFFu);
+      __half2 w2 = fp4x2_to_h2((q0.x >> 16) & 0xFFu);
+      __half2 w3 = fp4x2_to_h2((q0.x >> 24) & 0xFFu);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {{
+        uint4 ua = sh_xa[m][sub_l];
+        const __half2* ha = reinterpret_cast<const __half2*>(&ua);
+        __half2 p0 = __hmul2(w0, ha[0]);
+        __half2 p1 = __hmul2(w1, ha[1]);
+        p0 = __hfma2(w2, ha[2], p0); p1 = __hfma2(w3, ha[3], p1);
+        float2 pf0 = __half22float2(__hadd2(p0, p1));
+        acc0[m] = fmaf(pf0.x + pf0.y, d0, acc0[m]);
+      }}
+
+      w0 = fp4x2_to_h2(q0.y & 0xFFu);
+      w1 = fp4x2_to_h2((q0.y >> 8) & 0xFFu);
+      w2 = fp4x2_to_h2((q0.y >> 16) & 0xFFu);
+      w3 = fp4x2_to_h2((q0.y >> 24) & 0xFFu);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {{
+        uint4 ub = sh_xb[m][sub_l];
+        const __half2* hb = reinterpret_cast<const __half2*>(&ub);
+        __half2 p0 = __hmul2(w0, hb[0]);
+        __half2 p1 = __hmul2(w1, hb[1]);
+        p0 = __hfma2(w2, hb[2], p0); p1 = __hfma2(w3, hb[3], p1);
+        float2 pf0 = __half22float2(__hadd2(p0, p1));
+        acc0[m] = fmaf(pf0.x + pf0.y, d0, acc0[m]);
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  if (valid0) {{
+    float s2 = w_scale2[0];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {{
+      float v = acc0[m];
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) out[(unsigned long long)m * O + o0] = v * s2;
+    }}
+  }}
+}}
+"""
+
+
 def _nvfp4_smallm_use_shx(M: int, I: int) -> bool:
-  return M >= 4 and I % 1024 == 0
+  return 4 <= M <= 8 and I % 1024 == 0
+
+
+def _nvfp4_smallm_use_shx1r(M: int, I: int) -> bool:
+  return 9 <= M <= 32 and I % 512 == 0
 
 
 def build_nvfp4_smallm_gemm_src(M: int, O: int, I: int, use_hw: bool) -> tuple[str, str]:
-  assert 1 <= M <= 8 and I % 16 == 0
+  assert 1 <= M <= 32 and I % 16 == 0
   dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
+  if _nvfp4_smallm_use_shx1r(M, I):
+    name = f"q4_nvfp4_smallm_shx1r_{M}_{O}_{I}_{int(use_hw)}"
+    src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_SMALLM_GEMM_SHX1R_TMPL.format(name=name, M=M, O=O, I=I)
+    return name, src
   if _nvfp4_smallm_use_shx(M, I):
     name = f"q4_nvfp4_smallm_shx2r_{M}_{O}_{I}_{int(use_hw)}"
     src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_SMALLM_GEMM_SHX_TMPL.format(name=name, M=M, O=O, I=I)
     return name, src
+  assert 1 <= M <= 8
   name = f"q4_nvfp4_smallm_{M}_{O}_{I}_{int(use_hw)}"
   src = _COMMON_DECODE_HELPERS + dot_hdr + _NVFP4_SMALLM_GEMM_TMPL.format(name=name, M=M, O=O, I=I)
   return name, src
 
 
 def cuda_nvfp4_smallm_gemm(w_u8: Tensor, s_u8: Tensor, s2: Tensor, x: Tensor) -> Tensor:
-  """Single-weight-read, conflict-free 2-row/warp small-M (2..8) NVFP4 GEMM for draft LM head."""
+  """Single-weight-read, conflict-free small-M (2..32) NVFP4 GEMM for draft LM head."""
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   M, I = int(x.shape[0]), int(x.shape[1])
@@ -10013,10 +10134,11 @@ def cuda_nvfp4_smallm_gemm(w_u8: Tensor, s_u8: Tensor, s2: Tensor, x: Tensor) ->
     I_half = int(w_u8.shape[2])
   else:
     O, I_half = int(w_u8.shape[0]), int(w_u8.shape[1])
-  assert I_half * 2 == I and 1 <= M <= 8
+  assert I_half * 2 == I and (1 <= M <= 8 or _nvfp4_smallm_use_shx1r(M, I))
   use_hw = _supports_hw_fp4(dev)
+  use_shx1r = _nvfp4_smallm_use_shx1r(M, I)
   use_shx = _nvfp4_smallm_use_shx(M, I)
-  n_warps = 8 if use_shx else 4
+  n_warps = 8 if (use_shx or use_shx1r) else 4
   name, src = build_nvfp4_smallm_gemm_src(M, O, I, use_hw)
   lib = _compile_cuda_fp4(dev, name, src)
 
@@ -10025,7 +10147,7 @@ def cuda_nvfp4_smallm_gemm(w_u8: Tensor, s_u8: Tensor, s2: Tensor, x: Tensor) ->
   s2_c = _as_contig(s2, dtypes.float32)
   x_c = _as_contig(x, dtypes.float32)
   out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
-  g0 = ceildiv(O, 16) if use_shx else ceildiv(O, 4)
+  g0 = ceildiv(O, 8) if use_shx1r else (ceildiv(O, 16) if use_shx else ceildiv(O, 4))
   est = Estimates(ops=M * O * I * 2, mem=O * (I // 2 + I // 16) + M * (I + O) * 4)
 
   def fxn(*uops: UOp) -> UOp:
@@ -12023,6 +12145,9 @@ def get_kernel_sources() -> dict[str, str]:
     "moe_gsort_compact_nopb_8": build_moe_group_sort_compact_src(256, 8, 8, has_pb=False)[1],
     "nvfp4_smallm_draft_lm_4x248320": build_nvfp4_smallm_gemm_src(4, 248320, 2048, True)[1],
     "nvfp4_smallm_draft_lm_7x248320": build_nvfp4_smallm_gemm_src(7, 248320, 2048, True)[1],
+    "nvfp4_smallm_draft_lm_14x248320": build_nvfp4_smallm_gemm_src(14, 248320, 2048, True)[1],
+    "nvfp4_smallm_draft_lm_28x248320": build_nvfp4_smallm_gemm_src(28, 248320, 2048, True)[1],
+    "mxfp8_smbf16_16x8192x2048": build_mxfp8_dense_gemm_smallm_bf16tc_src(16, 8192, 2048, False, nt=1)[1],
     "bmtp_conv1d_verb_d1_t3_b4": build_causal_conv1d_silu_verify_batch_src(3, 4, 8192, 4, 1, 12352)[1],
     "bmtp_conv1d_verb_d3_t3_b4": build_causal_conv1d_silu_verify_batch_src(3, 4, 8192, 4, 3, 8192)[1],
     "df2_conv1d_verb_d1_t4s8_b1": build_causal_conv1d_silu_verify_batch_src(4, 1, 8192, 4, 1, 12352, state_t_v=8)[1],

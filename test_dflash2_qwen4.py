@@ -29,6 +29,7 @@ from cuda_kernels_qwen4 import (
   cuda_mxfp8_dense_gemm_smallm_fp32,
   cuda_mxfp8_gate_up_silu,
   cuda_mxfp8_gate_up_silu_smallm_fp32,
+  cuda_nvfp4_draft_lm_head,
   cuda_nvfp4_moe_compact_down,
   cuda_nvfp4_moe_compact_gu_silu,
   cuda_nvfp4_moe_down_wsum_t1,
@@ -791,6 +792,68 @@ class TestDFlash2Qwen4(unittest.TestCase):
       next_from_df = m_df.decode_token_greedy(b1_cont_cur)
       self.assertEqual(next_from_df, gold_all[n_fed + 1], "sync_state_slot_to_base after DFlash2 must match B=1")
 
+      # 3b. Multi-Way Batched DFlash2 (B=2, B=4, B=3 padded to 4, plus dummy-row draft_blocks bit-exact parity)
+      m_df.reset(batch_size=4)
+      prompts_4 = [
+        [11, 27, 45, 88, 123, 210, 305, 412, 501, 619],
+        [77, 99, 145, 256, 333, 444, 555],
+        [15, 31, 63, 127, 255, 511, 102, 204],
+        [9, 18, 27, 36, 45, 54, 63, 72, 81],
+      ]
+      b1_refs_4 = [m_b1.generate_greedy(pr, max_new_tokens=16, stop_ids=set())["tokens"] for pr in prompts_4]
+      pends_4 = []
+      for s_i, pr in enumerate(prompts_4):
+        lg_s = m_df.prefill_slot(s_i, pr, reset_slot=True, sync_dflash2=True).numpy()[0]
+        pends_4.append(int(np.argmax(lg_s)))
+      # Verify draft_blocks S=4 with 1 dummy row (anc=-1) matches S=1 bit-identically on active slots [0, 2, 3]
+      w_s1 = [
+        m_df.dflash2.draft_blocks([s_i], [pends_4[s_i]], [int(m_df.seq_positions[s_i])], [0.0], [0])[0]
+        for s_i in (0, 2, 3)
+      ]
+      w_s4_pad = m_df.dflash2.draft_blocks(
+        [0, 2, 3, 0],
+        [pends_4[0], pends_4[2], pends_4[3], 0],
+        [int(m_df.seq_positions[0]), int(m_df.seq_positions[2]), int(m_df.seq_positions[3]), -1],
+        [0.0, 0.0, 0.0, 0.0],
+        [0, 0, 0, 0],
+      )
+      for r_i, w_ref in enumerate(w_s1):
+        np.testing.assert_array_equal(w_s4_pad[r_i], w_ref, err_msg=f"draft_blocks S=4 padded row {r_i} diverged from S=1")
+      np.testing.assert_array_equal(w_s4_pad[3], np.zeros(8, dtype=np.int32))
+
+      # B=2, T_v=4 (M=8, 0-ULP FP32 exact) across 4 steps -> exact token match vs B=1
+      em_b2 = {0: [pends_4[0]], 1: [pends_4[1]]}
+      cur_b2 = [pends_4[0], pends_4[1]]
+      for _ in range(4):
+        em_map, _, _ = m_df.dflash2_decode_batch_step([0, 1], cur_b2, cur_tv=4, sync_commit=True)
+        for idx_s, s_i in enumerate((0, 1)):
+          em_b2[s_i].extend(em_map[s_i])
+          cur_b2[idx_s] = em_map[s_i][-1]
+      for s_i in (0, 1):
+        self.assertEqual(em_b2[s_i], b1_refs_4[s_i][:len(em_b2[s_i])], f"B=2 T_v=4 Batched DFlash2 slot {s_i} must match B=1")
+      self.assertTrue(m_df._dflash2_verify_runners[(2, 4)][0].is_captured)
+
+      # B=4, T_v=4 (M=16) across 4 steps + B=3 padded to 4 on non-contiguous slots [0, 2, 3]
+      pends_b4 = []
+      for s_i, pr in enumerate(prompts_4):
+        lg_s = m_df.prefill_slot(s_i, pr, reset_slot=True, sync_dflash2=True).numpy()[0]
+        pends_b4.append(int(np.argmax(lg_s)))
+      cur_b4 = list(pends_b4)
+      for _ in range(4):
+        em_map, _, _ = m_df.dflash2_decode_batch_step([0, 1, 2, 3], cur_b4, cur_tv=4, sync_commit=True)
+        cur_b4 = [em_map[s_i][-1] for s_i in range(4)]
+      self.assertTrue(m_df._dflash2_verify_runners[(4, 4)][0].is_captured)
+      self.assertTrue(m_df.dflash2._draft_states[4][0].is_captured)
+      self.assertTrue(m_df._gdn_commit_graphs[4][0].is_captured)
+      # Non-contiguous B=3 -> padded to B_eff=4
+      pos_before_b3 = [int(m_df.seq_positions[s_i]) for s_i in (0, 1, 2, 3)]
+      em_b3, _, _ = m_df.dflash2_decode_batch_step([0, 2, 3], [cur_b4[0], cur_b4[2], cur_b4[3]], cur_tv=4, sync_commit=True)
+      self.assertEqual(int(m_df.seq_positions[1]), pos_before_b3[1], "Inactive slot 1 must not advance during B=3 padded DFlash2")
+      for s_i in (0, 2, 3):
+        self.assertGreater(int(m_df.seq_positions[s_i]), pos_before_b3[s_i])
+        self.assertGreaterEqual(len(em_b3[s_i]), 1)
+      m_df.reset(batch_size=1)
+
       # 4. Sliding-window wrap test (win=16, prompt length 20 + 16 generated -> pos crosses win twice)
       m_df.attach_dflash2(df_win16_dir, weight_fmt="mxfp8")
       prompt_wrap = [(i * 37 + 13) % 900 for i in range(20)]
@@ -809,21 +872,39 @@ class TestDFlash2Qwen4(unittest.TestCase):
   def test_04_stage2_kernels_fp64_parity(self):
     rng = np.random.default_rng(202612054)
 
-    # 1. High-bandwidth NVFP4 small-M GEMM (M=2,4,7,8; O=2048 & O=248320, I=2048)
+    # 1. High-bandwidth NVFP4 small-M GEMM (M=2,4,7,8 shx2r + M=14,28 shx1r + draft_lm_head fallback M=35)
     w_f = (rng.standard_normal((2048, 2048)) * 0.05).astype(np.float32)
     w4, s4, s2 = quantize_nvfp4_np(w_f)
     w_dq = dequant_nvfp4(w4, s4, float(s2)).astype(np.float64)
     w4_t = Tensor(w4, device="CUDA").realize()
     s4_t = Tensor(s4, device="CUDA").realize()
     s2_t = Tensor(np.array([s2], dtype=np.float32), device="CUDA").realize()
-    for M in (2, 4, 7, 8):
+    sel0_t = Tensor.zeros((1, 1), dtype=dtypes.int32, device="CUDA").realize()
+    for M in (2, 4, 7, 8, 14, 28):
       x_np = (rng.standard_normal((M, 2048)) * 0.3).astype(np.float32)
-      got = cuda_nvfp4_smallm_gemm(w4_t, s4_t, s2_t, Tensor(x_np, device="CUDA")).numpy()
+      x_t = Tensor(x_np, device="CUDA").realize()
+      got = cuda_nvfp4_smallm_gemm(w4_t, s4_t, s2_t, x_t).numpy()
       ref = x_np.astype(np.float64) @ w_dq.T
       cos = float(np.dot(got.reshape(-1).astype(np.float64), ref.reshape(-1)) /
                   (np.linalg.norm(got.astype(np.float64)) * np.linalg.norm(ref) + 1e-18))
       self.assertGreater(cos, 0.99999, f"nvfp4_smallm M={M} cos={cos}")
       self.assertLess(float(np.max(np.abs(got.astype(np.float64) - ref))), 2e-2)
+      if M in (14, 28):
+        # 0-ULP bit-exact equality vs stacked M=7 shx2r
+        ref_shx2r = np.concatenate([
+          cuda_nvfp4_smallm_gemm(w4_t, s4_t, s2_t, Tensor(x_np[r0:r0+7], device="CUDA")).numpy()
+          for r0 in range(0, M, 7)
+        ], axis=0)
+        np.testing.assert_array_equal(got, ref_shx2r, err_msg=f"nvfp4_smallm shx1r M={M} must be 0-ULP vs shx2r M=7")
+        got_head = cuda_nvfp4_draft_lm_head(w4_t.unsqueeze(0).contiguous(), s4_t.unsqueeze(0).contiguous(), s2_t, x_t, sel0_t).numpy()
+        np.testing.assert_array_equal(got_head, got, err_msg=f"cuda_nvfp4_draft_lm_head M={M} mismatch")
+    # Chunked fallback M=35 (> 32)
+    x35 = (rng.standard_normal((35, 2048)) * 0.3).astype(np.float32)
+    got35 = cuda_nvfp4_draft_lm_head(w4_t.unsqueeze(0).contiguous(), s4_t.unsqueeze(0).contiguous(), s2_t, Tensor(x35, device="CUDA"), sel0_t).numpy()
+    ref35 = x35.astype(np.float64) @ w_dq.T
+    cos35 = float(np.dot(got35.reshape(-1).astype(np.float64), ref35.reshape(-1)) /
+                  (np.linalg.norm(got35.astype(np.float64)) * np.linalg.norm(ref35) + 1e-18))
+    self.assertGreater(cos35, 0.99999, f"nvfp4_draft_lm_head M=35 fallback cos={cos35}")
 
     # Full-vocab O=248320, M=7 sanity check
     w_big = (rng.standard_normal((248320, 2048)) * 0.03).astype(np.float32)

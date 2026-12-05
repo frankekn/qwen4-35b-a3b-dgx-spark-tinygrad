@@ -31,6 +31,7 @@ import typing
 import uuid
 
 import numpy as np
+from tinygrad import Device
 
 from encoding_qwen4 import (
   THINK_C,
@@ -283,8 +284,12 @@ class _GenRequest:
   prefill_offset: int = 0
   prefill_reset_slot: bool = True
   prefill_sync_mtp: bool = False
+  prefill_sync_dflash2: bool = False
   seen_tokens: set[int] = field(default_factory=set)
   mtp_eligible: bool = False
+  dflash2_eligible: bool = False
+  dflash2_tv: int = 8
+  dflash2_ema_acc: float = 3.5
   mode: str = "dec_b1"
   t_enqueue: float = field(default_factory=time.perf_counter)
   t_prefill_start: float = 0.0
@@ -292,6 +297,10 @@ class _GenRequest:
   t_first_tok: float = 0.0
   mtp_steps: int = 0
   mtp_accepted: int = 0
+  dflash2_steps: int = 0
+  dflash2_accepted: int = 0
+  dflash2_tv4_steps: int = 0
+  dflash2_tv8_steps: int = 0
 
 
 class Qwen4ServerEngine:
@@ -305,6 +314,8 @@ class Qwen4ServerEngine:
     model_alias: str = "qwen4-35b-a3b",
     max_batch: int = 4,
     use_mtp: bool = True,
+    use_dflash2: bool = False,
+    dflash2_adaptive_tv: bool = True,
     ple_bin_path: Path | None = None,
     default_reasoning_effort: str = "high",
     default_max_tokens: int = 16384,
@@ -320,7 +331,9 @@ class Qwen4ServerEngine:
     self.tok = tok
     self.model_alias = model_alias
     self.max_batch = max(1, int(max_batch))
-    self.use_mtp = bool(use_mtp and model.mtp is not None)
+    self.use_dflash2 = bool(use_dflash2 and model.dflash2 is not None)
+    self.dflash2_adaptive_tv = bool(dflash2_adaptive_tv and self.use_dflash2)
+    self.use_mtp = False if self.use_dflash2 else bool(use_mtp and model.mtp is not None)
     self.ple_bin_path = ple_bin_path
     self.default_reasoning_effort = default_reasoning_effort
     self.default_max_tokens = int(default_max_tokens)
@@ -353,6 +366,10 @@ class Qwen4ServerEngine:
     self._total_decode_s = 0.0
     self._total_mtp_steps = 0
     self._total_mtp_accepted = 0
+    self._total_dflash2_steps = 0
+    self._total_dflash2_accepted = 0
+    self._total_dflash2_tv4_steps = 0
+    self._total_dflash2_tv8_steps = 0
     self._length_truncations = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
@@ -374,13 +391,13 @@ class Qwen4ServerEngine:
       self._worker.join(timeout=10.0)
 
   def warmup(self) -> None:
-    """Capture prefill, B=1/2/max_batch Batched MTP, B=1 decode, and B=2/max_batch compact decode CUDA Graphs."""
+    """Capture prefill, MTP/DFlash2, B=1 decode, and B=2/max_batch compact decode CUDA Graphs."""
     assert not self._worker_started, "Call warmup() before start()"
     t0 = time.perf_counter()
     dummy = [1, 2, 3, 4]
-    # 1. Warm prefill (+ MTP sync when enabled)
+    # 1. Warm prefill (+ MTP or DFlash2 sync when enabled)
     for _ in range(3):
-      self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=self.use_mtp)
+      self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2)
     # 2. Warm Multi-Way Batched MTP graphs (B_eff in {1, 2, max_batch})
     if self.use_mtp:
       mtp_bs = sorted({1, min(2, self.max_batch), self.max_batch})
@@ -393,8 +410,32 @@ class Qwen4ServerEngine:
           self.model.mtp_decode_batch_step(sids)
         for s in sids:
           self.model.sync_state_slot_to_base(s)
+    # 2b. Warm DFlash2 graphs: B=1 (T_v=block_size and T_v=4) + Batched DFlash2 B_eff in {2, max_batch} (T_v=4)
+    if self.use_dflash2 and self.model.dflash2 is not None:
+      tv_list = [self.model.dflash2.block_size]
+      if self.model.dflash2.block_size == 8 and (self.dflash2_adaptive_tv or self.max_batch >= 1):
+        tv_list.append(4)
+      for tv in tv_list:
+        self.model.prefill_slot(0, dummy, reset_slot=True, sync_dflash2=True)
+        tok_df = 5
+        for _ in range(3):
+          emitted, _, _ = self.model.dflash2_decode_step(0, tok_df, cur_tv=tv, sync_commit=True)
+          tok_df = emitted[-1]
+        self.model.sync_state_slot_to_base(0)
+      if self.max_batch >= 2:
+        df2_bs = sorted({2, self.max_batch})
+        for b_eff in df2_bs:
+          sids = list(range(b_eff))
+          for s in sids:
+            self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
+          toks_df = [5] * b_eff
+          for _ in range(3):
+            em_map, _, _ = self.model.dflash2_decode_batch_step(sids, toks_df, cur_tv=4, sync_commit=True)
+            toks_df = [em_map[s][-1] for s in sids]
+          for s in sids:
+            self.model.sync_state_slot_to_base(s)
     # 3. Warm B=1 single-slot decode graph
-    self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=False)
+    self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=False, sync_dflash2=False)
     tok_cur = 5
     for _ in range(3):
       tok_cur, _ = self.model.decode_slot_step(0, tok_cur, return_logits=False)
@@ -422,6 +463,25 @@ class Qwen4ServerEngine:
       str(b): bool(entry[0].is_captured)
       for b, entry in sorted(list(self.model._batch_mtp_runners.items()))
     }
+    df = self.model.dflash2
+    df2_draft_map = (
+      {str(s): bool(st[0].is_captured) for s, st in sorted(list(df._draft_states.items()))}
+      if df is not None else {}
+    )
+    df2_commit_map = {
+      str(b): bool(entry[0].is_captured)
+      for b, entry in sorted(list(self.model._gdn_commit_graphs.items()))
+    }
+    df2_verify_map = {
+      f"{b}x{tv}": bool(entry[0].is_captured)
+      for (b, tv), entry in sorted(list(self.model._dflash2_verify_runners.items()))
+    }
+    df2_map = {
+      "draft": df2_draft_map,
+      "ingest": bool(df is not None and df._ingest_blk_graph.is_captured),
+      "commit": df2_commit_map,
+      "verify": df2_verify_map,
+    }
     return {
       "prefill": bool(self.model._prefill_runner is not None and self.model._prefill_runner.is_captured),
       "decode_b1": bool(self.model._decode_runner is not None and self.model._decode_runner.is_captured),
@@ -429,6 +489,7 @@ class Qwen4ServerEngine:
       "decode_compact": compact_map,
       "mtp": any(bmtp_map.values()),
       "batch_mtp": bmtp_map,
+      "dflash2": df2_map,
     }
 
   def health_info(self) -> dict[str, typing.Any]:
@@ -445,6 +506,10 @@ class Qwen4ServerEngine:
       tot_dec_s = self._total_decode_s
       tot_mtp_steps = self._total_mtp_steps
       tot_mtp_acc = self._total_mtp_accepted
+      tot_df2_steps = self._total_dflash2_steps
+      tot_df2_acc = self._total_dflash2_accepted
+      tot_df2_tv4 = self._total_dflash2_tv4_steps
+      tot_df2_tv8 = self._total_dflash2_tv8_steps
       length_truncs = self._length_truncations
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
@@ -459,7 +524,12 @@ class Qwen4ServerEngine:
       "max_batch": self.max_batch,
       "mtp": self.use_mtp,
       "mtp_k": self.model.mtp_k if self.use_mtp else 0,
-      "draft_lm_head": self.draft_lm_head_mode if self.use_mtp else "disabled",
+      "dflash2": self.use_dflash2,
+      "dflash2_block_size": (
+        self.model.dflash2.block_size if (self.use_dflash2 and self.model.dflash2 is not None) else 0
+      ),
+      "dflash2_adaptive_tv": self.dflash2_adaptive_tv if self.use_dflash2 else False,
+      "draft_lm_head": self.draft_lm_head_mode if (self.use_mtp or self.use_dflash2) else "disabled",
       "active_requests": active,
       "queued_requests": queued,
       "total_requests": total,
@@ -484,6 +554,10 @@ class Qwen4ServerEngine:
         "avg_decode_tok_s": round(tot_dec_toks / tot_dec_s, 2) if tot_dec_s > 1e-6 else 0.0,
         "mtp_steps": tot_mtp_steps,
         "mtp_avg_accepted": round(tot_mtp_acc / tot_mtp_steps, 3) if tot_mtp_steps > 0 else 0.0,
+        "dflash2_steps": tot_df2_steps,
+        "dflash2_avg_accepted": round(tot_df2_acc / tot_df2_steps, 3) if tot_df2_steps > 0 else 0.0,
+        "dflash2_tv4_steps": tot_df2_tv4,
+        "dflash2_tv8_steps": tot_df2_tv8,
         "length_truncations": length_truncs,
       },
     }
@@ -558,8 +632,11 @@ class Qwen4ServerEngine:
       if self._prefilling_req is req:
         self._prefilling_req = None
       self.model._mtp_active_slots[slot] = False
+      self.model._dflash2_active_slots[slot] = False
       self.model._mtp_slots[slot] = 0
       self.model._mtp_prev_emitted_slots[slot] = []
+      if self.model.dflash2 is not None and slot < self.model.dflash2.max_batch:
+        self.model.dflash2.reset_slot(slot)
       req.slot = -1
     t_now = time.perf_counter()
     pf_s = max(0.0, req.t_prefill_end - req.t_prefill_start) if req.t_prefill_end > 0.0 else 0.0
@@ -570,6 +647,7 @@ class Qwen4ServerEngine:
     pf_tps = (pf_run / pf_s) if (pf_s > 1e-6 and pf_run > 0) else 0.0
     dec_tps = (dec_toks / dec_s) if (dec_s > 1e-6 and dec_toks > 0) else 0.0
     avg_acc = (req.mtp_accepted / req.mtp_steps) if req.mtp_steps > 0 else 0.0
+    df2_acc = (req.dflash2_accepted / req.dflash2_steps) if req.dflash2_steps > 0 else 0.0
 
     with self._cond:
       self._completed_requests += 1
@@ -581,16 +659,40 @@ class Qwen4ServerEngine:
       self._total_decode_s += dec_s
       self._total_mtp_steps += req.mtp_steps
       self._total_mtp_accepted += req.mtp_accepted
+      self._total_dflash2_steps += req.dflash2_steps
+      self._total_dflash2_accepted += req.dflash2_accepted
+      self._total_dflash2_tv4_steps += req.dflash2_tv4_steps
+      self._total_dflash2_tv8_steps += req.dflash2_tv8_steps
       if finish_reason == "length":
         self._length_truncations += 1
 
+    spec_log = (
+      f"df2={req.dflash2_steps}(acc={df2_acc:.2f},tv4={req.dflash2_tv4_steps}/tv8={req.dflash2_tv8_steps})"
+      if req.dflash2_steps > 0 else f"mtp={req.mtp_steps}(acc={avg_acc:.2f})"
+    )
     print(
       f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
       f"comp={req.generated} think={req.reasoning_tokens} "
       f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
-      f"mtp={req.mtp_steps}(acc={avg_acc:.2f}) finish={finish_reason}",
+      f"{spec_log} finish={finish_reason}",
       flush=True,
     )
+
+    timings_obj: dict[str, typing.Any] = {
+      "queue_s": round(max(0.0, (req.t_prefill_start or t_now) - req.t_enqueue), 4),
+      "prefill_s": round(pf_s, 4),
+      "prefill_tok_s": round(pf_tps, 2),
+      "cached_tokens": req.cached_tokens,
+      "decode_s": round(dec_s, 4),
+      "decode_tok_s": round(dec_tps, 2),
+      "mtp_steps": req.mtp_steps,
+      "avg_accepted": round(df2_acc if req.dflash2_steps > 0 else avg_acc, 3),
+    }
+    if self.use_dflash2 or req.dflash2_steps > 0:
+      timings_obj["dflash2_steps"] = req.dflash2_steps
+      timings_obj["dflash2_avg_accepted"] = round(df2_acc, 3)
+      timings_obj["dflash2_tv4_steps"] = req.dflash2_tv4_steps
+      timings_obj["dflash2_tv8_steps"] = req.dflash2_tv8_steps
 
     req.out_q.put((
       "done",
@@ -600,16 +702,7 @@ class Qwen4ServerEngine:
         "cached_tokens": req.cached_tokens,
         "completion_tokens": req.generated,
         "reasoning_tokens": req.reasoning_tokens,
-        "timings": {
-          "queue_s": round(max(0.0, (req.t_prefill_start or t_now) - req.t_enqueue), 4),
-          "prefill_s": round(pf_s, 4),
-          "prefill_tok_s": round(pf_tps, 2),
-          "cached_tokens": req.cached_tokens,
-          "decode_s": round(dec_s, 4),
-          "decode_tok_s": round(dec_tps, 2),
-          "mtp_steps": req.mtp_steps,
-          "avg_accepted": round(avg_acc, 3),
-        },
+        "timings": timings_obj,
       },
     ))
 
@@ -665,6 +758,15 @@ class Qwen4ServerEngine:
     first_tok = self._sample_for(req, logits_np)
     req.last_tok = first_tok
     req.mtp_eligible = bool(self.use_mtp)
+    req.dflash2_eligible = bool(
+      self.use_dflash2
+      and self.model.dflash2 is not None
+      and slot < self.model.dflash2.max_batch
+      and self.model.dflash2.ring_end[slot] == self.model.seq_positions[slot]
+    )
+    req.dflash2_tv = (
+      self.model.dflash2.block_size if (self.use_dflash2 and self.model.dflash2 is not None) else 8
+    )
 
     if first_tok in req.stop_ids:
       self._finish_req(req, "stop")
@@ -695,6 +797,7 @@ class Qwen4ServerEngine:
           req.prefill_offset,
           reset_slot=req.prefill_reset_slot,
           sync_mtp=req.prefill_sync_mtp,
+          sync_dflash2=req.prefill_sync_dflash2,
         )
         req.prefill_tokens_run += (new_off - req.prefill_offset)
         req.prefill_offset = new_off
@@ -730,6 +833,7 @@ class Qwen4ServerEngine:
         req.prompt_ids,
         min_prefix=self.min_prefix_cache_tokens,
         require_mtp=self.use_mtp,
+        require_dflash2=self.use_dflash2,
         allow_exact=True,
       )
       if self.prefix_cache.enabled else None
@@ -741,14 +845,19 @@ class Qwen4ServerEngine:
         req.cached_tokens = cached_len
         suffix = req.prompt_ids[cached_len:]
         if not suffix:
-          logits_t = self.model.restore_slot_checkpoint(slot, ckpt, next_token=None, sync_mtp=self.use_mtp)
+          logits_t = self.model.restore_slot_checkpoint(
+            slot, ckpt, next_token=None, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
+          )
           assert logits_t is not None
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=False)
           return
-        self.model.restore_slot_checkpoint(slot, ckpt, next_token=suffix[0], sync_mtp=self.use_mtp)
+        self.model.restore_slot_checkpoint(
+          slot, ckpt, next_token=suffix[0], sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
+        )
         if not self._active:
           logits_t = self.model.prefill_slot(
-            slot, suffix, reset_slot=False, sync_mtp=self.use_mtp, cancel_check=req.cancel_ev.is_set,
+            slot, suffix, reset_slot=False, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
+            cancel_check=req.cancel_ev.is_set,
           )
           req.prefill_tokens_run = len(suffix)
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
@@ -757,10 +866,12 @@ class Qwen4ServerEngine:
         req.prefill_offset = 0
         req.prefill_reset_slot = False
         req.prefill_sync_mtp = self.use_mtp
+        req.prefill_sync_dflash2 = self.use_dflash2
       else:
         if not self._active:
           logits_t = self.model.prefill_slot(
-            slot, req.prompt_ids, reset_slot=True, sync_mtp=self.use_mtp, cancel_check=req.cancel_ev.is_set,
+            slot, req.prompt_ids, reset_slot=True, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
+            cancel_check=req.cancel_ev.is_set,
           )
           req.prefill_tokens_run = len(req.prompt_ids)
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
@@ -769,6 +880,7 @@ class Qwen4ServerEngine:
         req.prefill_offset = 0
         req.prefill_reset_slot = True
         req.prefill_sync_mtp = self.use_mtp
+        req.prefill_sync_dflash2 = self.use_dflash2
 
       # Active decoding exists -> run first chunk now, yield remaining chunks between decode steps
       assert req.prefill_suffix is not None
@@ -778,6 +890,7 @@ class Qwen4ServerEngine:
         0,
         reset_slot=req.prefill_reset_slot,
         sync_mtp=req.prefill_sync_mtp,
+        sync_dflash2=req.prefill_sync_dflash2,
       )
       req.prefill_tokens_run = new_off
       req.prefill_offset = new_off
@@ -806,18 +919,163 @@ class Qwen4ServerEngine:
     if not self._active:
       return
 
-    mtp_slots: list[int] = []
-    non_mtp_slots: list[int] = []
-    for slot in sorted(self._active.keys()):
-      req = self._active[slot]
-      if (
-        self.use_mtp
-        and req.mtp_eligible
-        and (self.model.seq_positions[slot] + self.model.t_v <= self.model.cfg.max_context)
-      ):
-        mtp_slots.append(slot)
-      else:
-        non_mtp_slots.append(slot)
+    # Path A0: Multi-Way Batched DFlash2 block-diffusion speculative decode (B=1 adaptive T_v in {4, 8}; B>=2 T_v=4)
+    if self.use_dflash2 and self.model.dflash2 is not None:
+      df2_slots: list[int] = []
+      non_df2_slots: list[int] = []
+      for slot in sorted(self._active.keys()):
+        req = self._active[slot]
+        if req.dflash2_eligible and (int(self.model.seq_positions[slot]) + 4 <= self.model.cfg.max_context):
+          df2_slots.append(slot)
+        else:
+          non_df2_slots.append(slot)
+
+      if df2_slots:
+        any_finished = False
+        if len(df2_slots) == 1:
+          s = df2_slots[0]
+          req = self._active[s]
+          seq_pos = int(self.model.seq_positions[s])
+          if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
+            req.dflash2_tv = 4
+          cur_tv = req.dflash2_tv
+          param_dict = {
+            "temperature": req.temperature,
+            "top_p": req.top_p,
+            "top_k": req.top_k,
+            "min_p": req.min_p,
+            "repetition_penalty": req.repetition_penalty,
+            "presence_penalty": req.presence_penalty,
+            "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
+            "rng": req.rng,
+          }
+          try:
+            emitted, n_acc, _timing = self.model.dflash2_decode_step(
+              s, req.last_tok, cur_tv=cur_tv, params=param_dict, sync_commit=False,
+            )
+          except Exception as e:
+            self._active.pop(s, None)
+            req.slot = -1
+            self.model._mtp_active_slots[s] = False
+            self.model._dflash2_active_slots[s] = False
+            req.out_q.put(("error", f"DFlash2 decode failed: {e}"))
+            if not non_df2_slots:
+              return
+          else:
+            if req.mode == "dec_b1":
+              req.mode = "dflash2_b1"
+            req.dflash2_steps += 1
+            req.dflash2_accepted += n_acc
+            if cur_tv == 4:
+              req.dflash2_tv4_steps += 1
+            else:
+              req.dflash2_tv8_steps += 1
+            if self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
+              req.dflash2_ema_acc = 0.65 * req.dflash2_ema_acc + 0.35 * float(n_acc)
+              if req.dflash2_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 1.6:
+                req.dflash2_tv = 4
+              elif req.dflash2_tv == 4 and (req.dflash2_ema_acc > 2.3 or n_acc == 3):
+                req.dflash2_tv = 8
+                if n_acc == 3:
+                  req.dflash2_ema_acc = max(req.dflash2_ema_acc, 3.0)
+            done_slot = False
+            for tid in emitted:
+              if tid in req.stop_ids:
+                self._finish_req(req, "stop")
+                done_slot = True
+                break
+              self._record_tok(req, tid)
+              if req.cancel_ev.is_set():
+                self._finish_req(req, "cancelled")
+                done_slot = True
+                break
+              if req.generated >= req.max_tokens:
+                self._finish_req(req, "length")
+                done_slot = True
+                break
+            if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
+              self._finish_req(req, "length")
+              done_slot = True
+            any_finished = done_slot
+        else:
+          pending_toks = [self._active[s].last_tok for s in df2_slots]
+          params_by_slot: dict[int, dict[str, typing.Any]] = {}
+          for s in df2_slots:
+            req = self._active[s]
+            params_by_slot[s] = {
+              "temperature": req.temperature,
+              "top_p": req.top_p,
+              "top_k": req.top_k,
+              "min_p": req.min_p,
+              "repetition_penalty": req.repetition_penalty,
+              "presence_penalty": req.presence_penalty,
+              "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
+              "rng": req.rng,
+            }
+          try:
+            emitted_by_slot, acc_by_slot, _timing = self.model.dflash2_decode_batch_step(
+              df2_slots, pending_toks, cur_tv=4, params_by_slot=params_by_slot, sync_commit=False,
+            )
+          except Exception as e:
+            for s in df2_slots:
+              req = self._active.pop(s, None)
+              if req is not None:
+                req.slot = -1
+                self.model._mtp_active_slots[s] = False
+                self.model._dflash2_active_slots[s] = False
+                req.out_q.put(("error", f"Batched DFlash2 decode failed: {e}"))
+            if not non_df2_slots:
+              return
+          else:
+            b_tag = f"batch_dflash2_b{len(df2_slots)}"
+            for s in df2_slots:
+              req = self._active.get(s)
+              if req is None:
+                continue
+              req.mode = b_tag
+              req.dflash2_steps += 1
+              req.dflash2_accepted += acc_by_slot[s]
+              req.dflash2_tv4_steps += 1
+              done_slot = False
+              for tid in emitted_by_slot[s]:
+                if tid in req.stop_ids:
+                  self._finish_req(req, "stop")
+                  done_slot = True
+                  break
+                self._record_tok(req, tid)
+                if req.cancel_ev.is_set():
+                  self._finish_req(req, "cancelled")
+                  done_slot = True
+                  break
+                if req.generated >= req.max_tokens:
+                  self._finish_req(req, "length")
+                  done_slot = True
+                  break
+              if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
+                self._finish_req(req, "length")
+                done_slot = True
+              if done_slot:
+                any_finished = True
+        if any_finished:
+          Device[self.model.device].synchronize()
+
+      if not non_df2_slots:
+        return
+      mtp_slots: list[int] = []
+      non_mtp_slots: list[int] = non_df2_slots
+    else:
+      mtp_slots = []
+      non_mtp_slots = []
+      for slot in sorted(self._active.keys()):
+        req = self._active[slot]
+        if (
+          self.use_mtp
+          and req.mtp_eligible
+          and (self.model.seq_positions[slot] + self.model.t_v <= self.model.cfg.max_context)
+        ):
+          mtp_slots.append(slot)
+        else:
+          non_mtp_slots.append(slot)
 
     # Path A: Multi-Way Batched MTP across ALL eligible active slots (B_eff = 1, 2, or max_batch)
     if mtp_slots:
@@ -877,8 +1135,14 @@ class Qwen4ServerEngine:
           if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
             self._finish_req(req, "length")
 
-    # Path B: Non-MTP fallback (MTP disabled or within last t_v-1 tokens of max_context) -> compact B=1/2/max_batch + GPU Top-64
+    # Path B: Non-MTP fallback (MTP disabled, DFlash2 B>=2 concurrent fallback, or within last t_v-1 tokens of max_context)
     if non_mtp_slots:
+      for s in non_mtp_slots:
+        if self.model._mtp_active_slots[s]:
+          self.model.sync_state_slot_to_base(s)
+        req_s = self._active[s]
+        if req_s.dflash2_eligible:
+          req_s.dflash2_eligible = False
       tok_ids = [self._active[s].last_tok for s in non_mtp_slots]
       need_full_logits = any(self._needs_full_logits(self._active[s]) for s in non_mtp_slots)
       try:
@@ -1389,6 +1653,9 @@ def main() -> None:
   ap.add_argument("--mtp", dest="mtp", action="store_true", default=True)
   ap.add_argument("--no-mtp", dest="mtp", action="store_false")
   ap.add_argument("--mtp-k", type=int, default=2)
+  ap.add_argument("--dflash2", type=Path, default=None, help="Path to standalone DFlash2 drafter directory (supersedes --mtp)")
+  ap.add_argument("--dflash2-fmt", choices=["mxfp8", "bf16"], default="mxfp8")
+  ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
   ap.add_argument("--draft-lm-head", choices=["nvfp4", "bf16x"], default="nvfp4")
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
@@ -1404,6 +1671,8 @@ def main() -> None:
   args = ap.parse_args()
 
   t0 = time.perf_counter()
+  use_dflash2 = args.dflash2 is not None
+  enable_mtp = bool(args.mtp and not use_dflash2)
   tok = load_qwen4_tokenizer(args.model)
   model = load_qwen4_packed(
     args.model,
@@ -1411,10 +1680,12 @@ def main() -> None:
     ple_cache_mb=args.ple_cache_mb,
     device="CUDA",
     use_cuda_graph=True,
-    enable_mtp=args.mtp,
+    enable_mtp=enable_mtp,
     mtp_k=args.mtp_k,
     draft_lm_head_mode=args.draft_lm_head,
     batch_size=args.max_batch,
+    dflash2_dir=args.dflash2,
+    dflash2_weight_fmt=args.dflash2_fmt,
   )
   ple_bin_path: Path | None = None
   if model.ple_meta is not None and "bin_file" in model.ple_meta:
@@ -1425,7 +1696,9 @@ def main() -> None:
     tok,
     model_alias=args.model_alias,
     max_batch=args.max_batch,
-    use_mtp=args.mtp,
+    use_mtp=enable_mtp,
+    use_dflash2=use_dflash2,
+    dflash2_adaptive_tv=(not args.no_adaptive_tv),
     ple_bin_path=ple_bin_path,
     default_reasoning_effort=args.default_reasoning_effort,
     default_max_tokens=args.default_max_tokens,
@@ -1452,7 +1725,9 @@ def main() -> None:
   print(
     f"[server] listening on http://{args.host}:{args.port} "
     f"(model={args.model_alias}, max_context={args.max_context}, max_batch={args.max_batch}, "
-    f"mtp={engine.use_mtp}, mtp_k={args.mtp_k}, draft_lm_head={args.draft_lm_head}, "
+    f"mtp={engine.use_mtp}, mtp_k={args.mtp_k if engine.use_mtp else 0}, "
+    f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, "
+    f"draft_lm_head={args.draft_lm_head}, "
     f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens})",
     flush=True,
   )

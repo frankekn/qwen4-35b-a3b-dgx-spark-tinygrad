@@ -8,6 +8,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -197,7 +198,8 @@ def check_syntax_and_hygiene() -> dict[str, Any]:
 
 
 def audit_ptxas_spills(arch: str, scratch_dir: Path) -> dict[str, Any]:
-  scratch_dir.mkdir(parents=True, exist_ok=True)
+  run_dir = scratch_dir / f"pid_{os.getpid()}"
+  run_dir.mkdir(parents=True, exist_ok=True)
   kernels: list[tuple[str, str]] = [
     build_bf16x_hc_down_inj_src(1, 144, 4, 8192, True, False),
     build_bf16x_hc_down_inj_src(8, 144, 4, 8192, True, False),
@@ -227,31 +229,34 @@ def audit_ptxas_spills(arch: str, scratch_dir: Path) -> dict[str, Any]:
 
   results: list[dict[str, Any]] = []
   failures: list[str] = []
-  for item in kernels:
-    name, src = str(item[0]), str(item[1])
-    cu_path = scratch_dir / f"{name}.cu"
-    cubin_path = scratch_dir / f"{name}.cubin"
-    cu_path.write_text(src, encoding="utf-8")
-    proc = subprocess.run(
-      ["nvcc", "-cubin", f"-arch={arch}", "--ptxas-options=-v", "-o", str(cubin_path), str(cu_path)],
-      capture_output=True,
-      text=True,
-      check=False,
-    )
-    out = proc.stdout + "\n" + proc.stderr
-    if proc.returncode != 0:
-      failures.append(f"{name}: nvcc rc={proc.returncode}")
-      results.append({"name": name, "ok": False, "error": out.strip()[-400:]})
-      continue
-    m_sp = SPILL_RE.search(out)
-    m_rg = REGS_RE.search(out)
-    sp_st = int(m_sp.group(1)) if m_sp else 0
-    sp_ld = int(m_sp.group(2)) if m_sp else 0
-    regs = int(m_rg.group(1)) if m_rg else -1
-    ok = (sp_st == 0 and sp_ld == 0)
-    if not ok:
-      failures.append(f"{name}: spills=({sp_st}B,{sp_ld}B)")
-    results.append({"name": name, "ok": ok, "regs": regs, "spill_store_b": sp_st, "spill_load_b": sp_ld})
+  try:
+    for item in kernels:
+      name, src = str(item[0]), str(item[1])
+      cu_path = run_dir / f"{name}.cu"
+      cubin_path = run_dir / f"{name}.cubin"
+      cu_path.write_text(src, encoding="utf-8")
+      proc = subprocess.run(
+        ["nvcc", "-cubin", f"-arch={arch}", "--ptxas-options=-v", "-o", str(cubin_path), str(cu_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+      )
+      out = proc.stdout + "\n" + proc.stderr
+      if proc.returncode != 0:
+        failures.append(f"{name}: nvcc rc={proc.returncode}")
+        results.append({"name": name, "ok": False, "error": out.strip()[-400:]})
+        continue
+      m_sp = SPILL_RE.search(out)
+      m_rg = REGS_RE.search(out)
+      sp_st = int(m_sp.group(1)) if m_sp else 0
+      sp_ld = int(m_sp.group(2)) if m_sp else 0
+      regs = int(m_rg.group(1)) if m_rg else -1
+      ok = (sp_st == 0 and sp_ld == 0)
+      if not ok:
+        failures.append(f"{name}: spills=({sp_st}B,{sp_ld}B)")
+      results.append({"name": name, "ok": ok, "regs": regs, "spill_store_b": sp_st, "spill_load_b": sp_ld})
+  finally:
+    shutil.rmtree(run_dir, ignore_errors=True)
 
   return {
     "pass": len(failures) == 0,
@@ -384,8 +389,9 @@ def run_fast_gpu_bench(model_dir: Path, dflash2_dir: Path) -> dict[str, Any]:
     }
     b1_gate["pass"] = bool(b1_gate["fixed8_exact64"] and b1_gate["adaptive_exact64"] and b1_gate["exact96_8_eq_adapt"])
 
-    ple_bin = model_dir / "ple_mxfp8.bin"
-    ple_mincore = int(count_resident_pages(ple_bin)) if ple_bin.exists() else -1
+    ple_bin_name = str(model.ple_meta.get("bin_file", "ple_packed_mxfp8.bin")) if model.ple_meta else "ple_packed_mxfp8.bin"
+    ple_bin = model_dir / ple_bin_name
+    ple_mincore = int(count_resident_pages(ple_bin)) if ple_bin.is_file() else -1
     all_pass = bool(
       parity["tv4"]["pass"]
       and parity["tv8"]["pass"]

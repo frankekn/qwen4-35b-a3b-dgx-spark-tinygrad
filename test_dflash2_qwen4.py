@@ -1181,6 +1181,65 @@ class TestDFlash2Qwen4(unittest.TestCase):
     out_m8 = cuda_moe_weighted_sum_add(Tensor(dn, device="CUDA"), wt_m, sh_m, rl_m, k=K, sh_gate_stride=E + 1, sh_gate_offset=E).numpy()[:1]
     np.testing.assert_array_equal(out_m8, out_m1, err_msg="moe compact_down_r4 + wsum vs M=1 down_wsum_t1")
 
+  def test_block_verification_joint_law(self):
+    # Enumerate every two-token draft, verification coin and correction. Complete
+    # short outputs from the target to check joint probabilities at a fixed horizon.
+    from itertools import product
+    from model_qwen4 import _verify_dflash2_topk_block
+
+    class Branch(Exception):
+      pass
+
+    class Decisions:
+      def __init__(self, path):
+        self.path = iter(path)
+
+      def branch(self, outcomes):
+        try:
+          return next(self.path)
+        except StopIteration:
+          raise Branch(outcomes)
+
+      def binomial(self, n, p):
+        return self.branch([(0, 1 - p), (1, p)])
+
+      def choice(self, ids, p):
+        return self.branch(list(zip(ids, p)))
+
+    target = np.array([[0.4, 0.6], [0.8, 0.2], [0.25, 0.75]])
+    proposal = np.array([[0.8, 0.2], [0.3, 0.7], [0.55, 0.45]])
+    actual = np.zeros((2, 2, 2))
+    accepted = chain_accepted = 0.0
+    for a, b in product(range(2), repeat=2):
+      p = target[[0, 1 + a, 1 + b]]
+      q = proposal[[0, 1 + a]]
+      topi = np.argsort(-p, axis=1)
+      topv = np.log(np.take_along_axis(p, topi, axis=1))
+      draft_mass = q[0, a] * q[1, b]
+      first = min(1, p[0, a] / q[0, a])
+      chain_accepted += draft_mass * first * (1 + min(1, p[1, b] / q[1, b]))
+      paths = [([], draft_mass)]
+      while paths:
+        path, mass = paths.pop()
+        try:
+          emitted, keep = _verify_dflash2_topk_block(
+            np.array([a, b]), topv, topi, np.tile([0, 1], (2, 1)), q, 1., 1., 2, 0., Decisions(path),
+          )
+        except Branch as branch:
+          paths.extend((path + [v], mass * w) for v, w in branch.args[0] if w > 0)
+          continue
+        accepted += mass * keep
+        for suffix in product(range(2), repeat=3 - len(emitted)):
+          tokens = emitted + list(suffix)
+          tail_mass = mass
+          for j in range(len(emitted), 3):
+            tail_mass *= target[1 + tokens[j - 1], tokens[j]]
+          actual[tuple(tokens)] += tail_mass
+    expected = np.array([target[0, a] * target[1 + a, b] * target[1 + b, c]
+                         for a, b, c in product(range(2), repeat=3)]).reshape(2, 2, 2)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-14)
+    self.assertGreater(accepted, chain_accepted)
+
   def test_05_leviathan_speculative_sampling_lossless_marginal(self):
     # Verify exact marginal invariance P(emit x) == p(x) for _leviathan_accept_or_resample
     # across partial-overlap supports (where q contains tokens outside support(p) and vice versa)

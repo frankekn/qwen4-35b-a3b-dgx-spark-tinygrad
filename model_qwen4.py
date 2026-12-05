@@ -320,6 +320,43 @@ def _filtered_distribution_from_topk(
   return idx, probs
 
 
+def _verify_dflash2_topk_block(
+  drafts: np.ndarray, topv: np.ndarray, topi: np.ndarray,
+  q_ids: np.ndarray | None, q_probs: np.ndarray | None,
+  temperature: float, top_p: float, top_k: int, min_p: float, rng: np.random.Generator,
+) -> tuple[list[int], int]:
+  """Sun et al., Block Verification (Algorithm 2), over the target and proposal supports."""
+  rows = [_filtered_distribution_from_topk(v, i, temperature, top_p, top_k, min_p) for v, i in zip(topv, topi)]
+  if q_ids is None or q_probs is None:
+    # A greedy proposal has unit probability at the selected token.
+    q_ids = drafts[:, None]
+    q_probs = np.ones_like(q_ids, dtype=np.float64)
+
+  weights = [1.0]
+  for token, (ids, p), qi, q in zip(drafts, rows, q_ids, q_probs):
+    px = float(p[ids == token].sum())
+    qx = float(q[qi == token].sum())
+    weights.append(min(1.0, weights[-1] * px / qx) if qx > 0 else 0.0)
+
+  depth = len(drafts)
+  if rng.binomial(1, weights[-1]):
+    ids, probs = rows[depth]
+    keep = depth
+  else:
+    # A later likely token can redeem a weak earlier proposal. Sample the longest
+    # accepted prefix and its correction from the same block-verification law.
+    for keep in range(depth - 1, -1, -1):
+      ids, p = rows[keep]
+      q = (ids[:, None] == q_ids[keep]) @ q_probs[keep].astype(np.float64)
+      residual = np.maximum(weights[keep] * p - q, 0.0)
+      mass = float(residual.sum())
+      if keep == 0 or (mass > 0 and rng.binomial(1, min(1.0, mass / (mass + (1.0 - weights[keep]))))):
+        probs = residual / mass if mass > 0 else p
+        break
+  next_token = int(rng.choice(ids, p=probs))
+  return [*drafts[:keep].tolist(), next_token], keep
+
+
 def sample_from_topk(
   top_vals: np.ndarray,
   top_idx: np.ndarray,
@@ -4147,34 +4184,10 @@ class Qwen4TinygradModel:
         emitted.append(int(topi[0, v_depth, 0]))
     elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
       assert rng is not None
-      n_acc = 0
-      emitted = []
-      rejected = False
-      for k in range(v_depth):
-        d_id = int(cand_arr[0, k + 1])
-        idx_k, probs_k = _filtered_distribution_from_topk(
-          topv[0, k], topi[0, k],
-          temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-        )
-        accepted, tok_out = _leviathan_accept_or_resample(
-          idx_k, probs_k, d_id,
-          float(chances_np[0, k + 1]) if chances_np is not None else 0.0,
-          cids_np[0, k] if cids_np is not None else None,
-          cprobs_np[0, k] if cprobs_np is not None else None,
-          rng,
-        )
-        emitted.append(tok_out)
-        if accepted:
-          n_acc += 1
-        else:
-          rejected = True
-          break
-      if not rejected:
-        bonus = sample_from_topk(
-          topv[0, v_depth], topi[0, v_depth],
-          temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
-        )
-        emitted.append(bonus)
+      emitted, n_acc = _verify_dflash2_topk_block(
+        cand_arr[0, 1:], topv[0], topi[0], cids_np[0] if cids_np is not None else None,
+        cprobs_np[0] if cprobs_np is not None else None, temperature, top_p, top_k, min_p, rng,
+      )
     else:
       v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
       assert v_logits_full is not None
@@ -4396,36 +4409,11 @@ class Qwen4TinygradModel:
         else:
           emitted.append(int(topi[r, v_depth, 0]))
       elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
-        if rng is None:
-          rng = np.random.default_rng()
-        n_acc = 0
-        emitted = []
-        rejected = False
-        for k in range(v_depth):
-          d_id = int(cand_arr[r, k + 1])
-          idx_k, probs_k = _filtered_distribution_from_topk(
-            topv[r, k], topi[r, k],
-            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-          )
-          accepted, tok_out = _leviathan_accept_or_resample(
-            idx_k, probs_k, d_id,
-            float(chances_np[r, k + 1]) if use_q else 0.0,
-            cids_np[r, k] if use_q else None,
-            cprobs_np[r, k] if use_q else None,
-            rng,
-          )
-          emitted.append(tok_out)
-          if accepted:
-            n_acc += 1
-          else:
-            rejected = True
-            break
-        if not rejected:
-          bonus = sample_from_topk(
-            topv[r, v_depth], topi[r, v_depth],
-            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
-          )
-          emitted.append(bonus)
+        assert rng is not None
+        emitted, n_acc = _verify_dflash2_topk_block(
+          cand_arr[r, 1:], topv[r], topi[r], cids_np[r] if use_q else None,
+          cprobs_np[r] if use_q else None, temperature, top_p, top_k, min_p, rng,
+        )
       else:
         if v_logits_full is None:
           v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager

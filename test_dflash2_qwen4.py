@@ -50,6 +50,7 @@ from model_qwen4 import (
   QSAWeights,
   Qwen4Config,
   Qwen4TinygradModel,
+  _leviathan_accept_or_resample,
 )
 from ple_nvme import PLEStorage, count_resident_pages
 from quant_sm121 import dequant_mxfp8, dequant_nvfp4, quantize_mxfp8_np, quantize_nvfp4_cuda, quantize_nvfp4_np
@@ -845,9 +846,29 @@ class TestDFlash2Qwen4(unittest.TestCase):
       self.assertTrue(m_df._dflash2_verify_runners[(4, 4)][0].is_captured)
       self.assertTrue(m_df.dflash2._draft_states[4][0].is_captured)
       self.assertTrue(m_df._gdn_commit_graphs[4][0].is_captured)
-      # Non-contiguous B=3 -> padded to B_eff=4
+      # Non-contiguous B=3 -> padded to B_eff=4 (also tests mixed greedy + Leviathan temp=0.6 sampling)
       pos_before_b3 = [int(m_df.seq_positions[s_i]) for s_i in (0, 1, 2, 3)]
-      em_b3, _, _ = m_df.dflash2_decode_batch_step([0, 2, 3], [cur_b4[0], cur_b4[2], cur_b4[3]], cur_tv=4, sync_commit=True)
+      w_prop, ch_prop, ci_prop, cp_prop = m_df.dflash2.draft_blocks(
+        [0, 2, 3, 0], [cur_b4[0], cur_b4[2], cur_b4[3], 0],
+        [pos_before_b3[0], pos_before_b3[2], pos_before_b3[3], -1],
+        [0.6, 0.0, 0.7, 0.0], [111, 0, 222, 0], return_proposal=True,
+      )
+      for r_chk in (0, 2):
+        for k_chk in range(7):
+          self.assertAlmostEqual(float(np.sum(cp_prop[r_chk, k_chk])), 1.0, places=4)
+          tok_k = int(w_prop[r_chk, k_chk + 1])
+          pos_m = np.flatnonzero(ci_prop[r_chk, k_chk] == tok_k)
+          self.assertEqual(pos_m.size, 1)
+          self.assertAlmostEqual(float(ch_prop[r_chk, k_chk + 1]), float(cp_prop[r_chk, k_chk, pos_m[0]]), places=5)
+      em_b3, _, _ = m_df.dflash2_decode_batch_step(
+        [0, 2, 3], [cur_b4[0], cur_b4[2], cur_b4[3]], cur_tv=4,
+        params_by_slot={
+          0: {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "rng": np.random.default_rng(701)},
+          2: {"temperature": 0.0},
+          3: {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "rng": np.random.default_rng(703)},
+        },
+        sync_commit=True,
+      )
       self.assertEqual(int(m_df.seq_positions[1]), pos_before_b3[1], "Inactive slot 1 must not advance during B=3 padded DFlash2")
       for s_i in (0, 2, 3):
         self.assertGreater(int(m_df.seq_positions[s_i]), pos_before_b3[s_i])
@@ -1072,6 +1093,34 @@ class TestDFlash2Qwen4(unittest.TestCase):
     out_m1 = cuda_nvfp4_moe_down_wsum_t1(wd_t, sd_t, s2d_t, mid_m1, sel_t8[:1].contiguous().realize(), wt_m[:1].contiguous().realize(), sh_m[:1].contiguous().realize(), rl_m[:1].contiguous().realize(), sh_gate_off=E).numpy()
     out_m8 = cuda_moe_weighted_sum_add(Tensor(dn, device="CUDA"), wt_m, sh_m, rl_m, k=K, sh_gate_stride=E + 1, sh_gate_offset=E).numpy()[:1]
     np.testing.assert_array_equal(out_m8, out_m1, err_msg="moe compact_down_r4 + wsum vs M=1 down_wsum_t1")
+
+  def test_05_leviathan_speculative_sampling_lossless_marginal(self):
+    # Verify exact marginal invariance P(emit x) == p(x) for _leviathan_accept_or_resample
+    # across partial-overlap supports (where q contains tokens outside support(p) and vice versa)
+    rng = np.random.default_rng(202612055)
+    idx_k = np.array([10, 20, 30, 40, 50], dtype=np.int32)
+    probs_k = np.array([0.40, 0.25, 0.15, 0.12, 0.08], dtype=np.float64)
+    q_ids = np.array([10, 20, 30, 99, 100], dtype=np.int32)
+    q_probs = np.array([0.30, 0.35, 0.10, 0.15, 0.10], dtype=np.float64)
+    n_trials = 50000
+    counts = {int(t): 0 for t in idx_k}
+    n_acc = 0
+    draws = rng.choice(q_ids.size, size=n_trials, p=q_probs)
+    for di in draws:
+      accepted, tok = _leviathan_accept_or_resample(idx_k, probs_k, int(q_ids[di]), float(q_probs[di]), q_ids, q_probs, rng)
+      if accepted:
+        n_acc += 1
+      self.assertIn(tok, counts)
+      counts[tok] += 1
+    emp = np.array([counts[int(t)] / n_trials for t in idx_k], dtype=np.float64)
+    self.assertLess(float(np.max(np.abs(emp - probs_k))), 0.01, f"Marginal mismatch: emp={emp} ref={probs_k}")
+    # Expected acceptance rate = sum_x min(p(x), q(x)) = 0.30 + 0.25 + 0.10 = 0.65 (vs greedy max p = 0.40)
+    self.assertAlmostEqual(n_acc / n_trials, 0.65, delta=0.015)
+
+    # Identical distribution p == q must accept 100%
+    acc_eq, tok_eq = _leviathan_accept_or_resample(idx_k, probs_k, 30, 0.15, idx_k, probs_k, rng)
+    self.assertTrue(acc_eq)
+    self.assertEqual(tok_eq, 30)
 
 
 if __name__ == "__main__":

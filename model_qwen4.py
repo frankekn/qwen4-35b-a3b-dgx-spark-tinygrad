@@ -231,6 +231,54 @@ def sample_logits(
   return int(idx[int(rng.choice(idx.size, p=probs))])
 
 
+def _leviathan_accept_or_resample(
+  idx_k: np.ndarray,
+  probs_k: np.ndarray,
+  d_id: int,
+  q_d: float,
+  q_ids: np.ndarray | None,
+  q_probs: np.ndarray | None,
+  rng: np.random.Generator,
+) -> tuple[bool, int]:
+  """Exact lossless speculative rejection sampling: accept d_id with min(1, p(d)/q(d)),
+  otherwise sample correction from norm(max(0, p - q)).
+
+  When q_ids/q_probs are None (greedy draft, q(d)=1), reduces cleanly to accept with p(d),
+  else resample from p \\ {d}.
+  """
+  pos_arr = np.flatnonzero(idx_k == d_id)
+  p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+  if q_ids is None or q_probs is None or q_d <= 0.0:
+    if float(rng.random()) < p_d:
+      return True, d_id
+    rem = probs_k.copy()
+    if pos_arr.size > 0:
+      rem[pos_arr[0]] = 0.0
+      s_rem = float(np.sum(rem))
+      if s_rem > 1e-12:
+        rem /= s_rem
+      else:
+        rem[pos_arr[0]] = 1.0
+    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
+
+  acc_prob = min(1.0, p_d / q_d)
+  if float(rng.random()) < acc_prob:
+    return True, d_id
+  rem = probs_k.astype(np.float64, copy=True)
+  # For any token x outside idx_k, p(x) == 0 so max(0, p(x) - q(x)) == 0 identically.
+  for qid, qp in zip(q_ids.tolist(), q_probs.tolist()):
+    if qp <= 0.0:
+      continue
+    m = np.flatnonzero(idx_k == qid)
+    if m.size > 0:
+      rem[m[0]] = max(0.0, rem[m[0]] - float(qp))
+  s_rem = float(np.sum(rem))
+  if s_rem > 1e-12:
+    rem /= s_rem
+    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
+  return True, d_id
+
+
 def _filtered_distribution_from_topk(
   top_vals: np.ndarray,
   top_idx: np.ndarray,
@@ -288,6 +336,54 @@ def sample_from_topk(
   if rng is None:
     rng = np.random.default_rng()
   return int(idx[int(rng.choice(idx.size, p=probs))])
+
+
+def _leviathan_accept_or_resample(
+  idx_k: np.ndarray,
+  probs_k: np.ndarray,
+  d_id: int,
+  q_d: float,
+  q_ids: np.ndarray | None,
+  q_probs: np.ndarray | None,
+  rng: np.random.Generator,
+) -> tuple[bool, int]:
+  """Exact lossless speculative rejection sampling: accept d_id with min(1, p(d)/q(d)),
+  otherwise sample correction from norm(max(0, p - q)).
+
+  When q_ids/q_probs are None (greedy draft, q(d)=1), reduces cleanly to accept with p(d),
+  else resample from p \\ {d}.
+  """
+  pos_arr = np.flatnonzero(idx_k == d_id)
+  p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
+  if q_ids is None or q_probs is None or q_d <= 0.0:
+    if float(rng.random()) < p_d:
+      return True, d_id
+    rem = probs_k.copy()
+    if pos_arr.size > 0:
+      rem[pos_arr[0]] = 0.0
+      s_rem = float(np.sum(rem))
+      if s_rem > 1e-12:
+        rem /= s_rem
+      else:
+        rem[pos_arr[0]] = 1.0
+    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
+
+  acc_prob = min(1.0, p_d / q_d)
+  if float(rng.random()) < acc_prob:
+    return True, d_id
+  rem = probs_k.astype(np.float64, copy=True)
+  # For any token x outside idx_k, p(x) == 0 so max(0, p(x) - q(x)) == 0 identically.
+  for qid, qp in zip(q_ids.tolist(), q_probs.tolist()):
+    if qp <= 0.0:
+      continue
+    m = np.flatnonzero(idx_k == qid)
+    if m.size > 0:
+      rem[m[0]] = max(0.0, rem[m[0]] - float(qp))
+  s_rem = float(np.sum(rem))
+  if s_rem > 1e-12:
+    rem /= s_rem
+    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
+  return True, d_id
 
 
 @dataclass
@@ -3787,8 +3883,30 @@ class Qwen4TinygradModel:
     )
     prev_slot = int(self._mtp_slots[slot]) if self._mtp_active_slots[slot] else 0
 
+    p = params or {}
+    temperature = float(p.get("temperature", 0.0))
+    top_p = float(p.get("top_p", 1.0))
+    top_k = int(p.get("top_k", 0))
+    min_p = float(p.get("min_p", 0.0))
+    rep_pen = float(p.get("repetition_penalty", 1.0))
+    pres_pen = float(p.get("presence_penalty", 0.0))
+    seen_tokens = p.get("seen_tokens")
+    rng = p.get("rng")
+    if temperature > 0.0 and rng is None:
+      rng = np.random.default_rng()
+
     ts0 = time.perf_counter()
-    walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0])
+    chances_np: np.ndarray | None = None
+    cids_np: np.ndarray | None = None
+    cprobs_np: np.ndarray | None = None
+    if temperature > 0.0:
+      assert rng is not None
+      draft_seed = int(rng.integers(1, (1 << 63) - 1))
+      walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
+        [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True,
+      )
+    else:
+      walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0])
     cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     ts1 = time.perf_counter()
 
@@ -3831,16 +3949,6 @@ class Qwen4TinygradModel:
       vpost_s = t_e2 - t_e1
       top_k_out = 0
 
-    p = params or {}
-    temperature = float(p.get("temperature", 0.0))
-    top_p = float(p.get("top_p", 1.0))
-    top_k = int(p.get("top_k", 0))
-    min_p = float(p.get("min_p", 0.0))
-    rep_pen = float(p.get("repetition_penalty", 1.0))
-    pres_pen = float(p.get("presence_penalty", 0.0))
-    seen_tokens = p.get("seen_tokens")
-    rng = p.get("rng")
-
     v_depth = cur_tv - 1
     no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
     if temperature <= 0.0 and no_penalties:
@@ -3857,8 +3965,7 @@ class Qwen4TinygradModel:
       else:
         emitted.append(int(topi[0, v_depth, 0]))
     elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
-      if rng is None:
-        rng = np.random.default_rng()
+      assert rng is not None
       n_acc = 0
       emitted = []
       rejected = False
@@ -3868,22 +3975,17 @@ class Qwen4TinygradModel:
           topv[0, k], topi[0, k],
           temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
         )
-        pos_arr = np.flatnonzero(idx_k == d_id)
-        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
-        if float(rng.random()) < p_d:
-          emitted.append(d_id)
+        accepted, tok_out = _leviathan_accept_or_resample(
+          idx_k, probs_k, d_id,
+          float(chances_np[0, k + 1]) if chances_np is not None else 0.0,
+          cids_np[0, k] if cids_np is not None else None,
+          cprobs_np[0, k] if cprobs_np is not None else None,
+          rng,
+        )
+        emitted.append(tok_out)
+        if accepted:
           n_acc += 1
         else:
-          if pos_arr.size > 0:
-            probs_k = probs_k.copy()
-            probs_k[pos_arr[0]] = 0.0
-            s_rem = float(np.sum(probs_k))
-            if s_rem > 1e-12:
-              probs_k /= s_rem
-            else:
-              probs_k[pos_arr[0]] = 1.0
-          corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
-          emitted.append(corr)
           rejected = True
           break
       if not rejected:
@@ -3907,24 +4009,19 @@ class Qwen4TinygradModel:
           v_logits_full[0, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
           repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
         )
-        pos_arr = np.flatnonzero(idx_k == d_id)
-        p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
-        if float(rng.random()) < p_d:
-          emitted.append(d_id)
+        accepted, tok_out = _leviathan_accept_or_resample(
+          idx_k, probs_k, d_id,
+          float(chances_np[0, k + 1]) if (temperature > 0.0 and chances_np is not None) else 0.0,
+          cids_np[0, k] if (temperature > 0.0 and cids_np is not None) else None,
+          cprobs_np[0, k] if (temperature > 0.0 and cprobs_np is not None) else None,
+          rng,
+        )
+        emitted.append(tok_out)
+        if accepted:
           n_acc += 1
           if local_seen is not None:
-            local_seen.add(d_id)
+            local_seen.add(tok_out)
         else:
-          if pos_arr.size > 0:
-            probs_k = probs_k.copy()
-            probs_k[pos_arr[0]] = 0.0
-            s_rem = float(np.sum(probs_k))
-            if s_rem > 1e-12:
-              probs_k /= s_rem
-            else:
-              probs_k[pos_arr[0]] = 1.0
-          corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
-          emitted.append(corr)
           rejected = True
           break
       if not rejected:
@@ -3995,11 +4092,33 @@ class Qwen4TinygradModel:
     padded_prev_slots = [
       (int(self._mtp_slots[s]) if self._mtp_active_slots[s] else 0) for s in slot_ids
     ] + [0] * n_pad
+    params_map = params_by_slot or {}
     padded_temps = [0.0] * b_eff
     padded_seeds = [0] * b_eff
+    slot_rngs: list[np.random.Generator | None] = [None] * n_act
+    any_sampled = False
+    for r, sid in enumerate(slot_ids):
+      p_r = params_map.get(sid) or {}
+      t_r = float(p_r.get("temperature", 0.0))
+      rng_r = p_r.get("rng")
+      if t_r > 0.0:
+        if rng_r is None:
+          rng_r = np.random.default_rng()
+        padded_temps[r] = t_r
+        padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
+        any_sampled = True
+      slot_rngs[r] = rng_r
 
     ts0 = time.perf_counter()
-    walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds)
+    chances_np: np.ndarray | None = None
+    cids_np: np.ndarray | None = None
+    cprobs_np: np.ndarray | None = None
+    if any_sampled:
+      walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
+        padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True,
+      )
+    else:
+      walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds)
     cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     if n_pad > 0:
       cand_arr[n_act:, :] = 0
@@ -4054,7 +4173,6 @@ class Qwen4TinygradModel:
     emitted_by_slot: dict[int, list[int]] = {}
     acc_by_slot: dict[int, int] = {}
     padded_nkeeps = [0] * b_eff
-    params_map = params_by_slot or {}
     v_depth = cur_tv - 1
 
     for r, sid in enumerate(slot_ids):
@@ -4066,7 +4184,8 @@ class Qwen4TinygradModel:
       rep_pen = float(p.get("repetition_penalty", 1.0))
       pres_pen = float(p.get("presence_penalty", 0.0))
       seen_tokens = p.get("seen_tokens")
-      rng = p.get("rng")
+      rng = slot_rngs[r]
+      use_q = (temperature > 0.0 and chances_np is not None and cids_np is not None and cprobs_np is not None)
 
       no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
       if temperature <= 0.0 and no_penalties:
@@ -4094,22 +4213,17 @@ class Qwen4TinygradModel:
             topv[r, k], topi[r, k],
             temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
           )
-          pos_arr = np.flatnonzero(idx_k == d_id)
-          p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
-          if float(rng.random()) < p_d:
-            emitted.append(d_id)
+          accepted, tok_out = _leviathan_accept_or_resample(
+            idx_k, probs_k, d_id,
+            float(chances_np[r, k + 1]) if use_q else 0.0,
+            cids_np[r, k] if use_q else None,
+            cprobs_np[r, k] if use_q else None,
+            rng,
+          )
+          emitted.append(tok_out)
+          if accepted:
             n_acc += 1
           else:
-            if pos_arr.size > 0:
-              probs_k = probs_k.copy()
-              probs_k[pos_arr[0]] = 0.0
-              s_rem = float(np.sum(probs_k))
-              if s_rem > 1e-12:
-                probs_k /= s_rem
-              else:
-                probs_k[pos_arr[0]] = 1.0
-            corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
-            emitted.append(corr)
             rejected = True
             break
         if not rejected:
@@ -4134,24 +4248,19 @@ class Qwen4TinygradModel:
             v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
             repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
           )
-          pos_arr = np.flatnonzero(idx_k == d_id)
-          p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
-          if float(rng.random()) < p_d:
-            emitted.append(d_id)
+          accepted, tok_out = _leviathan_accept_or_resample(
+            idx_k, probs_k, d_id,
+            float(chances_np[r, k + 1]) if use_q else 0.0,
+            cids_np[r, k] if use_q else None,
+            cprobs_np[r, k] if use_q else None,
+            rng,
+          )
+          emitted.append(tok_out)
+          if accepted:
             n_acc += 1
             if local_seen is not None:
-              local_seen.add(d_id)
+              local_seen.add(tok_out)
           else:
-            if pos_arr.size > 0:
-              probs_k = probs_k.copy()
-              probs_k[pos_arr[0]] = 0.0
-              s_rem = float(np.sum(probs_k))
-              if s_rem > 1e-12:
-                probs_k /= s_rem
-              else:
-                probs_k[pos_arr[0]] = 1.0
-            corr = int(idx_k[int(rng.choice(idx_k.size, p=probs_k))])
-            emitted.append(corr)
             rejected = True
             break
         if not rejected:

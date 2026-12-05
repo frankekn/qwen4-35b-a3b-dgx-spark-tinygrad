@@ -414,6 +414,10 @@ class DFlash2Qwen4Drafter:
         alloc_ptrs.append(p_walks)
         h_chances, p_chances = _alloc_pinned_np(dev_obj, (S, self.block_size), np.float32)
         alloc_ptrs.append(p_chances)
+        h_cids, p_cids = _alloc_pinned_np(dev_obj, (S, self.depth, 16), np.int32)
+        alloc_ptrs.append(p_cids)
+        h_cprobs, p_cprobs = _alloc_pinned_np(dev_obj, (S, self.depth, 16), np.float32)
+        alloc_ptrs.append(p_cprobs)
 
         target = self.target
         assert target.embed_tokens_gpu is not None
@@ -462,8 +466,8 @@ class DFlash2Qwen4Drafter:
         st = (
           dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
           walks_buf, chances_buf, cand_ids_buf, cand_probs_buf,
-          h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances,
-          (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_walks, p_chances),
+          h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances, h_cids, h_cprobs,
+          (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_walks, p_chances, p_cids, p_cprobs),
         )
         self._draft_states[S] = st
       except BaseException:
@@ -479,7 +483,9 @@ class DFlash2Qwen4Drafter:
     anchors: list[int],
     temps: list[float],
     seeds: list[int],
-  ) -> np.ndarray:
+    *,
+    return_proposal: bool = False,
+  ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -487,8 +493,8 @@ class DFlash2Qwen4Drafter:
     assert 1 <= S <= self.max_batch
     (
       dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
-      walks_buf, chances_buf, _cib, _cpb,
-      h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, _h_chances, _ptrs,
+      walks_buf, chances_buf, cand_ids_buf, cand_probs_buf,
+      h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances, h_cids, h_cprobs, _ptrs,
     ) = self._ensure_draft_state(S)
 
     for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
@@ -527,6 +533,12 @@ class DFlash2Qwen4Drafter:
     check(cuda.cuMemcpyHtoDAsync_v2(keys_buf.uop.buffer._buf, h_keys.ctypes.data, h_keys.nbytes, stream))
     dgraph.run()
     check(cuda.cuMemcpyDtoHAsync_v2(h_walks.ctypes.data, walks_buf.uop.buffer._buf, h_walks.nbytes, stream))
+    if return_proposal:
+      check(cuda.cuMemcpyDtoHAsync_v2(h_chances.ctypes.data, chances_buf.uop.buffer._buf, h_chances.nbytes, stream))
+      check(cuda.cuMemcpyDtoHAsync_v2(h_cids.ctypes.data, cand_ids_buf.uop.buffer._buf, h_cids.nbytes, stream))
+      check(cuda.cuMemcpyDtoHAsync_v2(h_cprobs.ctypes.data, cand_probs_buf.uop.buffer._buf, h_cprobs.nbytes, stream))
+      check(cuda.cuStreamSynchronize(stream))
+      return h_walks.copy(), h_chances.copy(), h_cids.copy(), h_cprobs.copy()
     check(cuda.cuStreamSynchronize(stream))
     return h_walks.copy()
 

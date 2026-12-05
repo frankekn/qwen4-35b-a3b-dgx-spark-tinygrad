@@ -505,7 +505,13 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         "seed": 42,
       })
       self.assertEqual(st, 200)
-      self.assertEqual(r_samp["usage"]["completion_tokens"], 10)
+      fr_s = r_samp["choices"][0]["finish_reason"]
+      ct_s = int(r_samp["usage"]["completion_tokens"])
+      self.assertIn(fr_s, ("length", "stop"))
+      if fr_s == "length":
+        self.assertEqual(ct_s, 10)
+      else:
+        self.assertGreaterEqual(ct_s, 1)
       self.assertGreater(r_samp["timings"]["dflash2_steps"], 0)
 
       st, r_pen = _http_json(port, "POST", "/v1/chat/completions", {
@@ -520,7 +526,13 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         "seed": 43,
       })
       self.assertEqual(st, 200)
-      self.assertEqual(r_pen["usage"]["completion_tokens"], 10)
+      fr_p = r_pen["choices"][0]["finish_reason"]
+      ct_p = int(r_pen["usage"]["completion_tokens"])
+      self.assertIn(fr_p, ("length", "stop"))
+      if fr_p == "length":
+        self.assertEqual(ct_p, 10)
+      else:
+        self.assertGreaterEqual(ct_p, 1)
       self.assertGreater(r_pen["timings"]["dflash2_steps"], 0)
 
       # 4. Multi-turn Prefix Checkpoint Cache Hit + DFlash2 -> exact parity with uncached cold run

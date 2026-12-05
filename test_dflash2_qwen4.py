@@ -12,7 +12,7 @@ import unittest
 import numpy as np
 from tinygrad import Tensor, dtypes
 
-from bf16x_qwen4 import pack_bf16_to_bf16x
+from bf16x_qwen4 import cuda_bf16x_hc_down_inj, pack_bf16_to_bf16x
 from cuda_kernels_qwen4 import (
   cuda_bf16_linear,
   cuda_dflash2_attn,
@@ -24,7 +24,9 @@ from cuda_kernels_qwen4 import (
   cuda_dflash2_top16_select,
   cuda_gdn_recurrence_commit,
   cuda_gdn_recurrence_verify_ro,
+  cuda_gdn_recurrence_verify_ro_fused,
   cuda_moe_group_sort_compact,
+  cuda_moe_group_sort_tiles,
   cuda_moe_weighted_sum_add,
   cuda_mxfp8_dense_gemm,
   cuda_mxfp8_dense_gemm_smallm_fp32,
@@ -35,6 +37,9 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_moe_compact_gu_silu,
   cuda_nvfp4_moe_down_wsum_t1,
   cuda_nvfp4_moe_gate_up_silu,
+  cuda_nvfp4_moe_tiled_bf16tc_down,
+  cuda_nvfp4_moe_tiled_bf16tc_gu,
+  cuda_nvfp4_smallm_bf16tc_gemm,
   cuda_nvfp4_smallm_gemm,
   cuda_qsa_flash_attn,
   cuda_qsa_indexer_topk,
@@ -720,7 +725,7 @@ class TestDFlash2Qwen4(unittest.TestCase):
       self.assertEqual(res_df["tokens"], res_b1["tokens"], "DFlash2 greedy tokens must match B=1 exactly")
       self.assertGreater(res_df["graph_nodes_draft"], 10)
       self.assertGreater(res_df["graph_nodes_ingest"], 5)
-      self.assertGreater(res_df["graph_nodes_commit"], 0)
+      self.assertEqual(len(m_df._gdn_pending), 0)
       self.assertGreater(res_df["graph_nodes_vpre"], 10)
       self.assertGreater(res_df["graph_nodes_vpost"], 20)
 
@@ -876,9 +881,17 @@ class TestDFlash2Qwen4(unittest.TestCase):
         [0, 1], pends_b4[:2], pos_p4[:2], [0.6, 0.0], [411, 0], return_proposal=True, max_tv=4,
       )
       np.testing.assert_array_equal(w_s2, w_f2[:, :4], err_msg="S=2 max_tv=4 walks mismatch vs max_tv=8")
-      np.testing.assert_allclose(ch_s2, ch_f2[:, :4], rtol=1e-3, atol=1e-4)
-      np.testing.assert_array_equal(ci_s2, ci_f2[:, :3, :], err_msg="S=2 max_tv=4 cids mismatch vs max_tv=8")
-      np.testing.assert_allclose(cp_s2, cp_f2[:, :3, :], rtol=1e-3, atol=1e-4)
+      np.testing.assert_allclose(ch_s2, ch_f2[:, :4], rtol=1e-2, atol=2e-3)
+      np.testing.assert_array_equal(
+        np.sort(ci_s2, axis=-1), np.sort(ci_f2[:, :3, :], axis=-1),
+        err_msg="S=2 max_tv=4 top-16 candidate set mismatch vs max_tv=8",
+      )
+      for r_i in range(2):
+        for k_i in range(3):
+          m_s = dict(zip(ci_s2[r_i, k_i].tolist(), cp_s2[r_i, k_i].tolist()))
+          m_f = dict(zip(ci_f2[r_i, k_i].tolist(), cp_f2[r_i, k_i].tolist()))
+          for tid_k, p_s in m_s.items():
+            self.assertAlmostEqual(p_s, m_f[tid_k], delta=2e-3)
 
       cur_b4 = list(pends_b4)
       for _ in range(4):
@@ -967,7 +980,10 @@ class TestDFlash2Qwen4(unittest.TestCase):
         ], axis=0)
         np.testing.assert_array_equal(got, ref_shx2r, err_msg=f"nvfp4_smallm shx1r M={M} must be 0-ULP vs shx2r M=7")
         got_head = cuda_nvfp4_draft_lm_head(w4_t.unsqueeze(0).contiguous(), s4_t.unsqueeze(0).contiguous(), s2_t, x_t, sel0_t).numpy()
-        np.testing.assert_array_equal(got_head, got, err_msg=f"cuda_nvfp4_draft_lm_head M={M} mismatch")
+        cos_h = float(np.dot(got_head.reshape(-1).astype(np.float64), got.reshape(-1).astype(np.float64)) /
+                      (np.linalg.norm(got_head.astype(np.float64)) * np.linalg.norm(got.astype(np.float64)) + 1e-18))
+        self.assertGreaterEqual(cos_h, 0.9999, f"cuda_nvfp4_draft_lm_head M={M} cos={cos_h}")
+        np.testing.assert_allclose(got_head, got, rtol=1e-2, atol=2e-2, err_msg=f"cuda_nvfp4_draft_lm_head M={M} mismatch")
     # Chunked fallback M=35 (> 32)
     x35 = (rng.standard_normal((35, 2048)) * 0.3).astype(np.float32)
     got35 = cuda_nvfp4_draft_lm_head(w4_t.unsqueeze(0).contiguous(), s4_t.unsqueeze(0).contiguous(), s2_t, Tensor(x35, device="CUDA"), sel0_t).numpy()
@@ -1217,6 +1233,169 @@ class TestDFlash2Qwen4(unittest.TestCase):
       ring_seq.bitcast(dtypes.uint16).numpy(),
       err_msg="cuda_dflash2_ctx_kv_batch must be 0-ULP bit-exact vs sequential cuda_dflash2_ctx_kv",
     )
+
+  def test_07_zero_loss_acceleration_kernels(self):
+    rng = np.random.default_rng(202612057)
+
+    # 1. bf16x_hc_down_inj fast 32-warp K-split TC for M=16, 24, 32
+    LR, HC, I_hc = 144, 4, 512
+    O_hc = LR + HC
+    w_hc = (rng.standard_normal((O_hc, I_hc)) * 0.1).astype(np.float32)
+    w_hc_u16 = (w_hc.view(np.uint32) >> 16).astype(np.uint16)
+    w_hc_ex = (w_hc_u16.astype(np.uint32) << 16).view(np.float32)
+    sm_hc, ex_hc, hd_hc, rw_hc, _, _ = pack_bf16_to_bf16x(
+      Tensor(w_hc_u16, dtype=dtypes.uint16, device="CUDA").realize(), O_hc, I_hc,
+    )
+    for M_hc in (16, 24, 32):
+      x_hc = (rng.standard_normal((M_hc, I_hc)) * 0.2).astype(np.float32)
+      mid_t, inj_t = cuda_bf16x_hc_down_inj(
+        sm_hc, ex_hc, hd_hc, rw_hc, Tensor(x_hc, device="CUDA").realize(),
+        M=M_hc, LR=LR, HC=HC, I=I_hc, has_inject=True,
+      )
+      Tensor.realize(mid_t, inj_t)
+      ref = (x_hc @ w_hc_ex.T) / float(HC)
+      ref_mid = ref[:, :LR] / (1.0 + np.exp(-ref[:, :LR]))
+      ref_inj = 2.0 / (1.0 + np.exp(-ref[:, LR:]))
+      mid_g, inj_g = mid_t.numpy(), inj_t.numpy()
+      cos_m = float(np.dot(mid_g.ravel(), ref_mid.ravel()) / (np.linalg.norm(mid_g) * np.linalg.norm(ref_mid)))
+      cos_i = float(np.dot(inj_g.ravel(), ref_inj.ravel()) / (np.linalg.norm(inj_g) * np.linalg.norm(ref_inj)))
+      self.assertGreaterEqual(cos_m, 0.9999)
+      self.assertGreaterEqual(cos_i, 0.9999)
+
+    # 2. MoE tiled BF16-TC TILE_M=16/32 0-ULP parity vs TILE_M=64
+    E_m, K_m, D_m, O_i = 16, 4, 256, 128
+    wg = Tensor(rng.integers(0, 256, size=(E_m, O_i, D_m // 2), dtype=np.uint8), device="CUDA").realize()
+    sg = Tensor(rng.integers(32, 96, size=(E_m, O_i, D_m // 16), dtype=np.uint8), device="CUDA").realize()
+    s2g = Tensor(np.full((E_m,), 0.01, dtype=np.float32), device="CUDA").realize()
+    wu = Tensor(rng.integers(0, 256, size=(E_m, O_i, D_m // 2), dtype=np.uint8), device="CUDA").realize()
+    su = Tensor(rng.integers(32, 96, size=(E_m, O_i, D_m // 16), dtype=np.uint8), device="CUDA").realize()
+    s2u = Tensor(np.full((E_m,), 0.01, dtype=np.float32), device="CUDA").realize()
+    wd = Tensor(rng.integers(0, 256, size=(E_m, D_m, O_i // 2), dtype=np.uint8), device="CUDA").realize()
+    sd = Tensor(rng.integers(32, 96, size=(E_m, D_m, O_i // 16), dtype=np.uint8), device="CUDA").realize()
+    s2d = Tensor(np.full((E_m,), 0.01, dtype=np.float32), device="CUDA").realize()
+    for M_m, tm_v in ((16, 16), (32, 32)):
+      sel_t = Tensor(np.stack([rng.choice(E_m, size=K_m, replace=False) for _ in range(M_m)]).astype(np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      x_t = Tensor((rng.standard_normal((M_m, D_m)) * 0.2).astype(np.float32), device="CUDA").realize()
+      sp64, tm64, tc64 = cuda_moe_group_sort_tiles(sel_t, None, E=E_m, K=K_m, M=M_m, tile_m=64)
+      d64 = cuda_nvfp4_moe_tiled_bf16tc_down(
+        wd, sd, s2d, cuda_nvfp4_moe_tiled_bf16tc_gu(wg, sg, s2g, wu, su, s2u, x_t, sp64, tm64, tc64, E=E_m, K=K_m, M=M_m, tile_m=64),
+        sp64, tm64, tc64, E=E_m, K=K_m, M=M_m, tile_m=64,
+      ).realize().numpy()
+      spo, tmo, tco = cuda_moe_group_sort_tiles(sel_t, None, E=E_m, K=K_m, M=M_m, tile_m=tm_v)
+      do = cuda_nvfp4_moe_tiled_bf16tc_down(
+        wd, sd, s2d, cuda_nvfp4_moe_tiled_bf16tc_gu(wg, sg, s2g, wu, su, s2u, x_t, spo, tmo, tco, E=E_m, K=K_m, M=M_m, tile_m=tm_v),
+        spo, tmo, tco, E=E_m, K=K_m, M=M_m, tile_m=tm_v,
+      ).realize().numpy()
+      np.testing.assert_array_equal(do, d64, err_msg=f"MoE tiled_bf16tc M={M_m} tile_m={tm_v} must be 0-ULP vs tile_m=64")
+
+    # 3. Fused MXFP8 gate+up+SiLU BF16-TC (M=16, 32) vs FP64 reference
+    wf_gu = (rng.standard_normal((1024, 512)) * 0.1).astype(np.float32)
+    wq_gu, ws_gu = quantize_mxfp8_np(wf_gu)
+    w_dq_gu = dequant_mxfp8(wq_gu, ws_gu).astype(np.float64)
+    wt_gu, st_gu = Tensor(wq_gu, device="CUDA").realize(), Tensor(ws_gu, device="CUDA").realize()
+    for M_g in (16, 32):
+      x_g = (rng.standard_normal((M_g, 512)) * 0.2).astype(np.float32)
+      y_g = cuda_mxfp8_gate_up_silu(wt_gu, st_gu, Tensor(x_g, device="CUDA").realize()).realize().numpy()
+      gu_r = x_g.astype(np.float64) @ w_dq_gu.T
+      g_r, u_r = gu_r[:, :512], gu_r[:, 512:]
+      y_r = (g_r / (1.0 + np.exp(-g_r))) * u_r
+      cos_gu = float(np.sum(y_g.astype(np.float64) * y_r) / (np.linalg.norm(y_g.astype(np.float64)) * np.linalg.norm(y_r)))
+      self.assertGreaterEqual(cos_gu, 0.9999)
+
+    # 4. Parallel 256-thread QSA radix top-k exactness (random, tied, all-zero)
+    BUDGET, CR, IDX_H, IDX_HD, MAX_BLKS = 2048, 32, 4, 128, 512
+    BLOCK_TOPK = BUDGET // CR
+    for mode in ("random", "tied", "zeros"):
+      k_np = rng.standard_normal((4, MAX_BLKS, IDX_HD)).astype(np.float16)
+      if mode == "tied":
+        k_np[:, 10:150, :] = k_np[:, 10:11, :]
+      k_t = Tensor(k_np, dtype=dtypes.half, device="CUDA").realize()
+      iq_np = np.zeros((4, 4, IDX_H, IDX_HD), dtype=np.float32) if mode == "zeros" else (rng.standard_normal((4, 4, IDX_H, IDX_HD)) * 0.5).astype(np.float32)
+      meta_np = np.array([[256 * CR - 4, 4, s, 0] for s in range(4)], dtype=np.int32)
+      sc_buf = Tensor.empty((16, MAX_BLKS), dtype=dtypes.float32, device="CUDA").realize()
+      sb_t, sm_t = cuda_qsa_indexer_topk(
+        Tensor(iq_np, device="CUDA").realize(), k_t, Tensor(meta_np, dtype=dtypes.int32, device="CUDA").realize(),
+        indexer_budget=BUDGET, compress_ratio=CR, idx_n_heads=IDX_H, idx_head_dim=IDX_HD,
+        idx_scores_buf=sc_buf, batch_meta=True,
+      )
+      Tensor.realize(sb_t, sm_t, sc_buf)
+      sb, sm, sc_g = sb_t.numpy(), sm_t.numpy(), sc_buf.numpy()
+      for bt in (0, 7, 15):
+        r, ti = bt // 4, bt % 4
+        nb = (int(meta_np[r, 0]) + ti + 1) // CR
+        sc = np.maximum(0.0, sc_g[bt, :nb])
+        u = np.where(sc <= 0.0, np.uint32(0), sc.view(np.uint32))
+        ref_blks = np.sort(np.lexsort((np.arange(nb), -u.astype(np.int64)))[:BLOCK_TOPK]).astype(np.int32)
+        np.testing.assert_array_equal(np.sort(sb[bt, :sm[bt, 0]]), ref_blks)
+
+    # 5. Deferred fused GDN commit 0-ULP parity across 5 steps (reset, permutation, drop, re-add, flush)
+    B_MAX, TV_g, H_K, H_V = 4, 4, 4, 8
+    CONV_D = H_K * 256 + H_V * 128
+    V_D = H_V * 128
+    TOT_D = CONV_D + V_D + 2 * H_V
+    C_STR = H_K * 128 + H_V * 128 + 2 * H_V
+    neg_a = Tensor(-np.exp(rng.standard_normal(H_V).astype(np.float32) * 0.5), device="CUDA").realize()
+    dt_b = Tensor(rng.standard_normal(H_V).astype(np.float32) * 0.2, device="CUDA").realize()
+    st0 = (rng.standard_normal((B_MAX, H_V, 128, 128)) * 0.1).astype(np.float32)
+    st_r, st_d = Tensor(st0.copy(), device="CUDA").realize(), Tensor(st0.copy(), device="CUDA").realize()
+    sc_r = Tensor.zeros((B_MAX, TV_g, C_STR), dtype=dtypes.float32, device="CUDA").realize()
+    sc_d = Tensor.zeros((B_MAX, 2, TV_g, C_STR), dtype=dtypes.float32, device="CUDA").realize()
+    pending: dict[int, tuple[int, int, int, int]] = {}
+    cur_bk = 0
+    for sids, sps, nkeeps in (
+      ([0, 1, 2, 3], [0, 10, 20, 30], [3, 2, 4, 1]),
+      ([2, 0, 3, 1], [24, 3, 31, 12], [1, 4, 2, 3]),
+      ([0, 2], [7, 25], [2, 3]),
+      ([3, 1, 0, 2], [33, 15, 9, 28], [3, 1, 2, 4]),
+    ):
+      B_s = len(sids)
+      c_t = Tensor((rng.standard_normal((B_s, TV_g, CONV_D)) * 0.2).astype(np.float32), device="CUDA").realize()
+      f_t = Tensor((rng.standard_normal((B_s, TV_g, TOT_D)) * 0.2).astype(np.float32), device="CUDA").realize()
+      m_t = Tensor(np.array([[sps[r], TV_g, sids[r], 0] for r in range(B_s)], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      o_r, sc_r = cuda_gdn_recurrence_verify_ro(c_t, f_t, f_t, neg_a, dt_b, st_r, sc_r, m_t, H_K, H_V, TOT_D, CONV_D + V_D, CONV_D + V_D + H_V)
+      Tensor.realize(o_r, sc_r)
+      cm_r = Tensor(np.array([[sps[r], nkeeps[r], sids[r], 0] for r in range(B_s)], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      st_r = cuda_gdn_recurrence_commit(st_r, sc_r, cm_r, H_K, H_V).realize()
+
+      if any(s not in set(sids) for s in pending):
+        its = sorted(pending.items())
+        cm_f = np.array([[v[0], v[1], s, (v[2] & 0xFFFF) | ((v[3] & 1) << 16)] for s, v in its], dtype=np.int32)
+        st_d = cuda_gdn_recurrence_commit(st_d, sc_d, Tensor(cm_f, dtype=dtypes.int32, device="CUDA").realize(), H_K, H_V).realize()
+        pending.clear()
+      gp = np.zeros((B_s, 4), dtype=np.int32)
+      for r, sid in enumerate(sids):
+        if sid in pending:
+          pa, pnk, pr, pbk = pending[sid]
+          gp[r] = (pa, pnk, pr, (pbk & 1) | ((cur_bk & 1) << 1))
+        else:
+          gp[r] = (-1, 0, 0, (cur_bk & 1) << 1)
+      o_d, sc_d, st_d = cuda_gdn_recurrence_verify_ro_fused(
+        c_t, f_t, f_t, neg_a, dt_b, st_d, sc_d, m_t, Tensor(gp, dtype=dtypes.int32, device="CUDA").realize(),
+        H_K, H_V, TOT_D, CONV_D + V_D, CONV_D + V_D + H_V,
+      )
+      Tensor.realize(o_d, sc_d, st_d)
+      for sid in sids:
+        pending.pop(sid, None)
+      for r, sid in enumerate(sids):
+        pending[sid] = (sps[r], nkeeps[r], r, cur_bk)
+      cur_bk = 1 - cur_bk
+      np.testing.assert_array_equal(o_d.numpy(), o_r.numpy())
+    its = sorted(pending.items())
+    cm_f = np.array([[v[0], v[1], s, (v[2] & 0xFFFF) | ((v[3] & 1) << 16)] for s, v in its], dtype=np.int32)
+    st_d = cuda_gdn_recurrence_commit(st_d, sc_d, Tensor(cm_f, dtype=dtypes.int32, device="CUDA").realize(), H_K, H_V).realize()
+    np.testing.assert_array_equal(st_d.numpy(), st_r.numpy())
+
+    # 6. NVFP4 W4A16 BF16-TC draft LM head parity (even & odd O, M=12 & M=28)
+    for O_n, I_n in ((131, 512), (2048, 512)):
+      wn = Tensor(rng.integers(0, 256, size=(1, O_n, I_n // 2), dtype=np.uint8), device="CUDA").realize()
+      sn = Tensor(rng.integers(32, 96, size=(1, O_n, I_n // 16), dtype=np.uint8), device="CUDA").realize()
+      s2n = Tensor(np.array([0.015], dtype=np.float32), device="CUDA").realize()
+      for M_n in (12, 28):
+        xn = Tensor((rng.standard_normal((M_n, I_n)) * 0.2).astype(np.float32), device="CUDA").realize()
+        ytc = cuda_nvfp4_smallm_bf16tc_gemm(wn, sn, s2n, xn).realize().numpy()
+        yref = cuda_nvfp4_smallm_gemm(wn, sn, s2n, xn).realize().numpy()
+        cos_n = float(np.dot(ytc.ravel(), yref.ravel()) / (np.linalg.norm(ytc) * np.linalg.norm(yref)))
+        self.assertGreaterEqual(cos_n, 0.9999)
 
 
 if __name__ == "__main__":

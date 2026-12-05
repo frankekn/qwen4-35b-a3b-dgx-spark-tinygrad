@@ -1432,6 +1432,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     self.stream = None
     self.cand_toks_buf = None
     self.verify_meta_buf = None
+    self.gdn_prev_meta_buf = None
     self.mid_hx_buf = None
     self.ple_raw_buf = None
     self.v_taps_bf16_buf = None
@@ -1440,12 +1441,14 @@ class Qwen4DFlash2VerifyGraphRunner:
     self.v_logits_buf = None
     self._h_cand = None
     self._h_vmeta = None
+    self._h_gpmeta = None
     self._h_ple = None
     self._h_vtopv = None
     self._h_vtopi = None
     self._h_vlogits = None
     self._p_cand = None
     self._p_vmeta = None
+    self._p_gpmeta = None
     self._p_ple = None
     self._p_vtopv = None
     self._p_vtopi = None
@@ -1466,6 +1469,7 @@ class Qwen4DFlash2VerifyGraphRunner:
       ple_rows = self.bt * max(self.num_ple_heads, 1)
       self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
       self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+      self.gdn_prev_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
       self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
       self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
       self.v_taps_bf16_buf = Tensor.zeros((self.batch_size, self.t_v, self.num_taps, self.hidden_size), dtype=dtypes.bfloat16, device=device).realize()
@@ -1475,6 +1479,7 @@ class Qwen4DFlash2VerifyGraphRunner:
 
       self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
       self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+      self._h_gpmeta, self._p_gpmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
       self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
       self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
       self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
@@ -1496,6 +1501,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     seq_positions: list[int],
     prev_slots: list[int],
     ple_lookup_fn,
+    gdn_prev_meta: np.ndarray | None = None,
   ) -> tuple[np.ndarray, np.ndarray, Tensor, dict[str, float]]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -1512,14 +1518,21 @@ class Qwen4DFlash2VerifyGraphRunner:
         self._h_vmeta[r, :] = (-1, 0, int(slot_ids[r]), 0)
       else:
         self._h_vmeta[r, :] = (pos_r, self.t_v, int(slot_ids[r]), int(prev_slots[r]))
+    if gdn_prev_meta is not None:
+      assert gdn_prev_meta.shape == (B, 4)
+      self._h_gpmeta[:] = gdn_prev_meta.astype(np.int32, copy=False)
+    else:
+      self._h_gpmeta[:, 0] = -1
+      self._h_gpmeta[:, 1:] = 0
 
     t0 = time.perf_counter()
     check(cuda.cuMemcpyHtoDAsync_v2(self.cand_toks_buf.uop.buffer._buf, self._h_cand.ctypes.data, self._h_cand.nbytes, self.stream))
     check(cuda.cuMemcpyHtoDAsync_v2(self.verify_meta_buf.uop.buffer._buf, self._h_vmeta.ctypes.data, self._h_vmeta.nbytes, self.stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(self.gdn_prev_meta_buf.uop.buffer._buf, self._h_gpmeta.ctypes.data, self._h_gpmeta.nbytes, self.stream))
 
-    vpre_args = (self.cand_toks_buf, self.verify_meta_buf, self.mid_hx_buf)
+    vpre_args = (self.cand_toks_buf, self.verify_meta_buf, self.gdn_prev_meta_buf, self.mid_hx_buf)
     vpost_args = (
-      self.mid_hx_buf, self.ple_raw_buf, self.verify_meta_buf,
+      self.mid_hx_buf, self.ple_raw_buf, self.verify_meta_buf, self.gdn_prev_meta_buf,
       self.v_taps_bf16_buf, self.v_topv_buf, self.v_topi_buf, self.v_logits_buf,
     )
 
@@ -1604,11 +1617,12 @@ class Qwen4DFlash2VerifyGraphRunner:
       self._captured_jits.clear()
     self._h_cand = None
     self._h_vmeta = None
+    self._h_gpmeta = None
     self._h_ple = None
     self._h_vtopv = None
     self._h_vtopi = None
     self._h_vlogits = None
-    for p_attr in ("_p_cand", "_p_vmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits"):
+    for p_attr in ("_p_cand", "_p_vmeta", "_p_gpmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits"):
       _free_pinned_ptr(dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
 

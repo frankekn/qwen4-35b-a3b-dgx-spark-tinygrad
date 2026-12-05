@@ -1028,6 +1028,8 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   constexpr int HAS_INJ = {has_inj};
   constexpr int KT = {KT};
   constexpr int WARPS = {warps};
+  constexpr int MT = (M > 16) ? 2 : 1;
+  constexpr int SM_ROWS = (M < 16) ? M : 16;
   constexpr float INV_HC = 1.0f / float(HC);
 
   int n8 = blockIdx.x;
@@ -1045,7 +1047,9 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     v = bf16x_ldg(h, raw_buf + r_idx * 32ULL + lane, sm_buf + ti * 32ULL + lane, exp_buf + ti * 32ULL + lane);
   }};
 
-  float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float acc[MT][4];
+  #pragma unroll
+  for (int mt = 0; mt < MT; ++mt) acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
   uint4 cur_v, nxt_v;
   unsigned int cur_h = 0u, nxt_h = 0u;
   if (warp < KT) load_t(warp, cur_v, cur_h);
@@ -1056,46 +1060,71 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     uint4 bw = ((int)cur_h < 0) ? cur_v : bf16x_dec(cur_v.x, cur_v.y, cur_v.z, cur_h);
     #pragma unroll
     for (int s = 0; s < 2; ++s) {{
-      unsigned int a0 = 0u, a2 = 0u;
-      if (gq < M) {{
-        unsigned long long kb = (unsigned long long)gq * I + kt * 32 + s * 16;
-        float2 x0 = *reinterpret_cast<const float2*>(x + kb + lt * 2);
-        float2 x2 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);
-        __nv_bfloat162 b0 = __floats2bfloat162_rn(x0.x, x0.y);
-        __nv_bfloat162 b2 = __floats2bfloat162_rn(x2.x, x2.y);
-        a0 = *reinterpret_cast<unsigned int*>(&b0);
-        a2 = *reinterpret_cast<unsigned int*>(&b2);
-      }}
       unsigned int b0 = (s == 0) ? bw.x : bw.z;
       unsigned int b1 = (s == 0) ? bw.y : bw.w;
-      tc_mma_m16n8k16(acc, a0, 0u, a2, 0u, b0, b1);
+      #pragma unroll
+      for (int mt = 0; mt < MT; ++mt) {{
+        unsigned int a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+        int r0 = mt * 16 + gq;
+        int r1 = r0 + 8;
+        if (M > mt * 16 && r0 < M) {{
+          unsigned long long kb = (unsigned long long)r0 * I + kt * 32 + s * 16;
+          float2 x0 = *reinterpret_cast<const float2*>(x + kb + lt * 2);
+          float2 x2 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);
+          __nv_bfloat162 bf0 = __floats2bfloat162_rn(x0.x, x0.y);
+          __nv_bfloat162 bf2 = __floats2bfloat162_rn(x2.x, x2.y);
+          a0 = *reinterpret_cast<unsigned int*>(&bf0);
+          a2 = *reinterpret_cast<unsigned int*>(&bf2);
+        }}
+        if (M > mt * 16 + 8 && r1 < M) {{
+          unsigned long long kb1 = (unsigned long long)r1 * I + kt * 32 + s * 16;
+          float2 x1 = *reinterpret_cast<const float2*>(x + kb1 + lt * 2);
+          float2 x3 = *reinterpret_cast<const float2*>(x + kb1 + 8 + lt * 2);
+          __nv_bfloat162 bf1 = __floats2bfloat162_rn(x1.x, x1.y);
+          __nv_bfloat162 bf3 = __floats2bfloat162_rn(x3.x, x3.y);
+          a1 = *reinterpret_cast<unsigned int*>(&bf1);
+          a3 = *reinterpret_cast<unsigned int*>(&bf3);
+        }}
+        tc_mma_m16n8k16(acc[mt], a0, a1, a2, a3, b0, b1);
+      }}
     }}
     cur_v = nxt_v;
     cur_h = nxt_h;
   }}
 
-  __shared__ float sh_red[WARPS][M][8];
-  if (gq < M) {{
-    sh_red[warp][gq][2 * lt] = acc[0];
-    sh_red[warp][gq][2 * lt + 1] = acc[1];
-  }}
-  __syncthreads();
+  __shared__ float sh_red[WARPS][SM_ROWS][8];
+  #pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {{
+    int rows_mt = M - mt * 16;
+    if (rows_mt > 16) rows_mt = 16;
+    if (gq < rows_mt) {{
+      sh_red[warp][gq][2 * lt] = acc[mt][0];
+      sh_red[warp][gq][2 * lt + 1] = acc[mt][1];
+    }}
+    if (M > mt * 16 + 8 && gq + 8 < rows_mt) {{
+      sh_red[warp][gq + 8][2 * lt] = acc[mt][2];
+      sh_red[warp][gq + 8][2 * lt + 1] = acc[mt][3];
+    }}
+    __syncthreads();
 
-  if (tid < M * 8) {{
-    int m = tid >> 3;
-    int col_in = tid & 7;
-    float s = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < WARPS; ++w) s += sh_red[w][m][col_in];
-    int c = n8 * 8 + col_in;
-    if (c < O) {{
-      float sv = s * INV_HC;
-      if (c < LR) {{
-        mix_mid[(unsigned long long)m * LR + c] = sv / (1.0f + expf(-sv));
-      }} else if (HAS_INJ && c < LR + HC) {{
-        {inj_store}
+    if (tid < rows_mt * 8) {{
+      int m_loc = tid >> 3;
+      int col_in = tid & 7;
+      int m = mt * 16 + m_loc;
+      float s = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < WARPS; ++w) s += sh_red[w][m_loc][col_in];
+      int c = n8 * 8 + col_in;
+      if (c < O) {{
+        float sv = s * INV_HC;
+        if (c < LR) {{
+          mix_mid[(unsigned long long)m * LR + c] = sv / (1.0f + expf(-sv));
+        }} else if (HAS_INJ && c < LR + HC) {{
+          {inj_store}
+        }}
       }}
     }}
+    if (mt + 1 < MT) __syncthreads();
   }}
 }}
 """
@@ -1470,7 +1499,7 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
   O = LR + (HC if has_inject else 0)
   KT = I // 32
   N8 = ceildiv(O, 8)
-  if M <= 8 and not has_pb and not x_is_bf16:
+  if M <= 32 and not has_pb and not x_is_bf16:
     warps = min(32, max(4, KT))
     threads = warps * 32
     name = f"q38_bf16x_hc_di_sm{M}_{O}_{LR}_{HC}_{I}_w{warps}_{int(has_inject)}"
@@ -1555,7 +1584,7 @@ def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw
   O = LR + (HC if has_inject else 0)
   N8 = ceildiv(O, 8)
   has_pb = pos_buf is not None
-  use_m1_fast = (M <= 8 and not has_pb and not x_is_bf16)
+  use_m1_fast = (M <= 32 and not has_pb and not x_is_bf16)
   name, src, MT, threads, n8_per_cta = build_bf16x_hc_down_inj_src(M, LR, HC, I, has_inject, has_pb, x_is_bf16=x_is_bf16)
   lib = _compile_cuda(dev, name, src)
 

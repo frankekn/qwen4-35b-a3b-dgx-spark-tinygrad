@@ -19,11 +19,18 @@ import gc
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Callable
 
 import numpy as np
 from tinygrad import Device, Tensor, TinyJit, dtypes
+try:
+  from tinygrad.runtime.autogen import cuda as _cuda
+  from tinygrad.runtime.ops_cuda import check as _cuda_check
+except Exception:
+  _cuda = None
+  _cuda_check = None
 
 from bf16x_qwen4 import (
   cuda_bf16x_hc_down_inj,
@@ -98,6 +105,8 @@ from cuda_runtime import (
   _alloc_pinned_np,
   _free_pinned_ptr,
   _supports_hw_fp4,
+  _supports_sm12x_block_scaled_mma,
+  validate_cuda_runtime_env,
 )
 from dflash2_qwen4 import DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids
@@ -317,6 +326,7 @@ class PrefixCheckpointCache:
   def __init__(self, max_checkpoints: int = 16, max_bytes: int = 4 * 1024**3):
     self.max_checkpoints = max(0, int(max_checkpoints))
     self.max_bytes = max(0, int(max_bytes))
+    self._lock = threading.Lock()
     self._store: OrderedDict[tuple[int, ...], PrefixCheckpoint] = OrderedDict()
     self.total_bytes = 0
     self.hits = 0
@@ -327,20 +337,34 @@ class PrefixCheckpointCache:
     return self.max_checkpoints > 0 and self.max_bytes > 0
 
   def __len__(self) -> int:
-    return len(self._store)
+    with self._lock:
+      return len(self._store)
+
+  def stats(self) -> dict[str, object]:
+    with self._lock:
+      return {
+        "enabled": self.enabled,
+        "entries": len(self._store),
+        "max_entries": self.max_checkpoints,
+        "used_mb": round(self.total_bytes / (1024**2), 1),
+        "max_mb": round(self.max_bytes / (1024**2), 1),
+        "hits": self.hits,
+        "misses": self.misses,
+      }
 
   def put(self, ckpt: PrefixCheckpoint) -> None:
     if not self.enabled or ckpt.nbytes > self.max_bytes:
       return
     key = ckpt.tokens
-    old = self._store.pop(key, None)
-    if old is not None:
-      self.total_bytes -= old.nbytes
-    while self._store and (len(self._store) >= self.max_checkpoints or self.total_bytes + ckpt.nbytes > self.max_bytes):
-      _, evicted = self._store.popitem(last=False)
-      self.total_bytes -= evicted.nbytes
-    self._store[key] = ckpt
-    self.total_bytes += ckpt.nbytes
+    with self._lock:
+      old = self._store.pop(key, None)
+      if old is not None:
+        self.total_bytes -= old.nbytes
+      while self._store and (len(self._store) >= self.max_checkpoints or self.total_bytes + ckpt.nbytes > self.max_bytes):
+        _, evicted = self._store.popitem(last=False)
+        self.total_bytes -= evicted.nbytes
+      self._store[key] = ckpt
+      self.total_bytes += ckpt.nbytes
 
   def match(
     self,
@@ -351,33 +375,35 @@ class PrefixCheckpointCache:
     allow_exact: bool = True,
   ) -> PrefixCheckpoint | None:
     """Find the longest cached checkpoint that is a prefix of prompt_ids."""
-    if not self._store or len(prompt_ids) < min_prefix:
+    with self._lock:
+      if not self._store or len(prompt_ids) < min_prefix:
+        self.misses += 1
+        return None
+      best: PrefixCheckpoint | None = None
+      best_len = min_prefix - 1
+      pt = tuple(prompt_ids)
+      n_p = len(pt)
+      for key, ckpt in self._store.items():
+        if require_mtp and not ckpt.has_mtp:
+          continue
+        if require_dflash2 and not ckpt.has_dflash2:
+          continue
+        lk = len(key)
+        max_ok = n_p if (allow_exact and ckpt.last_hyper_x is not None) else (n_p - 1)
+        if lk > best_len and lk <= max_ok and pt[:lk] == key:
+          best = ckpt
+          best_len = lk
+      if best is not None:
+        self._store.move_to_end(best.tokens)
+        self.hits += 1
+        return best
       self.misses += 1
       return None
-    best: PrefixCheckpoint | None = None
-    best_len = min_prefix - 1
-    pt = tuple(prompt_ids)
-    n_p = len(pt)
-    for key, ckpt in self._store.items():
-      if require_mtp and not ckpt.has_mtp:
-        continue
-      if require_dflash2 and not ckpt.has_dflash2:
-        continue
-      lk = len(key)
-      max_ok = n_p if (allow_exact and ckpt.last_hyper_x is not None) else (n_p - 1)
-      if lk > best_len and lk <= max_ok and pt[:lk] == key:
-        best = ckpt
-        best_len = lk
-    if best is not None:
-      self._store.move_to_end(best.tokens)
-      self.hits += 1
-      return best
-    self.misses += 1
-    return None
 
   def clear(self) -> None:
-    self._store.clear()
-    self.total_bytes = 0
+    with self._lock:
+      self._store.clear()
+      self.total_bytes = 0
 
 
 @dataclass
@@ -652,6 +678,8 @@ class Qwen4TinygradModel:
   ):
     self.cfg = cfg
     self.device = device
+    if isinstance(self.device, str) and self.device.split(":")[0].upper() == "CUDA":
+      validate_cuda_runtime_env(self.device)
     self.use_cuda_graph = bool(use_cuda_graph)
     self.prefill_chunk_size = min(int(prefill_chunk_size), int(cfg.max_context))
     self.embed_tokens_u16 = embed_tokens_bf16
@@ -714,6 +742,7 @@ class Qwen4TinygradModel:
     self._last_ple_wall_s: float = 0.0
     self._last_post_ple_s: float = 0.0
     self._last_hyper_x: np.ndarray | None = None
+    self._ckpt_pin_cap: int = 32 * 1024 * 1024
     self._ckpt_pin_default_bytes: int = 32 * 1024 * 1024
     self._ckpt_pin_u8: np.ndarray | None = None
     self._ckpt_pin_ptr: ctypes.c_void_p | None = None
@@ -769,7 +798,25 @@ class Qwen4TinygradModel:
       self._pack_layer(self.mtp.layer)
       self.mtp.final_hc = _pack_hc_weights(self.mtp.final_hc, cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank)
 
+  def _sync_cuda_safe(self) -> None:
+    """Synchronize the CUDA stream safely before destroying graphs, runners, or pinned memory."""
+    device = getattr(self, "device", None)
+    if device is None:
+      return
+    try:
+      dev_obj = Device[device]
+      ctx = getattr(dev_obj, "context", None)
+      streams = getattr(dev_obj, "streams", None)
+      if _cuda is not None and ctx is not None and streams:
+        _cuda.cuCtxSetCurrent(ctx)
+        _cuda.cuStreamSynchronize(streams[0])
+      else:
+        dev_obj.synchronize()
+    except Exception:
+      pass
+
   def _init_caches(self, batch_size: int) -> None:
+    self._sync_cuda_safe()
     if self._decode_runner is not None:
       self._decode_runner.close()
       self._decode_runner = None
@@ -946,55 +993,75 @@ class Qwen4TinygradModel:
     self.sync_state_slot_to_base(0)
 
   def close(self) -> None:
-    if self._decode_runner is not None:
+    self._sync_cuda_safe()
+    if getattr(self, "_decode_runner", None) is not None:
       self._decode_runner.close()
       self._decode_runner = None
-    if self._prefill_runner is not None:
+    if getattr(self, "_prefill_runner", None) is not None:
       self._prefill_runner.close()
       self._prefill_runner = None
-    for r_entry in self._compact_decode_runners.values():
-      r_entry[0].close()
-    self._compact_decode_runners.clear()
-    for m_entry in self._batch_mtp_runners.values():
-      m_entry[0].close()
-    self._batch_mtp_runners.clear()
-    for d_entry in self._dflash2_verify_runners.values():
-      d_entry[0].close()
-    self._dflash2_verify_runners.clear()
-    dev_obj_c = Device[self.device]
-    for c_entry in self._gdn_commit_graphs.values():
-      c_entry[0].close()
-      _free_pinned_ptr(dev_obj_c, c_entry[3])
-    self._gdn_commit_graphs.clear()
-    self._gdn_step_caches.clear()
-    if self.dflash2 is not None:
+    compact_runners = getattr(self, "_compact_decode_runners", None)
+    if compact_runners is not None:
+      for r_entry in compact_runners.values():
+        r_entry[0].close()
+      compact_runners.clear()
+    mtp_runners = getattr(self, "_batch_mtp_runners", None)
+    if mtp_runners is not None:
+      for m_entry in mtp_runners.values():
+        m_entry[0].close()
+      mtp_runners.clear()
+    df2_runners = getattr(self, "_dflash2_verify_runners", None)
+    if df2_runners is not None:
+      for d_entry in df2_runners.values():
+        d_entry[0].close()
+      df2_runners.clear()
+    commit_graphs = getattr(self, "_gdn_commit_graphs", None)
+    if commit_graphs:
+      dev_obj_c = Device[self.device]
+      for c_entry in commit_graphs.values():
+        c_entry[0].close()
+        _free_pinned_ptr(dev_obj_c, c_entry[3])
+      commit_graphs.clear()
+    step_caches = getattr(self, "_gdn_step_caches", None)
+    if step_caches is not None:
+      step_caches.clear()
+    if getattr(self, "dflash2", None) is not None:
       self.dflash2.close()
       self.dflash2 = None
-    if self.ple_storage is not None:
+    if getattr(self, "ple_storage", None) is not None:
       self.ple_storage.close()
       self.ple_storage = None
-    if self._ckpt_pin_ptr is not None:
+    if getattr(self, "_ckpt_pin_ptr", None) is not None:
       _free_pinned_ptr(Device[self.device], self._ckpt_pin_ptr)
       self._ckpt_pin_ptr = None
       self._ckpt_pin_u8 = None
-    self.gdn_conv_states.clear()
-    self.gdn_rec_states.clear()
-    self.ple_conv_states.clear()
-    self.kv_k_caches.clear()
-    self.kv_v_caches.clear()
-    self.idx_k_rings.clear()
-    self.idx_k_blk_caches.clear()
+    for attr in (
+      "gdn_conv_states", "gdn_rec_states", "ple_conv_states",
+      "kv_k_caches", "kv_v_caches", "idx_k_rings", "idx_k_blk_caches",
+    ):
+      cache_dict = getattr(self, attr, None)
+      if cache_dict is not None:
+        cache_dict.clear()
     gc.collect()
     try:
-      dev_obj = Device[self.device]
-      dev_obj.synchronize()
-      if hasattr(dev_obj.allocator, "free_cache"):
-        dev_obj.allocator.free_cache()
+      device = getattr(self, "device", None)
+      if device is not None:
+        dev_obj = Device[device]
+        dev_obj.synchronize()
+        if hasattr(dev_obj.allocator, "free_cache"):
+          dev_obj.allocator.free_cache()
+    except Exception:
+      pass
+
+  def __del__(self) -> None:
+    try:
+      self.close()
     except Exception:
       pass
 
   def attach_dflash2(self, dflash_dir: str | Path, weight_fmt: str = "mxfp8") -> DFlash2Qwen4Drafter:
     """Attach a standalone DFlash2 block-diffusion drafter and ensure T_v rollback caches are sized."""
+    self._sync_cuda_safe()
     if self.embed_tokens_gpu is None:
       self.embed_tokens_gpu = Tensor(self.embed_tokens_u16, dtype=dtypes.uint16, device=self.device).realize()
     if self.dflash2 is not None:
@@ -1010,6 +1077,7 @@ class Qwen4TinygradModel:
     if cur_slots < need_slots or cur_cache_tv < need_t_v:
       self._init_caches(batch_size=self.batch_size)
     else:
+      self._sync_cuda_safe()
       if self._prefill_runner is not None:
         self._prefill_runner.close()
         self._prefill_runner = None
@@ -1226,7 +1294,7 @@ class Qwen4TinygradModel:
       )
       return out.reshape(B, T, D)
 
-    if self.prefill_w4a4_moe and is_prefill_graph and M >= 128 and D % 128 == 0 and cfg.moe_intermediate_size % 64 == 0 and _supports_hw_fp4(self.device):
+    if self.prefill_w4a4_moe and is_prefill_graph and M >= 128 and D % 128 == 0 and cfg.moe_intermediate_size % 64 == 0 and _supports_sm12x_block_scaled_mma(self.device):
       tile_m = 256 if M > 4096 else 128
       sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pos_buf, E=E, K=K, M=M, tile_m=tile_m)
       xq, xsc, xs2 = cuda_quant_nvfp4(x2, pos_buf=pos_buf)
@@ -3185,12 +3253,14 @@ class Qwen4TinygradModel:
     return emitted_by_slot, acc_by_slot, timing
 
   def _ensure_ckpt_pinned_buf(self, min_bytes: int = 0) -> np.ndarray:
-    """Allocate or grow the reusable pinned host staging buffer for checkpoint DtoH/HtoD transfers."""
-    want = max(int(min_bytes), int(self._ckpt_pin_default_bytes), 4096)
-    want = ((want + 4095) // 4096) * 4096
+    """Allocate the reusable pinned host staging buffer (strictly capped at self._ckpt_pin_cap)."""
+    cap = int(self._ckpt_pin_cap)
+    want = min(max(int(min_bytes), int(self._ckpt_pin_default_bytes), 4096), cap)
+    want = min(((want + 4095) // 4096) * 4096, cap)
     if self._ckpt_pin_u8 is None or self._ckpt_pin_u8.nbytes < want:
       dev = Device[self.device]
       if self._ckpt_pin_ptr is not None:
+        self._sync_cuda_safe()
         _free_pinned_ptr(dev, self._ckpt_pin_ptr)
         self._ckpt_pin_ptr = None
         self._ckpt_pin_u8 = None
@@ -3199,8 +3269,7 @@ class Qwen4TinygradModel:
 
   def capture_slot_checkpoint(self, slot: int) -> PrefixCheckpoint:
     """Capture a bit-exact host PrefixCheckpoint of `slot`'s GDN, PLE, QSA KV/idx, and optional MTP KV state."""
-    from tinygrad.runtime.autogen import cuda
-    from tinygrad.runtime.ops_cuda import check
+    assert _cuda is not None and _cuda_check is not None, "CUDA runtime is required for checkpoint capture"
 
     assert 0 <= slot < self.batch_size
     pos = int(self.seq_positions[slot])
@@ -3213,7 +3282,7 @@ class Qwen4TinygradModel:
 
     dev = Device[self.device]
     stream = dev.streams[0]
-    check(cuda.cuCtxSetCurrent(dev.context))
+    _cuda_check(_cuda.cuCtxSetCurrent(dev.context))
 
     cfg = self.cfg
     cr = cfg.indexer_compress_ratio
@@ -3227,34 +3296,42 @@ class Qwen4TinygradModel:
     nbytes = 0
 
     pin_u8 = self._ensure_ckpt_pinned_buf()
+    pin_cap = int(pin_u8.nbytes)
     pin_base = int(pin_u8.ctypes.data)
     pin_off = 0
-    pending: list[tuple[np.ndarray, int, int]] = []
+    dma_in_flight = False
+    pending: list[tuple[np.ndarray, int, int, int]] = []
 
     def _flush_d2h() -> None:
-      nonlocal pin_off
+      nonlocal pin_off, dma_in_flight
       if not pending:
         return
-      check(cuda.cuStreamSynchronize(stream))
-      for dst_arr, off, nb in pending:
-        dst_arr.view(np.uint8).reshape(-1)[:nb] = pin_u8[off:off + nb]
+      _cuda_check(_cuda.cuStreamSynchronize(stream))
+      dma_in_flight = False
+      for dst_u8, dst_off, off, nb in pending:
+        dst_u8[dst_off:dst_off + nb] = pin_u8[off:off + nb]
       pending.clear()
       pin_off = 0
 
     def _enqueue_d2h(src_gpu_ptr: int, dst_arr: np.ndarray) -> None:
-      nonlocal pin_u8, pin_base, pin_off
-      nb = int(dst_arr.nbytes)
-      if nb == 0:
+      nonlocal pin_off, dma_in_flight
+      nb_total = int(dst_arr.nbytes)
+      if nb_total == 0:
         return
-      if nb > pin_u8.nbytes:
-        _flush_d2h()
-        pin_u8 = self._ensure_ckpt_pinned_buf(nb)
-        pin_base = int(pin_u8.ctypes.data)
-      elif pin_off + nb > pin_u8.nbytes:
-        _flush_d2h()
-      check(cuda.cuMemcpyDtoHAsync_v2(pin_base + pin_off, src_gpu_ptr, nb, stream))
-      pending.append((dst_arr, pin_off, nb))
-      pin_off = (pin_off + nb + 255) & ~255
+      dst_u8 = dst_arr.view(np.uint8).reshape(-1)
+      pos_b = 0
+      while pos_b < nb_total:
+        rem = nb_total - pos_b
+        avail = pin_cap - pin_off
+        if avail <= 0 or (rem <= pin_cap and rem > avail):
+          _flush_d2h()
+          avail = pin_cap
+        chunk = min(rem, avail)
+        _cuda_check(_cuda.cuMemcpyDtoHAsync_v2(pin_base + pin_off, src_gpu_ptr + pos_b, chunk, stream))
+        dma_in_flight = True
+        pending.append((dst_u8, pos_b, pin_off, chunk))
+        pin_off = (pin_off + chunk + 255) & ~255
+        pos_b += chunk
 
     gdn_conv: dict[int, np.ndarray] = {}
     gdn_rec: dict[int, np.ndarray] = {}
@@ -3263,62 +3340,6 @@ class Qwen4TinygradModel:
     kv_v: dict[int, np.ndarray] = {}
     idx_k_blk: dict[int, np.ndarray] = {}
     idx_k_ring_tail: dict[int, np.ndarray] = {}
-
-    for li, st in self.gdn_conv_states.items():
-      row_shape = tuple(int(d) for d in st.shape[1:])
-      arr = np.empty(row_shape, dtype=np.float32)
-      _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
-      gdn_conv[li] = arr
-      nbytes += arr.nbytes
-
-    for li, st in self.gdn_rec_states.items():
-      row_shape = tuple(int(d) for d in st.shape[1:])
-      arr = np.empty(row_shape, dtype=np.float32)
-      rec_phys = slot if (int(st.shape[0]) <= self.batch_size or self._dflash2_active_slots[slot]) else phys
-      _enqueue_d2h(int(st.uop.buffer._buf) + rec_phys * arr.nbytes, arr)
-      gdn_rec[li] = arr
-      nbytes += arr.nbytes
-
-    for li, st in self.ple_conv_states.items():
-      row_shape = tuple(int(d) for d in st.shape[1:])
-      arr = np.empty(row_shape, dtype=np.float32)
-      _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
-      ple_conv[li] = arr
-      nbytes += arr.nbytes
-
-    head_stride_bytes = max_ctx * hd * 2
-    for li, kc in self.kv_k_caches.items():
-      vc = self.kv_v_caches[li]
-      k_arr = np.empty((h_kv, pos, hd), dtype=np.float16)
-      v_arr = np.empty((h_kv, pos, hd), dtype=np.float16)
-      k_base = int(kc.uop.buffer._buf)
-      v_base = int(vc.uop.buffer._buf)
-      for h in range(h_kv):
-        off_b = (slot * h_kv + h) * head_stride_bytes
-        _enqueue_d2h(k_base + off_b, k_arr[h])
-        _enqueue_d2h(v_base + off_b, v_arr[h])
-      kv_k[li] = k_arr
-      kv_v[li] = v_arr
-      nbytes += k_arr.nbytes + v_arr.nbytes
-
-      bc = self.idx_k_blk_caches[li]
-      b_arr = np.empty((n_blks, idx_hd), dtype=np.float16)
-      if n_blks > 0:
-        b_off = slot * max_blocks * idx_hd * 2
-        _enqueue_d2h(int(bc.uop.buffer._buf) + b_off, b_arr)
-      idx_k_blk[li] = b_arr
-      nbytes += b_arr.nbytes
-
-      rc = self.idx_k_rings[li]
-      ring_size = int(rc.shape[1])
-      r_arr = np.empty((tail, idx_hd), dtype=np.float16)
-      if tail > 0:
-        r0 = (pos - tail) % ring_size
-        r_off = (slot * ring_size + r0) * idx_hd * 2
-        _enqueue_d2h(int(rc.uop.buffer._buf) + r_off, r_arr)
-      idx_k_ring_tail[li] = r_arr
-      nbytes += r_arr.nbytes
-
     mtp_kv_k_arr: np.ndarray | None = None
     mtp_kv_v_arr: np.ndarray | None = None
     mtp_blk_arr: np.ndarray | None = None
@@ -3326,69 +3347,132 @@ class Qwen4TinygradModel:
     last_hx = self._slot_last_hyper_x[slot].copy() if self._slot_last_hyper_x[slot] is not None else None
     if last_hx is not None:
       nbytes += last_hx.nbytes
-
-    has_mtp = (
-      self.mtp is not None
-      and self.mtp_kv_k is not None
-      and self.mtp_kv_v is not None
-      and self.mtp_idx_k_blk is not None
-      and self.mtp_idx_k_ring is not None
-      and self._slot_mtp_synced_pos[slot] == pos - 1
-      and last_hx is not None
-    )
-    if has_mtp:
-      assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
-      assert self.mtp_idx_k_blk is not None and self.mtp_idx_k_ring is not None
-      mtp_pos = pos - 1
-      mtp_blks = mtp_pos // cr
-      mtp_tail = mtp_pos % cr
-      mtp_kv_k_arr = np.empty((h_kv, mtp_pos, hd), dtype=np.float16)
-      mtp_kv_v_arr = np.empty((h_kv, mtp_pos, hd), dtype=np.float16)
-      if mtp_pos > 0:
-        mk_base = int(self.mtp_kv_k.uop.buffer._buf)
-        mv_base = int(self.mtp_kv_v.uop.buffer._buf)
-        for h in range(h_kv):
-          off_b = (slot * h_kv + h) * head_stride_bytes
-          _enqueue_d2h(mk_base + off_b, mtp_kv_k_arr[h])
-          _enqueue_d2h(mv_base + off_b, mtp_kv_v_arr[h])
-      mtp_blk_arr = np.empty((mtp_blks, idx_hd), dtype=np.float16)
-      if mtp_blks > 0:
-        mb_off = slot * max_blocks * idx_hd * 2
-        _enqueue_d2h(int(self.mtp_idx_k_blk.uop.buffer._buf) + mb_off, mtp_blk_arr)
-      m_ring_size = int(self.mtp_idx_k_ring.shape[1])
-      mtp_ring_arr = np.empty((mtp_tail, idx_hd), dtype=np.float16)
-      if mtp_tail > 0:
-        mr0 = (mtp_pos - mtp_tail) % m_ring_size
-        mr_off = (slot * m_ring_size + mr0) * idx_hd * 2
-        _enqueue_d2h(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, mtp_ring_arr)
-      nbytes += mtp_kv_k_arr.nbytes + mtp_kv_v_arr.nbytes + mtp_blk_arr.nbytes + mtp_ring_arr.nbytes
-
     df2_ring_arr: np.ndarray | None = None
     df2_ring_from = 0
     df2_ring_end = 0
-    if (
-      self.dflash2 is not None
-      and slot < self.dflash2.max_batch
-      and self.dflash2.ring_end[slot] == pos
-    ):
-      df = self.dflash2
-      ring_base = int(df.ring_bf16.uop.buffer._buf)
-      elem_row_bytes = df.kv_heads * df.head_dim * 2
-      kv_plane_bytes = df.win * elem_row_bytes
-      slot_bytes = df.n_layers * 2 * kv_plane_bytes
-      if pos < df.win and df.ring_from[slot] == 0:
-        df2_ring_arr = np.empty((df.n_layers, 2, pos, df.kv_heads, df.head_dim), dtype=np.uint16)
-        for li in range(df.n_layers):
-          for kv in range(2):
-            _enqueue_d2h(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_ring_arr[li, kv])
-      else:
-        df2_ring_arr = np.empty((df.n_layers, 2, df.win, df.kv_heads, df.head_dim), dtype=np.uint16)
-        _enqueue_d2h(ring_base + slot * slot_bytes, df2_ring_arr)
-      df2_ring_from = int(df.ring_from[slot])
-      df2_ring_end = int(df.ring_end[slot])
-      nbytes += df2_ring_arr.nbytes
 
-    _flush_d2h()
+    try:
+      for li, st in self.gdn_conv_states.items():
+        row_shape = tuple(int(d) for d in st.shape[1:])
+        arr = np.empty(row_shape, dtype=np.float32)
+        _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
+        gdn_conv[li] = arr
+        nbytes += arr.nbytes
+
+      for li, st in self.gdn_rec_states.items():
+        row_shape = tuple(int(d) for d in st.shape[1:])
+        arr = np.empty(row_shape, dtype=np.float32)
+        rec_phys = slot if (int(st.shape[0]) <= self.batch_size or self._dflash2_active_slots[slot]) else phys
+        _enqueue_d2h(int(st.uop.buffer._buf) + rec_phys * arr.nbytes, arr)
+        gdn_rec[li] = arr
+        nbytes += arr.nbytes
+
+      for li, st in self.ple_conv_states.items():
+        row_shape = tuple(int(d) for d in st.shape[1:])
+        arr = np.empty(row_shape, dtype=np.float32)
+        _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
+        ple_conv[li] = arr
+        nbytes += arr.nbytes
+
+      head_stride_bytes = max_ctx * hd * 2
+      for li, kc in self.kv_k_caches.items():
+        vc = self.kv_v_caches[li]
+        k_arr = np.empty((h_kv, pos, hd), dtype=np.float16)
+        v_arr = np.empty((h_kv, pos, hd), dtype=np.float16)
+        k_base = int(kc.uop.buffer._buf)
+        v_base = int(vc.uop.buffer._buf)
+        for h in range(h_kv):
+          off_b = (slot * h_kv + h) * head_stride_bytes
+          _enqueue_d2h(k_base + off_b, k_arr[h])
+          _enqueue_d2h(v_base + off_b, v_arr[h])
+        kv_k[li] = k_arr
+        kv_v[li] = v_arr
+        nbytes += k_arr.nbytes + v_arr.nbytes
+
+        bc = self.idx_k_blk_caches[li]
+        b_arr = np.empty((n_blks, idx_hd), dtype=np.float16)
+        if n_blks > 0:
+          b_off = slot * max_blocks * idx_hd * 2
+          _enqueue_d2h(int(bc.uop.buffer._buf) + b_off, b_arr)
+        idx_k_blk[li] = b_arr
+        nbytes += b_arr.nbytes
+
+        rc = self.idx_k_rings[li]
+        ring_size = int(rc.shape[1])
+        r_arr = np.empty((tail, idx_hd), dtype=np.float16)
+        if tail > 0:
+          r0 = (pos - tail) % ring_size
+          r_off = (slot * ring_size + r0) * idx_hd * 2
+          _enqueue_d2h(int(rc.uop.buffer._buf) + r_off, r_arr)
+        idx_k_ring_tail[li] = r_arr
+        nbytes += r_arr.nbytes
+
+      has_mtp = (
+        self.mtp is not None
+        and self.mtp_kv_k is not None
+        and self.mtp_kv_v is not None
+        and self.mtp_idx_k_blk is not None
+        and self.mtp_idx_k_ring is not None
+        and self._slot_mtp_synced_pos[slot] == pos - 1
+        and last_hx is not None
+      )
+      if has_mtp:
+        assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
+        assert self.mtp_idx_k_blk is not None and self.mtp_idx_k_ring is not None
+        mtp_pos = pos - 1
+        mtp_blks = mtp_pos // cr
+        mtp_tail = mtp_pos % cr
+        mtp_kv_k_arr = np.empty((h_kv, mtp_pos, hd), dtype=np.float16)
+        mtp_kv_v_arr = np.empty((h_kv, mtp_pos, hd), dtype=np.float16)
+        if mtp_pos > 0:
+          mk_base = int(self.mtp_kv_k.uop.buffer._buf)
+          mv_base = int(self.mtp_kv_v.uop.buffer._buf)
+          for h in range(h_kv):
+            off_b = (slot * h_kv + h) * head_stride_bytes
+            _enqueue_d2h(mk_base + off_b, mtp_kv_k_arr[h])
+            _enqueue_d2h(mv_base + off_b, mtp_kv_v_arr[h])
+        mtp_blk_arr = np.empty((mtp_blks, idx_hd), dtype=np.float16)
+        if mtp_blks > 0:
+          mb_off = slot * max_blocks * idx_hd * 2
+          _enqueue_d2h(int(self.mtp_idx_k_blk.uop.buffer._buf) + mb_off, mtp_blk_arr)
+        m_ring_size = int(self.mtp_idx_k_ring.shape[1])
+        mtp_ring_arr = np.empty((mtp_tail, idx_hd), dtype=np.float16)
+        if mtp_tail > 0:
+          mr0 = (mtp_pos - mtp_tail) % m_ring_size
+          mr_off = (slot * m_ring_size + mr0) * idx_hd * 2
+          _enqueue_d2h(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, mtp_ring_arr)
+        nbytes += mtp_kv_k_arr.nbytes + mtp_kv_v_arr.nbytes + mtp_blk_arr.nbytes + mtp_ring_arr.nbytes
+
+      if (
+        self.dflash2 is not None
+        and slot < self.dflash2.max_batch
+        and self.dflash2.ring_end[slot] == pos
+      ):
+        df = self.dflash2
+        ring_base = int(df.ring_bf16.uop.buffer._buf)
+        elem_row_bytes = df.kv_heads * df.head_dim * 2
+        kv_plane_bytes = df.win * elem_row_bytes
+        slot_bytes = df.n_layers * 2 * kv_plane_bytes
+        if pos < df.win and df.ring_from[slot] == 0:
+          df2_ring_arr = np.empty((df.n_layers, 2, pos, df.kv_heads, df.head_dim), dtype=np.uint16)
+          for li in range(df.n_layers):
+            for kv in range(2):
+              _enqueue_d2h(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_ring_arr[li, kv])
+        else:
+          df2_ring_arr = np.empty((df.n_layers, 2, df.win, df.kv_heads, df.head_dim), dtype=np.uint16)
+          _enqueue_d2h(ring_base + slot * slot_bytes, df2_ring_arr)
+        df2_ring_from = int(df.ring_from[slot])
+        df2_ring_end = int(df.ring_end[slot])
+        nbytes += df2_ring_arr.nbytes
+
+      _flush_d2h()
+    finally:
+      if dma_in_flight:
+        try:
+          _cuda.cuCtxSetCurrent(dev.context)
+          _cuda.cuStreamSynchronize(stream)
+        except Exception:
+          pass
     return PrefixCheckpoint(
       tokens=tuple(int(t) for t in self.token_histories[slot]),
       gdn_conv=gdn_conv,
@@ -3418,8 +3502,7 @@ class Qwen4TinygradModel:
     sync_dflash2: bool = False,
   ) -> Tensor | None:
     """Restore a PrefixCheckpoint into `slot` (bit-exact target + optional MTP/DFlash2 KV bridge)."""
-    from tinygrad.runtime.autogen import cuda
-    from tinygrad.runtime.ops_cuda import check
+    assert _cuda is not None and _cuda_check is not None, "CUDA runtime is required for checkpoint restore"
 
     assert 0 <= slot < self.batch_size
     pos = len(ckpt.tokens)
@@ -3433,7 +3516,7 @@ class Qwen4TinygradModel:
 
     dev = Device[self.device]
     stream = dev.streams[0]
-    check(cuda.cuCtxSetCurrent(dev.context))
+    _cuda_check(_cuda.cuCtxSetCurrent(dev.context))
 
     cfg = self.cfg
     cr = cfg.indexer_compress_ratio
@@ -3446,108 +3529,128 @@ class Qwen4TinygradModel:
     tail = pos % cr
 
     pin_u8 = self._ensure_ckpt_pinned_buf()
+    pin_cap = int(pin_u8.nbytes)
     pin_base = int(pin_u8.ctypes.data)
     pin_off = 0
+    dma_in_flight = False
+
+    def _sync_h2d() -> None:
+      nonlocal pin_off, dma_in_flight
+      if dma_in_flight:
+        _cuda_check(_cuda.cuStreamSynchronize(stream))
+        dma_in_flight = False
+      pin_off = 0
 
     def _enqueue_h2d(dst_gpu_ptr: int, src_arr: np.ndarray) -> None:
-      nonlocal pin_u8, pin_base, pin_off
+      nonlocal pin_off, dma_in_flight
       src_c = np.ascontiguousarray(src_arr)
-      nb = int(src_c.nbytes)
-      if nb == 0:
+      nb_total = int(src_c.nbytes)
+      if nb_total == 0:
         return
-      if nb > pin_u8.nbytes:
-        if pin_off > 0:
-          check(cuda.cuStreamSynchronize(stream))
-          pin_off = 0
-        pin_u8 = self._ensure_ckpt_pinned_buf(nb)
-        pin_base = int(pin_u8.ctypes.data)
-      elif pin_off + nb > pin_u8.nbytes:
-        check(cuda.cuStreamSynchronize(stream))
-        pin_off = 0
-      pin_u8[pin_off:pin_off + nb] = src_c.view(np.uint8).reshape(-1)
-      check(cuda.cuMemcpyHtoDAsync_v2(dst_gpu_ptr, pin_base + pin_off, nb, stream))
-      pin_off = (pin_off + nb + 255) & ~255
-
-    for li, arr in ckpt.gdn_conv.items():
-      st = self.gdn_conv_states[li]
-      _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
-    for li, arr in ckpt.gdn_rec.items():
-      st = self.gdn_rec_states[li]
-      _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
-    for li, arr in ckpt.ple_conv.items():
-      st = self.ple_conv_states[li]
-      _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
-
-    head_stride_bytes = max_ctx * hd * 2
-    for li, k_arr in ckpt.kv_k.items():
-      v_arr = ckpt.kv_v[li]
-      k_base = int(self.kv_k_caches[li].uop.buffer._buf)
-      v_base = int(self.kv_v_caches[li].uop.buffer._buf)
-      for h in range(h_kv):
-        off_b = (slot * h_kv + h) * head_stride_bytes
-        _enqueue_h2d(k_base + off_b, k_arr[h])
-        _enqueue_h2d(v_base + off_b, v_arr[h])
-
-      b_arr = ckpt.idx_k_blk[li]
-      if n_blks > 0:
-        b_off = slot * max_blocks * idx_hd * 2
-        _enqueue_h2d(int(self.idx_k_blk_caches[li].uop.buffer._buf) + b_off, b_arr)
-      r_arr = ckpt.idx_k_ring_tail[li]
-      if tail > 0:
-        rc = self.idx_k_rings[li]
-        ring_size = int(rc.shape[1])
-        r0 = (pos - tail) % ring_size
-        r_off = (slot * ring_size + r0) * idx_hd * 2
-        _enqueue_h2d(int(rc.uop.buffer._buf) + r_off, r_arr)
+      src_u8 = src_c.view(np.uint8).reshape(-1)
+      pos_b = 0
+      while pos_b < nb_total:
+        rem = nb_total - pos_b
+        avail = pin_cap - pin_off
+        if avail <= 0 or (rem <= pin_cap and rem > avail):
+          _sync_h2d()
+          avail = pin_cap
+        chunk = min(rem, avail)
+        pin_u8[pin_off:pin_off + chunk] = src_u8[pos_b:pos_b + chunk]
+        _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(dst_gpu_ptr + pos_b, pin_base + pin_off, chunk, stream))
+        dma_in_flight = True
+        pin_off = (pin_off + chunk + 255) & ~255
+        pos_b += chunk
 
     restore_mtp = bool(
       sync_mtp and self.mtp is not None and ckpt.has_mtp
       and self.mtp_kv_k is not None and self.mtp_kv_v is not None
       and self.mtp_idx_k_blk is not None and self.mtp_idx_k_ring is not None
     )
-    if restore_mtp:
-      assert ckpt.mtp_kv_k is not None and ckpt.mtp_kv_v is not None
-      assert ckpt.mtp_idx_k_blk is not None and ckpt.mtp_idx_k_ring_tail is not None
-      assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
-      assert self.mtp_idx_k_blk is not None and self.mtp_idx_k_ring is not None
-      mtp_pos = pos - 1
-      mtp_blks = mtp_pos // cr
-      mtp_tail = mtp_pos % cr
-      if mtp_pos > 0:
-        mk_base = int(self.mtp_kv_k.uop.buffer._buf)
-        mv_base = int(self.mtp_kv_v.uop.buffer._buf)
-        for h in range(h_kv):
-          off_b = (slot * h_kv + h) * head_stride_bytes
-          _enqueue_h2d(mk_base + off_b, ckpt.mtp_kv_k[h])
-          _enqueue_h2d(mv_base + off_b, ckpt.mtp_kv_v[h])
-      if mtp_blks > 0:
-        mb_off = slot * max_blocks * idx_hd * 2
-        _enqueue_h2d(int(self.mtp_idx_k_blk.uop.buffer._buf) + mb_off, ckpt.mtp_idx_k_blk)
-      if mtp_tail > 0:
-        m_ring_size = int(self.mtp_idx_k_ring.shape[1])
-        mr0 = (mtp_pos - mtp_tail) % m_ring_size
-        mr_off = (slot * m_ring_size + mr0) * idx_hd * 2
-        _enqueue_h2d(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, ckpt.mtp_idx_k_ring_tail)
-
     restore_df2 = bool(
       sync_dflash2 and self.dflash2 is not None and slot < self.dflash2.max_batch and ckpt.has_dflash2
     )
-    if restore_df2:
-      assert self.dflash2 is not None and ckpt.dflash2_ring_u16 is not None
-      df = self.dflash2
-      df2_arr = ckpt.dflash2_ring_u16
-      ring_base = int(df.ring_bf16.uop.buffer._buf)
-      elem_row_bytes = df.kv_heads * df.head_dim * 2
-      kv_plane_bytes = df.win * elem_row_bytes
-      slot_bytes = df.n_layers * 2 * kv_plane_bytes
-      if int(df2_arr.shape[2]) == df.win:
-        _enqueue_h2d(ring_base + slot * slot_bytes, df2_arr)
-      else:
-        for li in range(df.n_layers):
-          for kv in range(2):
-            _enqueue_h2d(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_arr[li, kv])
 
-    check(cuda.cuStreamSynchronize(stream))
+    try:
+      for li, arr in ckpt.gdn_conv.items():
+        st = self.gdn_conv_states[li]
+        _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
+      for li, arr in ckpt.gdn_rec.items():
+        st = self.gdn_rec_states[li]
+        _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
+      for li, arr in ckpt.ple_conv.items():
+        st = self.ple_conv_states[li]
+        _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
+
+      head_stride_bytes = max_ctx * hd * 2
+      for li, k_arr in ckpt.kv_k.items():
+        v_arr = ckpt.kv_v[li]
+        k_base = int(self.kv_k_caches[li].uop.buffer._buf)
+        v_base = int(self.kv_v_caches[li].uop.buffer._buf)
+        for h in range(h_kv):
+          off_b = (slot * h_kv + h) * head_stride_bytes
+          _enqueue_h2d(k_base + off_b, k_arr[h])
+          _enqueue_h2d(v_base + off_b, v_arr[h])
+
+        b_arr = ckpt.idx_k_blk[li]
+        if n_blks > 0:
+          b_off = slot * max_blocks * idx_hd * 2
+          _enqueue_h2d(int(self.idx_k_blk_caches[li].uop.buffer._buf) + b_off, b_arr)
+        r_arr = ckpt.idx_k_ring_tail[li]
+        if tail > 0:
+          rc = self.idx_k_rings[li]
+          ring_size = int(rc.shape[1])
+          r0 = (pos - tail) % ring_size
+          r_off = (slot * ring_size + r0) * idx_hd * 2
+          _enqueue_h2d(int(rc.uop.buffer._buf) + r_off, r_arr)
+
+      if restore_mtp:
+        assert ckpt.mtp_kv_k is not None and ckpt.mtp_kv_v is not None
+        assert ckpt.mtp_idx_k_blk is not None and ckpt.mtp_idx_k_ring_tail is not None
+        assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
+        assert self.mtp_idx_k_blk is not None and self.mtp_idx_k_ring is not None
+        mtp_pos = pos - 1
+        mtp_blks = mtp_pos // cr
+        mtp_tail = mtp_pos % cr
+        if mtp_pos > 0:
+          mk_base = int(self.mtp_kv_k.uop.buffer._buf)
+          mv_base = int(self.mtp_kv_v.uop.buffer._buf)
+          for h in range(h_kv):
+            off_b = (slot * h_kv + h) * head_stride_bytes
+            _enqueue_h2d(mk_base + off_b, ckpt.mtp_kv_k[h])
+            _enqueue_h2d(mv_base + off_b, ckpt.mtp_kv_v[h])
+        if mtp_blks > 0:
+          mb_off = slot * max_blocks * idx_hd * 2
+          _enqueue_h2d(int(self.mtp_idx_k_blk.uop.buffer._buf) + mb_off, ckpt.mtp_idx_k_blk)
+        if mtp_tail > 0:
+          m_ring_size = int(self.mtp_idx_k_ring.shape[1])
+          mr0 = (mtp_pos - mtp_tail) % m_ring_size
+          mr_off = (slot * m_ring_size + mr0) * idx_hd * 2
+          _enqueue_h2d(int(self.mtp_idx_k_ring.uop.buffer._buf) + mr_off, ckpt.mtp_idx_k_ring_tail)
+
+      if restore_df2:
+        assert self.dflash2 is not None and ckpt.dflash2_ring_u16 is not None
+        df = self.dflash2
+        df2_arr = ckpt.dflash2_ring_u16
+        ring_base = int(df.ring_bf16.uop.buffer._buf)
+        elem_row_bytes = df.kv_heads * df.head_dim * 2
+        kv_plane_bytes = df.win * elem_row_bytes
+        slot_bytes = df.n_layers * 2 * kv_plane_bytes
+        if int(df2_arr.shape[2]) == df.win:
+          _enqueue_h2d(ring_base + slot * slot_bytes, df2_arr)
+        else:
+          for li in range(df.n_layers):
+            for kv in range(2):
+              _enqueue_h2d(ring_base + slot * slot_bytes + (li * 2 + kv) * kv_plane_bytes, df2_arr[li, kv])
+
+      _sync_h2d()
+    finally:
+      if dma_in_flight:
+        try:
+          _cuda.cuCtxSetCurrent(dev.context)
+          _cuda.cuStreamSynchronize(stream)
+        except Exception:
+          pass
     if restore_df2:
       assert self.dflash2 is not None
       self.dflash2.ring_from[slot] = int(ckpt.dflash2_ring_from)

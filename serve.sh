@@ -146,6 +146,7 @@ start_background() {
   done
   echo "error: timed out after ${WAIT_SECONDS}s waiting for /health; tail of $LOG_FILE:" >&2
   tail -n 60 "$LOG_FILE" >&2
+  stop_server >/dev/null 2>&1 || true
   return 1
 }
 

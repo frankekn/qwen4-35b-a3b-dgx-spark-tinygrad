@@ -26,9 +26,12 @@ import queue
 import select
 import signal
 import socket
+import sys
 import threading
 import time
+import traceback
 import typing
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 import numpy as np
@@ -356,7 +359,12 @@ class Qwen4ServerEngine:
     self._pending: deque[_GenRequest] = deque()
     self._active: dict[int, _GenRequest] = {}
     self._prefilling_req: _GenRequest | None = None
+    self._stop = False
     self._stop_ev = threading.Event()
+    self._worker_error: str | None = None
+    self._cached_mincore_pages: int | None = None
+    self._cached_mincore_ts: float = 0.0
+    self._mincore_lock = threading.Lock()
     self._total_requests = 0
     self._completed_requests = 0
     self._total_prompt_tokens = 0
@@ -381,15 +389,35 @@ class Qwen4ServerEngine:
       self._worker_started = True
       self._worker.start()
 
+  @property
+  def worker_alive(self) -> bool:
+    return self._worker.is_alive()
+
   def close(self) -> None:
-    self._stop_ev.set()
     with self._cond:
+      self._stop = True
+      self._stop_ev.set()
+      active_reqs: list[_GenRequest] = []
+      for _ in range(4):
+        try:
+          active_reqs = list(self._active.values())
+          break
+        except RuntimeError:
+          active_reqs = []
+      for req in active_reqs:
+        req.cancel_ev.set()
+        req.out_q.put(("error", "server shutting down"))
+      pf = self._prefilling_req
+      if pf is not None:
+        pf.cancel_ev.set()
+        pf.out_q.put(("error", "server shutting down"))
       while self._pending:
         req = self._pending.popleft()
-        req.out_q.put(("error", "Server shutting down"))
+        req.cancel_ev.set()
+        req.out_q.put(("error", "server shutting down"))
       self._cond.notify_all()
     if self._worker_started:
-      self._worker.join(timeout=10.0)
+      self._worker.join(timeout=30.0)
 
   def warmup(self) -> None:
     """Capture prefill, MTP/DFlash2, B=1 decode, and B=2/max_batch compact decode CUDA Graphs."""
@@ -456,26 +484,34 @@ class Qwen4ServerEngine:
     print(f"[server] warmup done in {dt:.2f}s (graphs={self.graphs_captured()})", flush=True)
 
   def graphs_captured(self) -> dict[str, typing.Any]:
+    def _safe_items(d: dict) -> list[tuple[typing.Any, typing.Any]]:
+      for _ in range(4):
+        try:
+          return sorted(list(d.items()))
+        except RuntimeError:
+          continue
+      return []
+
     compact_map = {
       str(b): bool(entry[0].is_captured)
-      for b, entry in sorted(list(self.model._compact_decode_runners.items()))
+      for b, entry in _safe_items(self.model._compact_decode_runners)
     }
     bmtp_map = {
       str(b): bool(entry[0].is_captured)
-      for b, entry in sorted(list(self.model._batch_mtp_runners.items()))
+      for b, entry in _safe_items(self.model._batch_mtp_runners)
     }
     df = self.model.dflash2
     df2_draft_map = (
-      {str(s): bool(st[0].is_captured) for s, st in sorted(list(df._draft_states.items()))}
+      {str(s): bool(st[0].is_captured) for s, st in _safe_items(df._draft_states)}
       if df is not None else {}
     )
     df2_commit_map = {
       str(b): bool(entry[0].is_captured)
-      for b, entry in sorted(list(self.model._gdn_commit_graphs.items()))
+      for b, entry in _safe_items(self.model._gdn_commit_graphs)
     }
     df2_verify_map = {
       f"{b}x{tv}": bool(entry[0].is_captured)
-      for (b, tv), entry in sorted(list(self.model._dflash2_verify_runners.items()))
+      for (b, tv), entry in _safe_items(self.model._dflash2_verify_runners)
     }
     df2_map = {
       "draft": df2_draft_map,
@@ -483,9 +519,11 @@ class Qwen4ServerEngine:
       "commit": df2_commit_map,
       "verify": df2_verify_map,
     }
+    prefill_r = self.model._prefill_runner
+    decode_r = self.model._decode_runner
     return {
-      "prefill": bool(self.model._prefill_runner is not None and self.model._prefill_runner.is_captured),
-      "decode_b1": bool(self.model._decode_runner is not None and self.model._decode_runner.is_captured),
+      "prefill": bool(prefill_r is not None and prefill_r.is_captured),
+      "decode_b1": bool(decode_r is not None and decode_r.is_captured),
       "decode_batch": any(compact_map.values()),
       "decode_compact": compact_map,
       "mtp": any(bmtp_map.values()),
@@ -493,7 +531,7 @@ class Qwen4ServerEngine:
       "dflash2": df2_map,
     }
 
-  def health_info(self) -> dict[str, typing.Any]:
+  def health_info(self, force_mincore: bool = False) -> dict[str, typing.Any]:
     with self._cond:
       queued = len(self._pending)
       active = self._active_count_view
@@ -512,14 +550,26 @@ class Qwen4ServerEngine:
       tot_df2_tv4 = self._total_dflash2_tv4_steps
       tot_df2_tv8 = self._total_dflash2_tv8_steps
       length_truncs = self._length_truncations
+      worker_err = self._worker_error
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
-      try:
-        ple_pages = count_resident_pages(self.ple_bin_path)
-      except Exception:
-        ple_pages = None
-    return {
-      "status": "ok",
+      with self._mincore_lock:
+        now_mono = time.monotonic()
+        if (
+          force_mincore
+          or self._cached_mincore_pages is None
+          or (now_mono - self._cached_mincore_ts) >= 15.0
+        ):
+          try:
+            self._cached_mincore_pages = count_resident_pages(self.ple_bin_path)
+          except Exception:
+            self._cached_mincore_pages = None
+          self._cached_mincore_ts = now_mono
+        ple_pages = self._cached_mincore_pages
+    alive = self.worker_alive
+    info: dict[str, typing.Any] = {
+      "status": "ok" if alive else "error",
+      "worker_alive": alive,
       "model": self.model_alias,
       "max_context": self.model.cfg.max_context,
       "max_batch": self.max_batch,
@@ -537,15 +587,7 @@ class Qwen4ServerEngine:
       "mem_avail_gib": _mem_avail_gib(),
       "ple_mincore_pages": ple_pages,
       "graphs_captured": self.graphs_captured(),
-      "prefix_cache": {
-        "enabled": self.prefix_cache.enabled,
-        "entries": len(self.prefix_cache),
-        "max_entries": self.prefix_cache.max_checkpoints,
-        "used_mb": round(self.prefix_cache.total_bytes / (1024**2), 1),
-        "max_mb": round(self.prefix_cache.max_bytes / (1024**2), 1),
-        "hits": self.prefix_cache.hits,
-        "misses": self.prefix_cache.misses,
-      },
+      "prefix_cache": self.prefix_cache.stats(),
       "metrics": {
         "completed_requests": completed,
         "total_prompt_tokens": tot_pt,
@@ -562,6 +604,9 @@ class Qwen4ServerEngine:
         "length_truncations": length_truncs,
       },
     }
+    if worker_err is not None:
+      info["worker_error"] = worker_err
+    return info
 
   def submit(
     self,
@@ -609,6 +654,11 @@ class Qwen4ServerEngine:
       in_thinking=bool(expect_think),
     )
     with self._cond:
+      if self._stop or self._stop_ev.is_set():
+        raise RuntimeError("Server is shutting down")
+      if self._worker_started and not self._worker.is_alive():
+        err = self._worker_error or "worker thread is not running"
+        raise RuntimeError(f"Worker unavailable: {err}")
       self._total_requests += 1
       self._pending.append(req)
       self._cond.notify_all()
@@ -736,6 +786,8 @@ class Qwen4ServerEngine:
     )
 
   def _finalize_prefill_req(self, req: _GenRequest, logits_np: np.ndarray, *, capture_ckpt: bool) -> None:
+    if self._prefilling_req is req:
+      self._prefilling_req = None
     slot = req.slot
     req.prefill_suffix = None
 
@@ -820,8 +872,10 @@ class Qwen4ServerEngine:
       if not self._pending:
         return
       req = self._pending.popleft()
+      self._prefilling_req = req
 
     if req.cancel_ev.is_set():
+      self._prefilling_req = None
       self._finish_req(req, "cancelled")
       return
 
@@ -913,6 +967,8 @@ class Qwen4ServerEngine:
     for slot in list(self._active.keys()):
       req = self._active[slot]
       if req.cancel_ev.is_set():
+        if self.model._dflash2_active_slots[slot]:
+          Device[self.model.device].synchronize()
         self._finish_req(req, "cancelled")
       elif self.model.seq_positions[slot] >= self.model.cfg.max_context:
         self._finish_req(req, "length")
@@ -1184,19 +1240,41 @@ class Qwen4ServerEngine:
           self._finish_req(req, "length")
 
   def _worker_loop(self) -> None:
-    while not self._stop_ev.is_set():
-      with self._cond:
-        self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
-        if not self._active and self._prefilling_req is None and not self._pending:
-          self._cond.wait(timeout=0.2)
-          continue
-      self._admit_and_prefill_tick()
-      with self._cond:
-        self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
-      if self._active:
-        self._step_active()
+    try:
+      while not self._stop_ev.is_set() and not self._stop:
         with self._cond:
           self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
+          if not self._active and self._prefilling_req is None and not self._pending:
+            self._cond.wait(timeout=0.2)
+            continue
+        self._admit_and_prefill_tick()
+        with self._cond:
+          self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
+        if self._active:
+          self._step_active()
+          with self._cond:
+            self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
+    except Exception as e:
+      err_str = f"{type(e).__name__}: {e}"
+      self._worker_error = err_str
+      traceback.print_exc()
+      msg = f"Worker fatal error: {err_str}"
+      with self._cond:
+        for req in list(self._active.values()):
+          req.cancel_ev.set()
+          req.out_q.put(("error", msg))
+        self._active.clear()
+        pf = self._prefilling_req
+        if pf is not None:
+          self._prefilling_req = None
+          pf.cancel_ev.set()
+          pf.out_q.put(("error", msg))
+        while self._pending:
+          req = self._pending.popleft()
+          req.cancel_ev.set()
+          req.out_q.put(("error", msg))
+        self._active_count_view = 0
+        self._cond.notify_all()
 
 
 def _format_openai_tool_calls(tool_calls: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
@@ -1216,17 +1294,34 @@ def _format_openai_tool_calls(tool_calls: list[dict[str, typing.Any]]) -> list[d
 def _make_handler(engine: Qwen4ServerEngine):
   class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 300.0
 
     def log_message(self, fmt: str, *args) -> None:
       print(f"[http] {self.address_string()} - {fmt % args}", flush=True)
 
     def _is_disconnected(self) -> bool:
       try:
-        r, _, _ = select.select([self.connection], [], [], 0.0)
-        if not r:
+        fd = self.connection.fileno()
+        if fd < 0:
+          return True
+        p = select.poll()
+        mask = select.POLLIN | select.POLLHUP | select.POLLERR
+        if hasattr(select, "POLLRDHUP"):
+          mask |= select.POLLRDHUP
+        p.register(fd, mask)
+        events = p.poll(0)
+        if not events:
           return False
-        data = self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-        return len(data) == 0
+        _, revents = events[0]
+        hup_mask = select.POLLHUP | select.POLLERR | select.POLLNVAL
+        if hasattr(select, "POLLRDHUP"):
+          hup_mask |= select.POLLRDHUP
+        if revents & hup_mask:
+          return True
+        if revents & select.POLLIN:
+          data = self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+          return len(data) == 0
+        return False
       except BlockingIOError:
         return False
       except OSError:
@@ -1239,13 +1334,16 @@ def _make_handler(engine: Qwen4ServerEngine):
 
     def _send_json(self, code: int, obj: dict[str, typing.Any]) -> None:
       body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-      self.send_response(code)
-      self.send_header("Content-Type", "application/json; charset=utf-8")
-      self.send_header("Content-Length", str(len(body)))
-      self._send_cors_headers()
-      self.end_headers()
-      self.wfile.write(body)
-      self.wfile.flush()
+      try:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+      except (BrokenPipeError, ConnectionResetError, OSError):
+        self.close_connection = True
 
     def _send_sse(self, payload: dict[str, typing.Any] | str) -> bool:
       data = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
@@ -1271,9 +1369,17 @@ def _make_handler(engine: Qwen4ServerEngine):
       self.end_headers()
 
     def do_GET(self) -> None:
-      path = self.path.split("?", 1)[0]
+      parts = urlsplit(self.path)
+      path = parts.path
       if path == "/health":
-        self._send_json(200, engine.health_info())
+        qs = parse_qs(parts.query)
+        force_mincore = any(v.lower() in ("1", "true", "yes") for v in qs.get("mincore", []))
+        health = engine.health_info(force_mincore=force_mincore)
+        if not health["worker_alive"]:
+          health["status"] = "error"
+          self._send_json(503, health)
+        else:
+          self._send_json(200, health)
       elif path == "/v1/models":
         self._send_json(200, {
           "object": "list",
@@ -1289,13 +1395,24 @@ def _make_handler(engine: Qwen4ServerEngine):
         self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
 
     def do_POST(self) -> None:
-      path = self.path.split("?", 1)[0]
+      path = urlsplit(self.path).path
       if path not in ("/v1/chat/completions", "/v1/completions"):
         self._send_json(404, {"error": {"message": f"Not found: {path}", "type": "invalid_request_error"}})
         return
 
+      max_body_bytes = 64 * 1024 * 1024
       try:
         length = int(self.headers.get("Content-Length", "0"))
+      except ValueError as e:
+        self._send_json(400, {"error": {"message": f"Invalid Content-Length: {e}", "type": "invalid_request_error"}})
+        return
+      if length < 0:
+        self._send_json(400, {"error": {"message": f"Negative Content-Length: {length}", "type": "invalid_request_error"}})
+        return
+      if length > max_body_bytes:
+        self._send_json(413, {"error": {"message": f"Request body too large: {length} > {max_body_bytes}", "type": "invalid_request_error"}})
+        return
+      try:
         raw = self.rfile.read(length)
         body = json.loads(raw.decode("utf-8"))
         if not isinstance(body, dict):
@@ -1380,21 +1497,27 @@ def _make_handler(engine: Qwen4ServerEngine):
           req_id=req_id,
           expect_think=expect_think,
         )
-      except Exception as e:
+      except ValueError as e:
         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         return
+      except Exception as e:
+        self._send_json(503, {"error": {"message": str(e), "type": "server_error"}})
+        return
 
-      parser = Qwen4TokenStreamParser(
-        engine.tok,
-        expect_think=expect_think,
-        stop_strs=stop_strs,
-        parse_protocol=is_chat,
-      )
+      try:
+        parser = Qwen4TokenStreamParser(
+          engine.tok,
+          expect_think=expect_think,
+          stop_strs=stop_strs,
+          parse_protocol=is_chat,
+        )
 
-      if stream:
-        self._handle_stream(req, parser, is_chat=is_chat, req_id=req_id, created=created, include_usage=include_usage)
-      else:
-        self._handle_non_stream(req, parser, is_chat=is_chat, req_id=req_id, created=created)
+        if stream:
+          self._handle_stream(req, parser, is_chat=is_chat, req_id=req_id, created=created, include_usage=include_usage)
+        else:
+          self._handle_non_stream(req, parser, is_chat=is_chat, req_id=req_id, created=created)
+      finally:
+        req.cancel_ev.set()
 
     def _handle_stream(
       self,
@@ -1406,138 +1529,141 @@ def _make_handler(engine: Qwen4ServerEngine):
       created: int,
       include_usage: bool,
     ) -> None:
-      self.send_response(200)
-      self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-      self.send_header("Cache-Control", "no-cache")
-      self.send_header("Connection", "close")
-      self._send_cors_headers()
-      self.end_headers()
-      self.close_connection = True
+      try:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self._send_cors_headers()
+        self.end_headers()
+        self.close_connection = True
 
-      role_sent = False
-      tool_call_idx = 0
-      done_info: dict[str, typing.Any] = {}
-      last_keepalive = time.perf_counter()
+        role_sent = False
+        tool_call_idx = 0
+        done_info: dict[str, typing.Any] = {}
+        last_keepalive = time.perf_counter()
 
-      def _emit_events(events: list[tuple[str, typing.Any]]) -> bool:
-        nonlocal role_sent, tool_call_idx
-        for ev_k, ev_v in events:
-          if is_chat:
-            if not role_sent:
-              role_sent = True
+        def _emit_events(events: list[tuple[str, typing.Any]]) -> bool:
+          nonlocal role_sent, tool_call_idx
+          for ev_k, ev_v in events:
+            if is_chat:
+              if not role_sent:
+                role_sent = True
+                if not self._send_sse({
+                  "id": req_id, "object": "chat.completion.chunk", "created": created,
+                  "model": engine.model_alias,
+                  "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }):
+                  return False
+              if ev_k == "tool_call":
+                tc_delta = {
+                  "index": tool_call_idx,
+                  "id": f"call_{uuid.uuid4().hex[:24]}",
+                  "type": "function",
+                  "function": {
+                    "name": ev_v["name"],
+                    "arguments": json.dumps(ev_v["arguments"], ensure_ascii=False),
+                  },
+                }
+                tool_call_idx += 1
+                delta: dict[str, typing.Any] = {"tool_calls": [tc_delta]}
+              else:
+                delta = {ev_k: ev_v}
               if not self._send_sse({
                 "id": req_id, "object": "chat.completion.chunk", "created": created,
                 "model": engine.model_alias,
-                "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
               }):
                 return False
-            if ev_k == "tool_call":
-              tc_delta = {
-                "index": tool_call_idx,
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {
-                  "name": ev_v["name"],
-                  "arguments": json.dumps(ev_v["arguments"], ensure_ascii=False),
-                },
-              }
-              tool_call_idx += 1
-              delta: dict[str, typing.Any] = {"tool_calls": [tc_delta]}
             else:
-              delta = {ev_k: ev_v}
-            if not self._send_sse({
-              "id": req_id, "object": "chat.completion.chunk", "created": created,
-              "model": engine.model_alias,
-              "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-            }):
-              return False
-          else:
-            if not self._send_sse({
-              "id": req_id, "object": "text_completion", "created": created,
-              "model": engine.model_alias,
-              "choices": [{"index": 0, "text": str(ev_v), "finish_reason": None}],
-            }):
-              return False
-        return True
+              if not self._send_sse({
+                "id": req_id, "object": "text_completion", "created": created,
+                "model": engine.model_alias,
+                "choices": [{"index": 0, "text": str(ev_v), "finish_reason": None}],
+              }):
+                return False
+          return True
 
-      while True:
-        try:
-          ev_type, ev_val = req.out_q.get(timeout=0.5)
-        except queue.Empty:
-          if self._is_disconnected():
-            req.cancel_ev.set()
-            return
-          now = time.perf_counter()
-          if now - last_keepalive >= 2.0:
-            last_keepalive = now
-            if not self._send_sse_comment("keepalive"):
+        while True:
+          try:
+            ev_type, ev_val = req.out_q.get(timeout=0.5)
+          except queue.Empty:
+            if self._is_disconnected():
               req.cancel_ev.set()
               return
-          continue
+            now = time.perf_counter()
+            if now - last_keepalive >= 2.0:
+              last_keepalive = now
+              if not self._send_sse_comment("keepalive"):
+                req.cancel_ev.set()
+                return
+            continue
 
-        if ev_type == "token":
-          events = parser.feed_token(int(ev_val))
-          if events and not _emit_events(events):
-            req.cancel_ev.set()
+          if ev_type == "token":
+            events = parser.feed_token(int(ev_val))
+            if events and not _emit_events(events):
+              req.cancel_ev.set()
+              return
+            if parser.hit_stop:
+              req.cancel_ev.set()
+          elif ev_type == "done":
+            done_info = ev_val
+            break
+          elif ev_type == "error":
+            self._send_sse({"error": {"message": str(ev_val), "type": "server_error"}})
+            self._send_sse("[DONE]")
             return
-          if parser.hit_stop:
-            req.cancel_ev.set()
-        elif ev_type == "done":
-          done_info = ev_val
-          break
-        elif ev_type == "error":
-          self._send_sse({"error": {"message": str(ev_val), "type": "server_error"}})
-          self._send_sse("[DONE]")
+
+        tail_events = parser.finish()
+        if tail_events and not _emit_events(tail_events):
           return
 
-      tail_events = parser.finish()
-      if tail_events and not _emit_events(tail_events):
-        return
+        finish_reason = done_info.get("finish_reason", "stop")
+        if parser.hit_stop:
+          finish_reason = "stop"
+        elif is_chat and parser.tool_calls and finish_reason == "stop":
+          finish_reason = "tool_calls"
 
-      finish_reason = done_info.get("finish_reason", "stop")
-      if parser.hit_stop:
-        finish_reason = "stop"
-      elif is_chat and parser.tool_calls and finish_reason == "stop":
-        finish_reason = "tool_calls"
-
-      if is_chat:
-        if not role_sent:
+        if is_chat:
+          if not role_sent:
+            self._send_sse({
+              "id": req_id, "object": "chat.completion.chunk", "created": created,
+              "model": engine.model_alias,
+              "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+            })
           self._send_sse({
             "id": req_id, "object": "chat.completion.chunk", "created": created,
             "model": engine.model_alias,
-            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
           })
-        self._send_sse({
-          "id": req_id, "object": "chat.completion.chunk", "created": created,
-          "model": engine.model_alias,
-          "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-        })
-      else:
-        self._send_sse({
-          "id": req_id, "object": "text_completion", "created": created,
-          "model": engine.model_alias,
-          "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-        })
+        else:
+          self._send_sse({
+            "id": req_id, "object": "text_completion", "created": created,
+            "model": engine.model_alias,
+            "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+          })
 
-      if include_usage:
-        pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
-        ct = int(done_info.get("completion_tokens", 0))
-        cached_t = int(done_info.get("cached_tokens", 0))
-        self._send_sse({
-          "id": req_id,
-          "object": "chat.completion.chunk" if is_chat else "text_completion",
-          "created": created,
-          "model": engine.model_alias,
-          "choices": [],
-          "usage": {
-            "prompt_tokens": pt,
-            "completion_tokens": ct,
-            "total_tokens": pt + ct,
-            "prompt_tokens_details": {"cached_tokens": cached_t},
-          },
-          "timings": done_info.get("timings"),
-        })
-      self._send_sse("[DONE]")
+        if include_usage:
+          pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
+          ct = int(done_info.get("completion_tokens", 0))
+          cached_t = int(done_info.get("cached_tokens", 0))
+          self._send_sse({
+            "id": req_id,
+            "object": "chat.completion.chunk" if is_chat else "text_completion",
+            "created": created,
+            "model": engine.model_alias,
+            "choices": [],
+            "usage": {
+              "prompt_tokens": pt,
+              "completion_tokens": ct,
+              "total_tokens": pt + ct,
+              "prompt_tokens_details": {"cached_tokens": cached_t},
+            },
+            "timings": done_info.get("timings"),
+          })
+        self._send_sse("[DONE]")
+      finally:
+        req.cancel_ev.set()
 
     def _handle_non_stream(
       self,
@@ -1548,87 +1674,98 @@ def _make_handler(engine: Qwen4ServerEngine):
       req_id: str,
       created: int,
     ) -> None:
-      reasoning_parts: list[str] = []
-      content_parts: list[str] = []
-      done_info: dict[str, typing.Any] = {}
+      try:
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        done_info: dict[str, typing.Any] = {}
+        last_disc_check = time.monotonic()
 
-      def _collect(events: list[tuple[str, typing.Any]]) -> None:
-        for ev_k, ev_v in events:
-          if ev_k == "reasoning_content":
-            reasoning_parts.append(str(ev_v))
-          elif ev_k == "content":
-            content_parts.append(str(ev_v))
+        def _collect(events: list[tuple[str, typing.Any]]) -> None:
+          for ev_k, ev_v in events:
+            if ev_k == "reasoning_content":
+              reasoning_parts.append(str(ev_v))
+            elif ev_k == "content":
+              content_parts.append(str(ev_v))
 
-      while True:
-        try:
-          ev_type, ev_val = req.out_q.get(timeout=0.5)
-        except queue.Empty:
-          if self._is_disconnected():
-            req.cancel_ev.set()
+        while True:
+          try:
+            ev_type, ev_val = req.out_q.get(timeout=0.5)
+          except queue.Empty:
+            last_disc_check = time.monotonic()
+            if self._is_disconnected():
+              req.cancel_ev.set()
+              return
+            continue
+
+          if ev_type == "token":
+            now_mono = time.monotonic()
+            if now_mono - last_disc_check >= 0.5:
+              last_disc_check = now_mono
+              if self._is_disconnected():
+                req.cancel_ev.set()
+                return
+            _collect(parser.feed_token(int(ev_val)))
+            if parser.hit_stop:
+              req.cancel_ev.set()
+          elif ev_type == "done":
+            done_info = ev_val
+            break
+          elif ev_type == "error":
+            self._send_json(500, {"error": {"message": str(ev_val), "type": "server_error"}})
             return
-          continue
 
-        if ev_type == "token":
-          _collect(parser.feed_token(int(ev_val)))
-          if parser.hit_stop:
-            req.cancel_ev.set()
-        elif ev_type == "done":
-          done_info = ev_val
-          break
-        elif ev_type == "error":
-          self._send_json(500, {"error": {"message": str(ev_val), "type": "server_error"}})
+        _collect(parser.finish())
+        if req.cancel_ev.is_set() and not parser.hit_stop:
           return
 
-      _collect(parser.finish())
-      if req.cancel_ev.is_set() and not parser.hit_stop:
-        return
+        finish_reason = done_info.get("finish_reason", "stop")
+        if parser.hit_stop:
+          finish_reason = "stop"
+        tool_calls_out = _format_openai_tool_calls(parser.tool_calls) if (is_chat and parser.tool_calls) else []
+        if tool_calls_out and finish_reason == "stop":
+          finish_reason = "tool_calls"
 
-      finish_reason = done_info.get("finish_reason", "stop")
-      if parser.hit_stop:
-        finish_reason = "stop"
-      tool_calls_out = _format_openai_tool_calls(parser.tool_calls) if (is_chat and parser.tool_calls) else []
-      if tool_calls_out and finish_reason == "stop":
-        finish_reason = "tool_calls"
-
-      pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
-      ct = int(done_info.get("completion_tokens", 0))
-      cached_t = int(done_info.get("cached_tokens", 0))
-      usage_obj = {
-        "prompt_tokens": pt,
-        "completion_tokens": ct,
-        "total_tokens": pt + ct,
-        "prompt_tokens_details": {"cached_tokens": cached_t},
-      }
-
-      if is_chat:
-        content_str = "".join(content_parts)
-        msg: dict[str, typing.Any] = {
-          "role": "assistant",
-          "content": content_str if content_str else (None if tool_calls_out else ""),
+        pt = int(done_info.get("prompt_tokens", len(req.prompt_ids)))
+        ct = int(done_info.get("completion_tokens", 0))
+        cached_t = int(done_info.get("cached_tokens", 0))
+        usage_obj = {
+          "prompt_tokens": pt,
+          "completion_tokens": ct,
+          "total_tokens": pt + ct,
+          "prompt_tokens_details": {"cached_tokens": cached_t},
         }
-        if reasoning_parts:
-          msg["reasoning_content"] = "".join(reasoning_parts)
-        if tool_calls_out:
-          msg["tool_calls"] = tool_calls_out
-        self._send_json(200, {
-          "id": req_id,
-          "object": "chat.completion",
-          "created": created,
-          "model": engine.model_alias,
-          "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
-          "usage": usage_obj,
-          "timings": done_info.get("timings"),
-        })
-      else:
-        self._send_json(200, {
-          "id": req_id,
-          "object": "text_completion",
-          "created": created,
-          "model": engine.model_alias,
-          "choices": [{"index": 0, "text": "".join(content_parts), "finish_reason": finish_reason}],
-          "usage": usage_obj,
-          "timings": done_info.get("timings"),
-        })
+
+        if is_chat:
+          content_str = "".join(content_parts)
+          msg: dict[str, typing.Any] = {
+            "role": "assistant",
+            "content": content_str if content_str else (None if tool_calls_out else ""),
+          }
+          if reasoning_parts:
+            msg["reasoning_content"] = "".join(reasoning_parts)
+          if tool_calls_out:
+            msg["tool_calls"] = tool_calls_out
+          self._send_json(200, {
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": engine.model_alias,
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+            "usage": usage_obj,
+            "timings": done_info.get("timings"),
+          })
+        else:
+          self._send_json(200, {
+            "id": req_id,
+            "object": "text_completion",
+            "created": created,
+            "model": engine.model_alias,
+            "choices": [{"index": 0, "text": "".join(content_parts), "finish_reason": finish_reason}],
+            "usage": usage_obj,
+            "timings": done_info.get("timings"),
+          })
+      finally:
+        req.cancel_ev.set()
 
   return Handler
 
@@ -1637,6 +1774,15 @@ def create_http_server(host: str, port: int, engine: Qwen4ServerEngine) -> Threa
   class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+      self.serving_started = threading.Event()
+      super().__init__(*args, **kwargs)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+      self.serving_started.set()
+      super().serve_forever(poll_interval=poll_interval)
 
   return ReusableThreadingHTTPServer((host, port), _make_handler(engine))
 
@@ -1726,11 +1872,37 @@ def main() -> None:
   engine.start()
 
   srv = create_http_server(args.host, args.port, engine)
+  sig_r, sig_w = os.pipe()
+  os.set_blocking(sig_w, False)
+  serving_started = srv.serving_started
+  shutdown_stop = threading.Event()
 
-  def _handle_sigterm(_signum, _frame):
-    threading.Thread(target=srv.shutdown, daemon=True).start()
+  def _shutdown_watcher() -> None:
+    try:
+      data = os.read(sig_r, 1)
+      if data and not shutdown_stop.is_set():
+        serving_started.wait(timeout=5.0)
+        if not shutdown_stop.is_set():
+          srv.shutdown()
+    except OSError:
+      pass
+    finally:
+      try:
+        os.close(sig_r)
+      except OSError:
+        pass
 
-  signal.signal(signal.SIGTERM, _handle_sigterm)
+  shutdown_thread = threading.Thread(target=_shutdown_watcher, name="qwen4-shutdown-watcher", daemon=True)
+  shutdown_thread.start()
+
+  def _handle_signal(_signum, _frame) -> None:
+    try:
+      os.write(sig_w, b"1")
+    except OSError:
+      pass
+
+  signal.signal(signal.SIGTERM, _handle_signal)
+  signal.signal(signal.SIGINT, _handle_signal)
 
   print(
     f"[server] listening on http://{args.host}:{args.port} "
@@ -1746,9 +1918,22 @@ def main() -> None:
   except KeyboardInterrupt:
     pass
   finally:
+    shutdown_stop.set()
+    serving_started.set()
+    try:
+      os.close(sig_w)
+    except OSError:
+      pass
     srv.server_close()
     engine.close()
-    model.close()
+    if not engine.worker_alive:
+      model.close()
+    else:
+      print(
+        "[server] WARNING: GPU worker thread did not exit within 30s; skipping model.close() to avoid cross-thread CUDA UAF",
+        file=sys.stderr,
+        flush=True,
+      )
 
 
 if __name__ == "__main__":

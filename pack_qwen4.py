@@ -186,6 +186,8 @@ def _pack_ple_shard(
       raise ValueError(f"Unsupported streaming PLE fmt: {ple_fmt}")
     _pwrite_all(ple_fd, out_bytes, base_off + off * row_bytes)
     if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+      if hasattr(os, "fdatasync"):
+        os.fdatasync(ple_fd)
       try:
         os.posix_fadvise(ple_fd, base_off + off * row_bytes, len(out_bytes), os.POSIX_FADV_DONTNEED)
       except OSError:

@@ -24,6 +24,7 @@ from cuda_runtime import (
   _compile_cuda,
   _compile_cuda_fp4,
   _supports_hw_fp4,
+  _supports_sm12x_block_scaled_mma,
 )
 
 
@@ -190,9 +191,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   unsigned long long off4 = (unsigned long long)row * I4 + blk32 * 8 + lane8;
   float4 v = x[off4];
   float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
-  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  unsigned int sub_mask = 0xFFu << (tid & 24);
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 4));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1));
   float s_req = amax * (1.0f / 448.0f);
   unsigned int ue;
   if (s_req <= 0.0f) {{
@@ -834,7 +836,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
               int col = c * 32 + lane;
               if (n0 + col < O) {{
                 float val = smem.sh_out[r][col] * sc;
-                asm volatile("red.global.add.f32 [%0], %1;" :: "l"(out + dst + col), "f"(val));
+                asm volatile("red.global.add.f32 [%0], %1;" :: "l"(out + dst + col), "f"(val) : "memory");
               }}
             }}
           }}
@@ -1164,14 +1166,20 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   int warp_id = threadIdx.x >> 5;
   int lane = threadIdx.x & 31;
   int o = blockIdx.x * 4 + warp_id;
-  if (o >= O) return;
+  bool valid = (o < O);
 
-  unsigned long long w_off = ((unsigned long long)eid * O + o) * (I / 2);
-  unsigned long long s_off = ((unsigned long long)eid * O + o) * NUM_SUBS;
-  const uint2* row_g = reinterpret_cast<const uint2*>(wg_u8 + w_off);
-  const uint2* row_u = reinterpret_cast<const uint2*>(wu_u8 + w_off);
-  const unsigned char* row_sg = sg_u8 + s_off;
-  const unsigned char* row_su = su_u8 + s_off;
+  const uint2* row_g = nullptr;
+  const uint2* row_u = nullptr;
+  const unsigned char* row_sg = nullptr;
+  const unsigned char* row_su = nullptr;
+  if (valid) {{
+    unsigned long long w_off = ((unsigned long long)eid * O + o) * (I / 2);
+    unsigned long long s_off = ((unsigned long long)eid * O + o) * NUM_SUBS;
+    row_g = reinterpret_cast<const uint2*>(wg_u8 + w_off);
+    row_u = reinterpret_cast<const uint2*>(wu_u8 + w_off);
+    row_sg = sg_u8 + s_off;
+    row_su = su_u8 + s_off;
+  }}
   const float4* x4 = reinterpret_cast<const float4*>(x);
   float sc_g = s2g[eid];
   float sc_u = s2u[eid];
@@ -1184,44 +1192,46 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       sh_pairs[threadIdx.x] = (threadIdx.x < cnt) ? sorted_pairs[p0 + threadIdx.x] : 0;
     }}
     __syncthreads();
-    float ag[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    float au[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    if (valid) {{
+      float ag[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      float au[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
 
-    for (int it = 0; it < NIT; ++it) {{
-      int sub = lane + it * 32;
-      if (sub < NUM_SUBS) {{
-        uint2 qg = ldg_nc_u2(row_g + sub);
-        float dg = decode_e4m3fn_pos(ldg_nc_u8(row_sg + sub));
-        uint2 qu = ldg_nc_u2(row_u + sub);
-        float du = decode_e4m3fn_pos(ldg_nc_u8(row_su + sub));
-        #pragma unroll
-        for (int m = 0; m < 4; ++m) {{
-          if (m < cnt) {{
-            int xr = sh_pairs[m] / K;
-            const float4* xr4 = x4 + (unsigned long long)xr * I4 + sub * 4;
-            float4 xa = xr4[0], xb = xr4[1], xc = xr4[2], xd = xr4[3];
-            ag[m] = fmaf(dot_nvfp4_adj(qg.x, qg.y, xa, xb, xc, xd), dg, ag[m]);
-            au[m] = fmaf(dot_nvfp4_adj(qu.x, qu.y, xa, xb, xc, xd), du, au[m]);
+      for (int it = 0; it < NIT; ++it) {{
+        int sub = lane + it * 32;
+        if (sub < NUM_SUBS) {{
+          uint2 qg = ldg_nc_u2(row_g + sub);
+          float dg = decode_e4m3fn_pos(ldg_nc_u8(row_sg + sub));
+          uint2 qu = ldg_nc_u2(row_u + sub);
+          float du = decode_e4m3fn_pos(ldg_nc_u8(row_su + sub));
+          #pragma unroll
+          for (int m = 0; m < 4; ++m) {{
+            if (m < cnt) {{
+              int xr = sh_pairs[m] / K;
+              const float4* xr4 = x4 + (unsigned long long)xr * I4 + sub * 4;
+              float4 xa = xr4[0], xb = xr4[1], xc = xr4[2], xd = xr4[3];
+              ag[m] = fmaf(dot_nvfp4_adj(qg.x, qg.y, xa, xb, xc, xd), dg, ag[m]);
+              au[m] = fmaf(dot_nvfp4_adj(qu.x, qu.y, xa, xb, xc, xd), du, au[m]);
+            }}
           }}
         }}
       }}
-    }}
 
-    #pragma unroll
-    for (int m = 0; m < 4; ++m) {{
-      #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {{
-        ag[m] += __shfl_down_sync(0xffffffffu, ag[m], off);
-        au[m] += __shfl_down_sync(0xffffffffu, au[m], off);
-      }}
-    }}
-    if (lane == 0) {{
       #pragma unroll
       for (int m = 0; m < 4; ++m) {{
-        if (m < cnt) {{
-          float gv = ag[m] * sc_g;
-          float uv = au[m] * sc_u;
-          out[(unsigned long long)sh_pairs[m] * O + o] = (gv / (1.0f + expf(-gv))) * uv;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {{
+          ag[m] += __shfl_down_sync(0xffffffffu, ag[m], off);
+          au[m] += __shfl_down_sync(0xffffffffu, au[m], off);
+        }}
+      }}
+      if (lane == 0) {{
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {{
+          if (m < cnt) {{
+            float gv = ag[m] * sc_g;
+            float uv = au[m] * sc_u;
+            out[(unsigned long long)sh_pairs[m] * O + o] = (gv / (1.0f + expf(-gv))) * uv;
+          }}
         }}
       }}
     }}
@@ -2062,7 +2072,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   int warp_id = tid >> 5;
   int lane = tid & 31;
 
-  __shared__ float sh_mid[LR];
+  __shared__ __align__(16) float sh_mid[LR];
   for (int idx = tid; idx < LR; idx += 128) {{
     sh_mid[idx] = mix_mid[(unsigned long long)r * LR + idx];
   }}
@@ -2458,7 +2468,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   int j = tid >= CODE_B ? (tid - CODE_B) : tid;
   const unsigned char* src = raw_in + (unsigned long long)row * ROW_B;
   float sc = decode_e4m3fn_pos(src[CODE_B + (j >> 3)]) * scale2[0];
-  float2 v = hw_fp4x2_to_f2(src[j]);
+  float2 v = fp4x2_to_f2(src[j]);
   float* dst = out + (unsigned long long)row * ROW_DIM + j * 2;
   dst[0] = v.x * sc;
   dst[1] = v.y * sc;
@@ -3930,8 +3940,6 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   const float* sc_row = idx_scores + (unsigned long long)t_local * MAX_BLKS;
   int n_blocks = end_pos / CR;
   int k_pick = (BLOCK_TOPK < n_blocks) ? BLOCK_TOPK : n_blocks;
-  int n4 = n_blocks >> 2;
-  const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
 
   __shared__ unsigned int hist[2048];
   __shared__ unsigned int sh_prefix;
@@ -3962,22 +3970,32 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     __syncthreads();
 
     unsigned int zero_cnt = 0u;
-    for (int i4 = tid; i4 < n4; i4 += 256) {{
-      float4 fv = sc4[i4];
-      unsigned int b0 = (fv.x <= 0.0f) ? 0u : __float_as_uint(fv.x);
-      unsigned int b1 = (fv.y <= 0.0f) ? 0u : __float_as_uint(fv.y);
-      unsigned int b2 = (fv.z <= 0.0f) ? 0u : __float_as_uint(fv.z);
-      unsigned int b3 = (fv.w <= 0.0f) ? 0u : __float_as_uint(fv.w);
-      if ((b0 & pmask) == prefix) {{ unsigned int bn = (b0 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
-      if ((b1 & pmask) == prefix) {{ unsigned int bn = (b1 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
-      if ((b2 & pmask) == prefix) {{ unsigned int bn = (b2 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
-      if ((b3 & pmask) == prefix) {{ unsigned int bn = (b3 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
-    }}
-    int rem_start = n4 << 2;
-    if (rem_start + tid < n_blocks) {{
-      float v = sc_row[rem_start + tid];
-      unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
-      if ((bits & pmask) == prefix) {{ unsigned int bn = (bits >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+    if constexpr ((MAX_BLKS & 3) == 0) {{
+      int n4 = n_blocks >> 2;
+      const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+      for (int i4 = tid; i4 < n4; i4 += 256) {{
+        float4 fv = sc4[i4];
+        unsigned int b0 = (fv.x <= 0.0f) ? 0u : __float_as_uint(fv.x);
+        unsigned int b1 = (fv.y <= 0.0f) ? 0u : __float_as_uint(fv.y);
+        unsigned int b2 = (fv.z <= 0.0f) ? 0u : __float_as_uint(fv.z);
+        unsigned int b3 = (fv.w <= 0.0f) ? 0u : __float_as_uint(fv.w);
+        if ((b0 & pmask) == prefix) {{ unsigned int bn = (b0 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        if ((b1 & pmask) == prefix) {{ unsigned int bn = (b1 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        if ((b2 & pmask) == prefix) {{ unsigned int bn = (b2 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        if ((b3 & pmask) == prefix) {{ unsigned int bn = (b3 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+      }}
+      int rem_start = n4 << 2;
+      if (rem_start + tid < n_blocks) {{
+        float v = sc_row[rem_start + tid];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if ((bits & pmask) == prefix) {{ unsigned int bn = (bits >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+      }}
+    }} else {{
+      for (int i = tid; i < n_blocks; i += 256) {{
+        float v = sc_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if ((bits & pmask) == prefix) {{ unsigned int bn = (bits >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+      }}
     }}
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
@@ -4955,12 +4973,13 @@ def build_bf16_hc_mix_src(D: int, HC: int, LR: int) -> tuple[str, str]:
 
 
 def build_ple_nvfp4_decode_src(n_rows: int, rows_per_tok: int = 16, has_pb: bool = False,
-                               row_dim: int = 128) -> tuple[str, str]:
+                               row_dim: int = 128, use_hw: bool = True) -> tuple[str, str]:
   assert row_dim % 16 == 0
-  name = f"q4_ple_nvfp4_decode_{n_rows}_{rows_per_tok}_{row_dim}_{int(has_pb)}"
+  name = f"q4_ple_nvfp4_decode_{n_rows}_{rows_per_tok}_{row_dim}_{int(has_pb)}_{int(use_hw)}"
+  dot_hdr = _NVFP4_SEP_DOT_HW if use_hw else _NVFP4_SEP_DOT_SW
   pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
   row_lim_expr = "min(N_ROWS, pos_buf[1] * ROWS_PER_TOK)" if has_pb else "N_ROWS"
-  src = _COMMON_DECODE_HELPERS + _HW_FP4_HELPER + _PLE_NVFP4_DECODE_TMPL.format(
+  src = _COMMON_DECODE_HELPERS + dot_hdr + _PLE_NVFP4_DECODE_TMPL.format(
     name=name, threads=row_dim, n_rows=n_rows, rows_per_tok=rows_per_tok,
     row_dim=row_dim, pb_param=pb_param, row_lim_expr=row_lim_expr,
   )
@@ -5617,6 +5636,7 @@ def cuda_quant_nvfp4(x: Tensor, pos_buf: Tensor | None = None, rows_per_tok: int
   m_rows = int(x.numel()) // I
   dev = x.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_hw_fp4(dev), f"Blackwell HW FP4 support required for cuda_quant_nvfp4, got {dev}"
   has_pb = pos_buf is not None
   name, src = build_quant_nvfp4_src(m_rows, I, rows_per_tok, has_pb)
   lib = _compile_cuda_fp4(dev, name, src)
@@ -5702,6 +5722,7 @@ def cuda_nvfp4_moe_grouped_fp4tc_gu(
   """Native Blackwell sm_121a m16n8k64 NVFP4 TC grouped fused gate+up+SiLU, outputting rank-ordered [M*K, O] FP32."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_sm12x_block_scaled_mma(dev), f"SM12x block-scaled MMA required for cuda_nvfp4_moe_grouped_fp4tc_gu, got {dev}"
   O = int(wg_u8.shape[1])
   I = int(wg_u8.shape[2]) * 2
   assert I % 64 == 0 and O % 64 == 0
@@ -5735,6 +5756,7 @@ def cuda_nvfp4_moe_grouped_fp4tc_down_add(
   """Native Blackwell sm_121a m16n8k64 NVFP4 TC grouped down_proj with weighted atomicAdd into out_buf [M, O]."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_sm12x_block_scaled_mma(dev), f"SM12x block-scaled MMA required for cuda_nvfp4_moe_grouped_fp4tc_down_add, got {dev}"
   O = int(wd_u8.shape[1])
   I = int(wd_u8.shape[2]) * 2
   assert I % 64 == 0 and O % 128 == 0
@@ -5854,6 +5876,7 @@ def cuda_mxfp8_dense_gemm_128x128_hw(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor
   """Native Blackwell sm_121a m16n8k32.kind::mxf8f6f4 128x128 double-buffered L2-swizzled Dense GEMM (supports native w_scale and non-multiple-of-128 O)."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_sm12x_block_scaled_mma(dev), f"SM12x block-scaled MMA required for cuda_mxfp8_dense_gemm_128x128_hw, got {dev}"
   O, I = (int(d) for d in w_u8.shape)
   M = int(x.shape[0])
   assert I % 64 == 0 and O % 2 == 0 and int(x.shape[-1]) == I
@@ -5927,7 +5950,7 @@ def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: 
     return cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
   if M < 4:
     return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
-  if M >= 128 and I % 64 == 0 and O % 2 == 0 and _supports_hw_fp4(dev):
+  if M >= 128 and I % 64 == 0 and O % 2 == 0 and _supports_sm12x_block_scaled_mma(dev):
     return cuda_mxfp8_dense_gemm_128x128_hw(w_u8, w_scale_u8, x, pos_buf=pos_buf)
   if M >= 16:
     return cuda_mxfp8_dense_gemm_tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
@@ -6386,8 +6409,9 @@ def cuda_nvfp4_ple_decode(raw_rows_u8: Tensor, scale2_f32: Tensor,
   assert n_rows > 0
   has_pb = pos_buf is not None
 
-  name, src = build_ple_nvfp4_decode_src(n_rows, rows_per_tok=rows_per_tok, has_pb=has_pb, row_dim=row_dim)
-  lib = _compile_cuda_fp4(dev, name, src)
+  use_hw = _supports_hw_fp4(dev)
+  name, src = build_ple_nvfp4_decode_src(n_rows, rows_per_tok=rows_per_tok, has_pb=has_pb, row_dim=row_dim, use_hw=use_hw)
+  lib = _compile_cuda_fp4(dev, name, src) if use_hw else _compile_cuda(dev, name, src)
 
   r_c = _as_contig(raw_rows_u8, dtypes.uint8)
   s2_c = _as_contig(scale2_f32, dtypes.float32)
@@ -9719,6 +9743,7 @@ def cuda_nvfp4_moe_tiled_bf16tc_gu(
   """Lossless W4A16 BF16-TC MoE Prefill (WN=8, K_CHUNK=128, TILE_M=64, outputs rank-ordered [M*K, O])."""
   dev = wg_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_hw_fp4(dev), f"Blackwell HW FP4 support required for cuda_nvfp4_moe_tiled_bf16tc_gu, got {dev}"
   O = int(wg_u8.shape[1])
   I = int(wg_u8.shape[2]) * 2
   assert O % 64 == 0 and I % 128 == 0
@@ -9751,6 +9776,7 @@ def cuda_nvfp4_moe_tiled_bf16tc_down(
   """Lossless W4A16 BF16-TC MoE Prefill Down (zero atomics, 100% deterministic 128B coalesced write to [M, K, O])."""
   dev = wd_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_hw_fp4(dev), f"Blackwell HW FP4 support required for cuda_nvfp4_moe_tiled_bf16tc_down, got {dev}"
   O = int(wd_u8.shape[1])
   I = int(wd_u8.shape[2]) * 2
   assert O % 64 == 0 and I % 128 == 0
@@ -9897,11 +9923,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       int sub_l = idx & 63;
       const float4* xp = reinterpret_cast<const float4*>(x + (unsigned long long)m * I + k_base + sub_l * 16);
       float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-      __half2 ha[4] = {{
+      alignas(16) __half2 ha[4] = {{
         __floats2half2_rn(x0.x, x0.y), __floats2half2_rn(x0.z, x0.w),
         __floats2half2_rn(x1.x, x1.y), __floats2half2_rn(x1.z, x1.w)
       }};
-      __half2 hb[4] = {{
+      alignas(16) __half2 hb[4] = {{
         __floats2half2_rn(x2.x, x2.y), __floats2half2_rn(x2.z, x2.w),
         __floats2half2_rn(x3.x, x3.y), __floats2half2_rn(x3.z, x3.w)
       }};
@@ -10033,11 +10059,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       int sub_l = idx & 31;
       const float4* xp = reinterpret_cast<const float4*>(x + (unsigned long long)m * I + k_base + sub_l * 16);
       float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-      __half2 ha[4] = {{
+      alignas(16) __half2 ha[4] = {{
         __floats2half2_rn(x0.x, x0.y), __floats2half2_rn(x0.z, x0.w),
         __floats2half2_rn(x1.x, x1.y), __floats2half2_rn(x1.z, x1.w)
       }};
-      __half2 hb[4] = {{
+      alignas(16) __half2 hb[4] = {{
         __floats2half2_rn(x2.x, x2.y), __floats2half2_rn(x2.z, x2.w),
         __floats2half2_rn(x3.x, x3.y), __floats2half2_rn(x3.z, x3.w)
       }};
@@ -10644,7 +10670,7 @@ def cuda_gdn_recurrence_verify_ro(
   B, T_v, C = (int(d) for d in conv_out.shape)
   cache_tv = int(step_cache.shape[1])
   cache_stride = h_k * 128 + h_v * 128 + 2 * h_v
-  assert C == h_k * 256 + h_v * 128 and h_v % h_k == 0 and cache_tv >= T_v
+  assert C == h_k * 256 + h_v * 128 and h_v % h_k == 0 and h_v % 2 == 0 and cache_tv >= T_v
   assert int(step_cache.shape[0]) >= B and int(step_cache.shape[2]) == cache_stride
   assert tuple(int(d) for d in state_base.shape[1:]) == (h_v, 128, 128)
   stride_use = h_v if ba_stride is None else int(ba_stride)
@@ -10681,6 +10707,7 @@ def cuda_gdn_recurrence_commit(
   B = int(commit_meta.shape[0])
   cache_tv = int(step_cache.shape[1])
   cache_stride = h_k * 128 + h_v * 128 + 2 * h_v
+  assert h_v % 2 == 0
   assert int(step_cache.shape[0]) >= B and int(step_cache.shape[2]) == cache_stride
   assert tuple(int(d) for d in state_base.shape[1:]) == (h_v, 128, 128)
 

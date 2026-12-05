@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from tinygrad import Device, Tensor, dtypes
@@ -49,12 +51,18 @@ from cuda_kernels_qwen4 import (
   cuda_qsa_indexer_topk,
   cuda_qsa_prep_and_cache_update_fused,
   cuda_qsa_update_idx_blocks,
+  cuda_quant_mxfp8,
   cuda_quant_nvfp4,
   cuda_rmsnorm_gated_sigmoid,
   cuda_router_topk,
   get_kernel_sources,
 )
+from cuda_runtime import (
+  _supports_hw_fp4,
+  _supports_sm12x_block_scaled_mma,
+)
 from ple_nvme import (
+  PLEPrefetcher,
   PLEStorage,
   batch_row_ids,
   count_resident_pages,
@@ -656,6 +664,109 @@ class TestM0Qwen4(unittest.TestCase):
     ):
       enc = tok.encode(sample, allow_special=False)
       self.assertEqual(tok.decode(enc), sample)
+
+  def test_09_driver_and_kernel_hardening_regressions(self):
+    rng = np.random.default_rng(202612059)
+
+    # 1. SM100 (B200) vs SM12x (RTX 5090 / GB10) block-scaled MMA predicate split
+    self.assertTrue(_supports_hw_fp4("CUDA"))
+    self.assertTrue(_supports_sm12x_block_scaled_mma("CUDA"))
+    with patch("cuda_runtime._cuda_target_cached", return_value="sm_100"):
+      self.assertTrue(_supports_hw_fp4("CUDA"))
+      self.assertFalse(_supports_sm12x_block_scaled_mma("CUDA"))
+    with patch("cuda_runtime._cuda_target_cached", return_value="sm_120"):
+      self.assertTrue(_supports_hw_fp4("CUDA"))
+      self.assertTrue(_supports_sm12x_block_scaled_mma("CUDA"))
+
+    # 2. CTA barrier deadlock regression: O=257 (O % 4 != 0) on grouped NVFP4 MoE gate_up_silu
+    E, K, M, O_odd, I_dim = 4, 2, 2, 257, 256
+    wg_l, sg_l, s2g_l, wu_l, su_l, s2u_l = [], [], [], [], [], []
+    wg_dq, wu_dq = [], []
+    for _ in range(E):
+      w_g = (rng.standard_normal((O_odd, I_dim)) * 0.05).astype(np.float32)
+      w_u = (rng.standard_normal((O_odd, I_dim)) * 0.05).astype(np.float32)
+      q_g, s_g, c_g = quantize_nvfp4_np(w_g)
+      q_u, s_u, c_u = quantize_nvfp4_np(w_u)
+      wg_l.append(q_g); sg_l.append(s_g); s2g_l.append(c_g)
+      wu_l.append(q_u); su_l.append(s_u); s2u_l.append(c_u)
+      wg_dq.append(dequant_nvfp4(q_g, s_g, float(c_g)).astype(np.float64))
+      wu_dq.append(dequant_nvfp4(q_u, s_u, float(c_u)).astype(np.float64))
+    sel_odd = np.array([[0, 1], [1, 3]], dtype=np.int32)
+    x_odd = (rng.standard_normal((M, I_dim)) * 0.25).astype(np.float32)
+    pb_moe = Tensor(np.array([0, M, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    ep, sp = cuda_moe_group_sort(Tensor(sel_odd, device="CUDA"), pb_moe, E=E, K=K, M=M)
+    got_odd = cuda_nvfp4_moe_grouped_gate_up_silu(
+      Tensor(np.stack(wg_l), device="CUDA"), Tensor(np.stack(sg_l), device="CUDA"), Tensor(np.array(s2g_l, dtype=np.float32), device="CUDA"),
+      Tensor(np.stack(wu_l), device="CUDA"), Tensor(np.stack(su_l), device="CUDA"), Tensor(np.array(s2u_l, dtype=np.float32), device="CUDA"),
+      Tensor(x_odd, device="CUDA"), ep, sp, E=E, K=K, M=M,
+    ).numpy()
+    ref_odd = np.zeros((M * K, O_odd), dtype=np.float64)
+    for mi in range(M):
+      for ki in range(K):
+        e = int(sel_odd[mi, ki])
+        gv = x_odd[mi].astype(np.float64) @ wg_dq[e].T
+        uv = x_odd[mi].astype(np.float64) @ wu_dq[e].T
+        ref_odd[mi * K + ki] = (gv / (1.0 + np.exp(-gv))) * uv
+    cos_odd = float(np.dot(got_odd.reshape(-1).astype(np.float64), ref_odd.reshape(-1)) /
+                    (np.linalg.norm(got_odd.astype(np.float64)) * np.linalg.norm(ref_odd) + 1e-18))
+    self.assertGreater(cos_odd, 0.9999, f"Odd-O grouped MoE cos={cos_odd}")
+
+    # 3. Misaligned float4 load regression: max_blocks=625 (non-4-aligned) on QSA radix top-k
+    T_q, max_blks, budget = 4, 625, 256
+    iq_t = Tensor(rng.standard_normal((1, T_q, 4, 128)).astype(np.float32), device="CUDA").realize()
+    blk_t = Tensor(rng.standard_normal((1, max_blks, 128)).astype(np.float16), device="CUDA").realize()
+    pb_t = Tensor(np.array([2400, T_q, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    sel_blks, sel_m = cuda_qsa_indexer_topk(iq_t, blk_t, pb_t, budget, 4, 4, 128)
+    sb_np, sm_np = sel_blks.numpy(), sel_m.numpy()
+    self.assertEqual(sb_np.shape, (T_q, budget // 4))
+    self.assertTrue(np.all(sm_np[:, 0] == budget // 4))
+    self.assertTrue(np.all((sb_np >= 0) & (sb_np < max_blks)))
+
+    # 4. Sub-warp divergent shuffle regression: I=192 (I % 128 == 64) in cuda_quant_mxfp8
+    x_192 = (rng.standard_normal((4, 192)) * 0.5).astype(np.float32)
+    q8_t, s8_t = cuda_quant_mxfp8(Tensor(x_192, device="CUDA"))
+    dq_192 = dequant_mxfp8(q8_t.numpy(), s8_t.numpy()).astype(np.float64)
+    cos_192 = float(np.dot(dq_192.reshape(-1), x_192.reshape(-1).astype(np.float64)) /
+                    (np.linalg.norm(dq_192) * np.linalg.norm(x_192.astype(np.float64)) + 1e-18))
+    self.assertGreater(cos_192, 0.999, f"I=192 quant_mxfp8 cos={cos_192}")
+
+    # 5. NVFP4 PLE decode SW fallback (use_hw=False) vs HW (use_hw=True)
+    n_ple = 16
+    ple_f32 = (rng.standard_normal((n_ple, 128)) * 0.25).astype(np.float32)
+    p4_w, p4_s, p4_s2 = quantize_nvfp4_np(ple_f32)
+    ple_raw = Tensor(np.concatenate([p4_w, p4_s], axis=-1), device="CUDA").realize()
+    p4_s2_t = Tensor([float(p4_s2)], dtype=dtypes.float32, device="CUDA").realize()
+    out_hw = cuda_nvfp4_ple_decode(ple_raw, p4_s2_t, row_dim=128).numpy()
+    with patch("cuda_kernels_qwen4._supports_hw_fp4", return_value=False):
+      out_sw = cuda_nvfp4_ple_decode(ple_raw, p4_s2_t, row_dim=128).numpy()
+    self.assertLess(float(np.max(np.abs(out_hw - out_sw))), 1e-3)
+
+    # 6. PLEPrefetcher full-queue early cancellation must exit quickly (< 0.5s) without 5s deadlock
+    #    plus vectorized count_resident_pages check
+    test_bin = SCRATCH / f"hardening_ple_{os.getpid()}.bin"
+    total_rows = 256
+    payload = rng.integers(0, 255, size=(total_rows, 132), dtype=np.uint8)
+    raw_bytes = payload.tobytes()
+    test_bin.write_bytes(raw_bytes + b"\x00" * ((-len(raw_bytes)) % 4096))
+    fd_ev = os.open(str(test_bin), os.O_RDONLY)
+    try:
+      os.fsync(fd_ev)
+      os.posix_fadvise(fd_ev, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+      os.close(fd_ev)
+    self.assertEqual(count_resident_pages(test_bin), 0)
+    st = PLEStorage.from_flat_file(test_bin, total_rows=total_rows, fmt="mxfp8", max_cache_bytes=16384, use_o_direct=True)
+    try:
+      chunks = [rng.integers(0, total_rows, size=(4, 16), dtype=np.int64) for _ in range(20)]
+      with PLEPrefetcher(st, chunks, max_ahead=2) as pf:
+        time.sleep(0.05)  # allow producer to fill bounded queue
+        t_exit0 = time.perf_counter()
+      t_exit = time.perf_counter() - t_exit0
+      self.assertLess(t_exit, 0.5, f"PLEPrefetcher cancel stalled for {t_exit:.3f}s")
+      self.assertEqual(count_resident_pages(test_bin), 0)
+    finally:
+      st.close()
+      test_bin.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

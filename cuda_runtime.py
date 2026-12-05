@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import inspect
+import os
+import shutil
 import time
 
 import numpy as np
@@ -52,11 +55,60 @@ def _supports_hw_fp4(device: str) -> bool:
   return t is not None and t.startswith(("sm_100", "sm_120", "sm_121"))
 
 
+def _supports_sm12x_block_scaled_mma(device: str) -> bool:
+  """Return True only on SM12x (sm_120/sm_121) targets that support warp-level mma.sync...block_scale."""
+  t = _cuda_target_cached(device)
+  return t is not None and t.startswith(("sm_120", "sm_121"))
+
+
 @functools.cache
-def _cuda_arch_a_compiler(device: str):
+def _cuda_arch_a_compiler_cached(device: str, arch_override: str):
   with Context(ALLOW_DEVICE_USAGE=1):
     dev = Device[device]
-    return type(dev.renderer.compiler)(f"{dev.arch}a")
+    raw = (arch_override or str(dev.arch)).strip()
+    arch_a = f"{raw.rstrip('af')}a"
+    c = dev.renderer.compiler
+    c_cls = type(c)
+    params = inspect.signature(c_cls.__init__).parameters
+    kwargs: dict[str, object] = {}
+    if "ptx" in params and hasattr(c, "ptx"):
+      kwargs["ptx"] = c.ptx
+    if "cache_key" in params:
+      if hasattr(c, "cache_key"):
+        kwargs["cache_key"] = c.cache_key
+      elif hasattr(dev.renderer, "target") and hasattr(dev.renderer.target, "device"):
+        kwargs["cache_key"] = str(dev.renderer.target.device).lower()
+      else:
+        kwargs["cache_key"] = device.split(":")[0].lower()
+    if "extra_options" in params and hasattr(c, "extra_options"):
+      kwargs["extra_options"] = list(c.extra_options)
+    return c_cls(arch_a, **kwargs)
+
+
+def _cuda_arch_a_compiler(device: str):
+  override = os.environ.get("QWEN4_NVCC_ARCH", "").strip()
+  return _cuda_arch_a_compiler_cached(device, override)
+
+
+def validate_cuda_runtime_env(device: str) -> None:
+  """Verify DEV=CUDA with CUDARenderer and check clang availability when HCQ_RUNTIME_DEV uses CLANG."""
+  if not isinstance(device, str) or device.split(":")[0] != "CUDA":
+    raise RuntimeError(
+      f"Unsupported device {device!r}: custom CUDA C kernels and CUDA Graph runners require DEV=CUDA "
+      "(DEV=NV and non-CUDA backends are not supported)."
+    )
+  with Context(ALLOW_DEVICE_USAGE=1):
+    renderer = Device[device].renderer
+  if not isinstance(renderer, CUDARenderer):
+    raise RuntimeError(
+      f"Unsupported CUDA renderer {type(renderer).__name__} on {device!r}: "
+      "requires CUDARenderer (use DEV=CUDA, not CUDA:PTX or DEV=NV)."
+    )
+  hcq_dev = os.environ.get("HCQ_RUNTIME_DEV", "")
+  if "CLANG" in hcq_dev.upper() and shutil.which("clang") is None:
+    raise RuntimeError(
+      f"HCQ_RUNTIME_DEV={hcq_dev!r} requests CLANG, but 'clang' was not found in PATH."
+    )
 
 
 @functools.cache
@@ -79,7 +131,7 @@ __device__ __forceinline__ float2 hw_fp4x2_to_f2(unsigned int byte_val) {
 
 
 def _capture_strip_and_instantiate(dev, stream, launch_cb) -> tuple[object, int, int]:
-  """Capture a CUDA Graph on stream, preserve/restore timeline state, strip MEM_OP nodes, and rewire dependencies."""
+  """Capture a CUDA Graph on stream, preserve/restore timeline state, strip BATCH_MEM_OP/EMPTY nodes, and rewire dependencies."""
   from tinygrad.runtime.autogen import cuda
   from tinygrad.runtime.ops_cuda import check
 
@@ -94,48 +146,150 @@ def _capture_strip_and_instantiate(dev, stream, launch_cb) -> tuple[object, int,
 
   graph = cuda.CUgraph()
   gexec = cuda.CUgraphExec()
-  check(cuda.cuStreamBeginCapture_v2(stream, cuda.CU_STREAM_CAPTURE_MODE_RELAXED))
-  launch_cb()
-  check(cuda.cuStreamEndCapture(stream, ctypes.byref(graph)))
-  if has_tl and tl_view is not None:
-    for idx_b, bv in enumerate(saved_tl):
-      tl_view[idx_b] = bv
+  capturing = False
+  try:
+    check(cuda.cuStreamBeginCapture_v2(stream, cuda.CU_STREAM_CAPTURE_MODE_RELAXED))
+    capturing = True
+    with Context(DEBUG=0, PROFILE=0):
+      launch_cb()
+    capturing = False
+    check(cuda.cuStreamEndCapture(stream, ctypes.byref(graph)))
+  except BaseException:
+    if capturing:
+      tmp_graph = cuda.CUgraph()
+      try:
+        cuda.cuStreamEndCapture(stream, ctypes.byref(tmp_graph))
+      except Exception:
+        pass
+      if bool(tmp_graph):
+        try:
+          cuda.cuGraphDestroy(tmp_graph)
+        except Exception:
+          pass
+    elif bool(graph):
+      try:
+        cuda.cuGraphDestroy(graph)
+      except Exception:
+        pass
+    raise
+  finally:
+    if has_tl and tl_view is not None and saved_tl:
+      tl_view[:len(saved_tl)] = saved_tl
 
-  num = ctypes.c_size_t(0)
-  check(cuda.cuGraphGetNodes(graph, None, ctypes.byref(num)))
-  nodes = (cuda.CUgraphNode * num.value)()
-  check(cuda.cuGraphGetNodes(graph, nodes, ctypes.byref(num)))
-  keep_types = (cuda.CU_GRAPH_NODE_TYPE_KERNEL, cuda.CU_GRAPH_NODE_TYPE_MEMCPY, cuda.CU_GRAPH_NODE_TYPE_MEMSET)
-  kept = 0
-  stripped = 0
-  for i in range(num.value):
-    nt = cuda.CUgraphNodeType()
-    check(cuda.cuGraphNodeGetType(nodes[i], ctypes.byref(nt)))
-    if nt.value in keep_types:
-      kept += 1
+  def _node_ptr(node) -> int:
+    val = ctypes.cast(node, ctypes.c_void_p).value
+    return int(val) if val is not None else 0
+
+  get_deps_fn = cuda.cuGraphNodeGetDependencies
+  get_deps_4 = len(getattr(get_deps_fn, "argtypes", ()) or ()) >= 4
+
+  def _get_deps(node, arr, count_ref) -> None:
+    if get_deps_4:
+      check(get_deps_fn(node, arr, None, count_ref))
     else:
-      stripped += 1
-      n_in, n_out = ctypes.c_size_t(0), ctypes.c_size_t(0)
-      check(cuda.cuGraphNodeGetDependencies(nodes[i], None, ctypes.byref(n_in)))
-      check(cuda.cuGraphNodeGetDependentNodes(nodes[i], None, ctypes.byref(n_out)))
-      if n_in.value > 0 and n_out.value > 0:
-        in_arr = (cuda.CUgraphNode * n_in.value)()
-        out_arr = (cuda.CUgraphNode * n_out.value)()
-        check(cuda.cuGraphNodeGetDependencies(nodes[i], in_arr, ctypes.byref(n_in)))
-        check(cuda.cuGraphNodeGetDependentNodes(nodes[i], out_arr, ctypes.byref(n_out)))
-        pairs_from = (cuda.CUgraphNode * (n_in.value * n_out.value))()
-        pairs_to = (cuda.CUgraphNode * (n_in.value * n_out.value))()
-        p_idx = 0
-        for a in range(n_in.value):
-          for b in range(n_out.value):
-            pairs_from[p_idx] = in_arr[a]
-            pairs_to[p_idx] = out_arr[b]
-            p_idx += 1
-        check(cuda.cuGraphAddDependencies(graph, pairs_from, pairs_to, p_idx))
-      check(cuda.cuGraphDestroyNode(nodes[i]))
+      check(get_deps_fn(node, arr, count_ref))
 
-  check(cuda.cuGraphInstantiate_v2(ctypes.byref(gexec), graph, None, None, 0))
-  check(cuda.cuGraphDestroy(graph))
+  get_dnts_fn = cuda.cuGraphNodeGetDependentNodes
+  get_dnts_4 = len(getattr(get_dnts_fn, "argtypes", ()) or ()) >= 4
+
+  def _get_dependents(node, arr, count_ref) -> None:
+    if get_dnts_4:
+      check(get_dnts_fn(node, arr, None, count_ref))
+    else:
+      check(get_dnts_fn(node, arr, count_ref))
+
+  add_deps_fn = cuda.cuGraphAddDependencies
+  add_deps_5 = len(getattr(add_deps_fn, "argtypes", ()) or ()) >= 5
+
+  def _add_deps(from_arr, to_arr, count: int) -> None:
+    if add_deps_5:
+      check(add_deps_fn(graph, from_arr, to_arr, None, count))
+    else:
+      check(add_deps_fn(graph, from_arr, to_arr, count))
+
+  try:
+    num = ctypes.c_size_t(0)
+    check(cuda.cuGraphGetNodes(graph, None, ctypes.byref(num)))
+    nodes = (cuda.CUgraphNode * num.value)()
+    check(cuda.cuGraphGetNodes(graph, nodes, ctypes.byref(num)))
+    keep_types = (cuda.CU_GRAPH_NODE_TYPE_KERNEL, cuda.CU_GRAPH_NODE_TYPE_MEMCPY, cuda.CU_GRAPH_NODE_TYPE_MEMSET)
+    strip_types_list = [cuda.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP]
+    if hasattr(cuda, "CU_GRAPH_NODE_TYPE_EMPTY"):
+      strip_types_list.append(cuda.CU_GRAPH_NODE_TYPE_EMPTY)
+    strip_types = tuple(strip_types_list)
+
+    kept = 0
+    strip_nodes = []
+    for i in range(num.value):
+      node = nodes[i]
+      nt = cuda.CUgraphNodeType()
+      check(cuda.cuGraphNodeGetType(node, ctypes.byref(nt)))
+      if nt.value in keep_types:
+        kept += 1
+      elif nt.value in strip_types:
+        strip_nodes.append(node)
+      else:
+        raise RuntimeError(
+          f"Unexpected CUDA graph node type {nt.value} during capture; "
+          "refusing to silently strip non-BATCH_MEM_OP/EMPTY node"
+        )
+
+    stripped = len(strip_nodes)
+    if strip_nodes:
+      seen_edges: set[tuple[int, int]] = set()
+      for i in range(num.value):
+        src_node = nodes[i]
+        src_ptr = _node_ptr(src_node)
+        n_dep = ctypes.c_size_t(0)
+        _get_dependents(src_node, None, ctypes.byref(n_dep))
+        if n_dep.value > 0:
+          dep_arr = (cuda.CUgraphNode * n_dep.value)()
+          _get_dependents(src_node, dep_arr, ctypes.byref(n_dep))
+          for j in range(n_dep.value):
+            seen_edges.add((src_ptr, _node_ptr(dep_arr[j])))
+
+      for sn in strip_nodes:
+        n_in, n_out = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        _get_deps(sn, None, ctypes.byref(n_in))
+        _get_dependents(sn, None, ctypes.byref(n_out))
+        if n_in.value > 0 and n_out.value > 0:
+          in_arr = (cuda.CUgraphNode * n_in.value)()
+          out_arr = (cuda.CUgraphNode * n_out.value)()
+          _get_deps(sn, in_arr, ctypes.byref(n_in))
+          _get_dependents(sn, out_arr, ctypes.byref(n_out))
+          new_pairs = []
+          for a in range(n_in.value):
+            p_node = in_arr[a]
+            p_ptr = _node_ptr(p_node)
+            for b in range(n_out.value):
+              c_node = out_arr[b]
+              c_ptr = _node_ptr(c_node)
+              if p_ptr == c_ptr:
+                continue
+              edge = (p_ptr, c_ptr)
+              if edge not in seen_edges:
+                seen_edges.add(edge)
+                new_pairs.append((p_node, c_node))
+          if new_pairs:
+            pairs_from = (cuda.CUgraphNode * len(new_pairs))()
+            pairs_to = (cuda.CUgraphNode * len(new_pairs))()
+            for p_idx, (p_node, c_node) in enumerate(new_pairs):
+              pairs_from[p_idx] = p_node
+              pairs_to[p_idx] = c_node
+            _add_deps(pairs_from, pairs_to, len(new_pairs))
+        check(cuda.cuGraphDestroyNode(sn))
+
+    if hasattr(cuda, "cuGraphInstantiateWithFlags"):
+      check(cuda.cuGraphInstantiateWithFlags(ctypes.byref(gexec), graph, 0))
+    else:
+      check(cuda.cuGraphInstantiate_v2(ctypes.byref(gexec), graph, None, None, 0))
+  finally:
+    if bool(graph):
+      try:
+        cuda.cuGraphDestroy(graph)
+      except Exception:
+        pass
+
   return gexec, kept, stripped
 
 
@@ -156,13 +310,35 @@ def _alloc_pinned_np(dev, shape: tuple[int, ...], dtype) -> tuple[np.ndarray, ct
   return arr, ptr
 
 
+def _sync_stream_safe(dev, stream) -> None:
+  """Synchronize stream before destroying graphs/events or freeing pinned memory, safely guarded for teardown."""
+  if dev is None or stream is None:
+    return
+  try:
+    from tinygrad.runtime.autogen import cuda
+    cuda.cuCtxSetCurrent(dev.context)
+    cuda.cuStreamSynchronize(stream)
+  except Exception:
+    pass
+
+
 def _free_pinned_ptr(dev, ptr: ctypes.c_void_p | None) -> None:
-  if ptr is None or not ptr.value:
+  if dev is None or ptr is None:
+    return
+  try:
+    val = ptr.value
+  except Exception:
+    return
+  if not val:
     return
   try:
     from tinygrad.runtime.autogen import cuda
     cuda.cuCtxSetCurrent(dev.context)
     cuda.cuMemFreeHost(ptr)
+  except Exception:
+    pass
+  try:
+    ptr.value = 0
   except Exception:
     pass
 
@@ -179,34 +355,62 @@ class Qwen4DecodeGraphRunner:
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
     self.top_k_out = int(top_k_out)
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
-
-    ple_rows = max(self.num_ple_heads, 1)
-    self.emb_buf = Tensor.zeros((1, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.mid_hx_buf = Tensor.zeros((1, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
-    self.logits_buf = Tensor.zeros((1, self.vocab_size), dtype=dtypes.float32, device=device).realize()
-    self.out_tok_buf = Tensor.zeros((1,), dtype=dtypes.int32, device=device).realize()
-    self.top_vals_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.float32, device=device).realize()
-    self.top_idx_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.int32, device=device).realize()
-
-    self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (1, 1, self.hidden_size), np.float32)
-    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-    self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (4,), np.int32)
-    self._h_out, self._p_out = _alloc_pinned_np(self.dev, (1,), np.int32)
-    self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.float32)
-    self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.int32)
-
+    self.dev = None
+    self.stream = None
+    self.emb_buf = None
+    self.mid_hx_buf = None
+    self.ple_raw_buf = None
+    self.pos_buf = None
+    self.logits_buf = None
+    self.out_tok_buf = None
+    self.top_vals_buf = None
+    self.top_idx_buf = None
+    self._h_emb = None
+    self._h_ple = None
+    self._h_pos = None
+    self._h_out = None
+    self._h_topv = None
+    self._h_topi = None
+    self._p_emb = None
+    self._p_ple = None
+    self._p_pos = None
+    self._p_out = None
+    self._p_topv = None
+    self._p_topi = None
     self.gexec = None
     self.gexec_pre = None
     self.gexec_post = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
+    self.warmup_calls_overlapped = 0
     self.num_graph_nodes = 0
     self.num_graph_nodes_pre = 0
     self.num_graph_nodes_post = 0
     self.num_stripped_nodes = 0
+
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+
+      ple_rows = max(self.num_ple_heads, 1)
+      self.emb_buf = Tensor.zeros((1, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.mid_hx_buf = Tensor.zeros((1, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
+      self.logits_buf = Tensor.zeros((1, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+      self.out_tok_buf = Tensor.zeros((1,), dtype=dtypes.int32, device=device).realize()
+      self.top_vals_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+      self.top_idx_buf = Tensor.zeros((1, self.top_k_out), dtype=dtypes.int32, device=device).realize()
+
+      self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (1, 1, self.hidden_size), np.float32)
+      self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+      self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, (4,), np.int32)
+      self._h_out, self._p_out = _alloc_pinned_np(self.dev, (1,), np.int32)
+      self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.float32)
+      self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (1, self.top_k_out), np.int32)
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -249,6 +453,7 @@ class Qwen4DecodeGraphRunner:
           self.dev, self.stream,
           lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
+        self._captured_jits.append(jit_fn)
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec, self.stream))
@@ -273,7 +478,7 @@ class Qwen4DecodeGraphRunner:
 
     self._upload_emb_pos(emb_f32_np, seq_pos, slot_id=slot_id)
     if self.gexec_pre is None or self.gexec_post is None:
-      if self.warmup_calls < 2:
+      if self.warmup_calls_overlapped < 2:
         jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf)
         t_p0 = time.perf_counter()
         ple_raw_np = ple_fetch_cb()
@@ -281,12 +486,13 @@ class Qwen4DecodeGraphRunner:
         self._upload_ple(ple_raw_np)
         jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
-        self.warmup_calls += 1
+        self.warmup_calls_overlapped += 1
       else:
         self.gexec_pre, n_pre, s_pre = _capture_strip_and_instantiate(
           self.dev, self.stream,
           lambda: jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf),
         )
+        self._captured_jits.append(jit_pre)
         check(cuda.cuGraphLaunch(self.gexec_pre, self.stream))
         cuda.cuStreamQuery(self.stream)
         t_p0 = time.perf_counter()
@@ -297,6 +503,7 @@ class Qwen4DecodeGraphRunner:
           self.dev, self.stream,
           lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
+        self._captured_jits.append(jit_post)
         self.num_graph_nodes_pre = n_pre
         self.num_graph_nodes_post = n_post
         self.num_graph_nodes = n_pre + n_post
@@ -321,6 +528,7 @@ class Qwen4DecodeGraphRunner:
     return tok_id, None, (t_p1 - t_p0), (t_end - t_p1)
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
     from tinygrad.runtime.autogen import cuda
     for attr in ("gexec", "gexec_pre", "gexec_post"):
       g = getattr(self, attr, None)
@@ -331,15 +539,24 @@ class Qwen4DecodeGraphRunner:
         except Exception:
           pass
         setattr(self, attr, None)
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
     self._h_emb = None
     self._h_ple = None
     self._h_pos = None
     self._h_out = None
     self._h_topv = None
     self._h_topi = None
+    dev = getattr(self, "dev", None)
     for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_out", "_p_topv", "_p_topi"):
-      _free_pinned_ptr(self.dev, getattr(self, attr, None))
+      _free_pinned_ptr(dev, getattr(self, attr, None))
       setattr(self, attr, None)
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass
 
 
 class Qwen4PrefillGraphRunner:
@@ -359,23 +576,14 @@ class Qwen4PrefillGraphRunner:
     self.ple_row_bytes = int(ple_row_bytes)
     self.save_chunk_hx = bool(save_chunk_hx)
     self.num_dflash2_taps = int(num_dflash2_taps)
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
-
-    ple_rows = self.t_chunk * max(self.num_ple_heads, 1)
-    self.emb_buf = Tensor.zeros((1, self.t_chunk, self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
-    self.last_hx_buf = Tensor.zeros((1, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.chunk_hx_buf = (
-      Tensor.zeros((1, self.t_chunk, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
-      if self.save_chunk_hx else None
-    )
-    self.chunk_taps_bf16_buf = (
-      Tensor.zeros((1, self.t_chunk, self.num_dflash2_taps, self.hidden_size), dtype=dtypes.bfloat16, device=device).realize()
-      if self.num_dflash2_taps > 0 else None
-    )
-
+    self.dev = None
+    self.stream = None
+    self.emb_buf = None
+    self.ple_raw_buf = None
+    self.pos_buf = None
+    self.last_hx_buf = None
+    self.chunk_hx_buf = None
+    self.chunk_taps_bf16_buf = None
     self._h_emb: list[np.ndarray] = []
     self._p_emb: list[ctypes.c_void_p | None] = []
     self._h_ple: list[np.ndarray] = []
@@ -386,27 +594,48 @@ class Qwen4PrefillGraphRunner:
     self._slot_n_valid: list[int] = [0, 0]
     self._slot_in_use: list[bool] = [False, False]
     self._slot_events: list[object] = []
-
-    check(cuda.cuCtxSetCurrent(self.dev.context))
-    for _ in range(2):
-      he, pe = _alloc_pinned_np(self.dev, (1, self.t_chunk, self.hidden_size), np.float32)
-      hp, pp = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-      hpos, ppos = _alloc_pinned_np(self.dev, (4,), np.int32)
-      ev = cuda.CUevent()
-      check(cuda.cuEventCreate(ctypes.byref(ev), cuda.CU_EVENT_DISABLE_TIMING))
-      self._h_emb.append(he)
-      self._p_emb.append(pe)
-      self._h_ple.append(hp)
-      self._p_ple.append(pp)
-      self._h_pos.append(hpos)
-      self._p_pos.append(ppos)
-      self._slot_events.append(ev)
-
     self._in_flight = False
     self.gexec = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
     self.num_graph_nodes = 0
     self.num_stripped_nodes = 0
+
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+
+      ple_rows = self.t_chunk * max(self.num_ple_heads, 1)
+      self.emb_buf = Tensor.zeros((1, self.t_chunk, self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      self.pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
+      self.last_hx_buf = Tensor.zeros((1, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.chunk_hx_buf = (
+        Tensor.zeros((1, self.t_chunk, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
+        if self.save_chunk_hx else None
+      )
+      self.chunk_taps_bf16_buf = (
+        Tensor.zeros((1, self.t_chunk, self.num_dflash2_taps, self.hidden_size), dtype=dtypes.bfloat16, device=device).realize()
+        if self.num_dflash2_taps > 0 else None
+      )
+
+      check(cuda.cuCtxSetCurrent(self.dev.context))
+      for _ in range(2):
+        he, pe = _alloc_pinned_np(self.dev, (1, self.t_chunk, self.hidden_size), np.float32)
+        self._h_emb.append(he)
+        self._p_emb.append(pe)
+        hp, pp = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+        self._h_ple.append(hp)
+        self._p_ple.append(pp)
+        hpos, ppos = _alloc_pinned_np(self.dev, (4,), np.int32)
+        self._h_pos.append(hpos)
+        self._p_pos.append(ppos)
+        ev = cuda.CUevent()
+        check(cuda.cuEventCreate(ctypes.byref(ev), cuda.CU_EVENT_DISABLE_TIMING))
+        self._slot_events.append(ev)
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -481,6 +710,7 @@ class Qwen4PrefillGraphRunner:
           self.dev, self.stream,
           lambda: jit_fn(*args),
         )
+        self._captured_jits.append(jit_fn)
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
         check(cuda.cuStreamSynchronize(self.stream))
         self._slot_in_use[slot] = False
@@ -511,28 +741,48 @@ class Qwen4PrefillGraphRunner:
     return self.sync()
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
+    self._in_flight = False
+    if hasattr(self, "_slot_in_use"):
+      self._slot_in_use = [False, False]
     from tinygrad.runtime.autogen import cuda
-    if self.gexec is not None:
+    dev = getattr(self, "dev", None)
+    if getattr(self, "gexec", None) is not None:
       try:
-        cuda.cuCtxSetCurrent(self.dev.context)
+        if dev is not None:
+          cuda.cuCtxSetCurrent(dev.context)
         cuda.cuGraphExecDestroy(self.gexec)
       except Exception:
         pass
       self.gexec = None
-    for ev in self._slot_events:
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
+    for ev in getattr(self, "_slot_events", ()):
       try:
-        cuda.cuCtxSetCurrent(self.dev.context)
+        if dev is not None:
+          cuda.cuCtxSetCurrent(dev.context)
         cuda.cuEventDestroy_v2(ev)
       except Exception:
         pass
-    self._slot_events.clear()
-    self._h_emb.clear()
-    self._h_ple.clear()
-    self._h_pos.clear()
-    for plist in (self._p_emb, self._p_ple, self._p_pos):
+    if hasattr(self, "_slot_events"):
+      self._slot_events.clear()
+    if hasattr(self, "_h_emb"):
+      self._h_emb.clear()
+    if hasattr(self, "_h_ple"):
+      self._h_ple.clear()
+    if hasattr(self, "_h_pos"):
+      self._h_pos.clear()
+    for plist in (getattr(self, "_p_emb", ()), getattr(self, "_p_ple", ()), getattr(self, "_p_pos", ())):
       for p in plist:
-        _free_pinned_ptr(self.dev, p)
-      plist.clear()
+        _free_pinned_ptr(dev, p)
+      if isinstance(plist, list):
+        plist.clear()
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass
 
 
 class Qwen4BatchDecodeGraphRunner:
@@ -542,7 +792,6 @@ class Qwen4BatchDecodeGraphRunner:
                num_ple_heads: int = 16, ple_row_bytes: int = 72, batch_meta: bool = True, top_k_out: int = 64):
     self.device = device
     self.batch_size = int(batch_size)
-    assert self.batch_size >= 1
     self.hidden_size = int(hidden_size)
     self.vocab_size = int(vocab_size)
     self.hc_count = int(hc_count)
@@ -550,33 +799,59 @@ class Qwen4BatchDecodeGraphRunner:
     self.ple_row_bytes = int(ple_row_bytes)
     self.batch_meta = True
     self.top_k_out = int(top_k_out)
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
-
-    ple_rows = self.batch_size * max(self.num_ple_heads, 1)
-    pos_shape = (self.batch_size, 4)
-    self.emb_buf = Tensor.zeros((self.batch_size, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.mid_hx_buf = Tensor.zeros((self.batch_size, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
-    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.pos_buf = Tensor.zeros(pos_shape, dtype=dtypes.int32, device=device).realize()
-    self.logits_buf = Tensor.zeros((self.batch_size, self.vocab_size), dtype=dtypes.float32, device=device).realize()
-    self.top_vals_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.float32, device=device).realize()
-    self.top_idx_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.int32, device=device).realize()
-
-    self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (self.batch_size, 1, self.hidden_size), np.float32)
-    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-    self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, pos_shape, np.int32)
-    self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.float32)
-    self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.int32)
-
+    self.dev = None
+    self.stream = None
+    self.emb_buf = None
+    self.mid_hx_buf = None
+    self.ple_raw_buf = None
+    self.pos_buf = None
+    self.logits_buf = None
+    self.top_vals_buf = None
+    self.top_idx_buf = None
+    self._h_emb = None
+    self._h_ple = None
+    self._h_pos = None
+    self._h_topv = None
+    self._h_topi = None
+    self._p_emb = None
+    self._p_ple = None
+    self._p_pos = None
+    self._p_topv = None
+    self._p_topi = None
     self.gexec = None
     self.gexec_pre = None
     self.gexec_post = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
+    self.warmup_calls_overlapped = 0
     self.num_graph_nodes = 0
     self.num_graph_nodes_pre = 0
     self.num_graph_nodes_post = 0
     self.num_stripped_nodes = 0
+
+    assert self.batch_size >= 1
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+
+      ple_rows = self.batch_size * max(self.num_ple_heads, 1)
+      pos_shape = (self.batch_size, 4)
+      self.emb_buf = Tensor.zeros((self.batch_size, 1, self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.mid_hx_buf = Tensor.zeros((self.batch_size, 1, self.hc_count * self.hidden_size), dtype=dtypes.float32, device=device).realize()
+      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      self.pos_buf = Tensor.zeros(pos_shape, dtype=dtypes.int32, device=device).realize()
+      self.logits_buf = Tensor.zeros((self.batch_size, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+      self.top_vals_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+      self.top_idx_buf = Tensor.zeros((self.batch_size, self.top_k_out), dtype=dtypes.int32, device=device).realize()
+
+      self._h_emb, self._p_emb = _alloc_pinned_np(self.dev, (self.batch_size, 1, self.hidden_size), np.float32)
+      self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+      self._h_pos, self._p_pos = _alloc_pinned_np(self.dev, pos_shape, np.int32)
+      self._h_topv, self._p_topv = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.float32)
+      self._h_topi, self._p_topi = _alloc_pinned_np(self.dev, (self.batch_size, self.top_k_out), np.int32)
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -631,6 +906,7 @@ class Qwen4BatchDecodeGraphRunner:
           self.dev, self.stream,
           lambda: jit_fn(self.emb_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
+        self._captured_jits.append(jit_fn)
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec, self.stream))
@@ -652,7 +928,7 @@ class Qwen4BatchDecodeGraphRunner:
 
     self._upload_emb_pos(emb_f32_np, slot_positions, slot_ids=slot_ids)
     if self.gexec_pre is None or self.gexec_post is None:
-      if self.warmup_calls < 2:
+      if self.warmup_calls_overlapped < 2:
         jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf)
         t_p0 = time.perf_counter()
         ple_raw_np = ple_fetch_cb()
@@ -660,12 +936,13 @@ class Qwen4BatchDecodeGraphRunner:
         self._upload_ple(ple_raw_np)
         jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf)
         self.dev.synchronize()
-        self.warmup_calls += 1
+        self.warmup_calls_overlapped += 1
       else:
         self.gexec_pre, n_pre, s_pre = _capture_strip_and_instantiate(
           self.dev, self.stream,
           lambda: jit_pre(self.emb_buf, self.pos_buf, self.mid_hx_buf),
         )
+        self._captured_jits.append(jit_pre)
         check(cuda.cuGraphLaunch(self.gexec_pre, self.stream))
         cuda.cuStreamQuery(self.stream)
         t_p0 = time.perf_counter()
@@ -676,6 +953,7 @@ class Qwen4BatchDecodeGraphRunner:
           self.dev, self.stream,
           lambda: jit_post(self.mid_hx_buf, self.ple_raw_buf, self.pos_buf, self.logits_buf, self.top_vals_buf, self.top_idx_buf),
         )
+        self._captured_jits.append(jit_post)
         self.num_graph_nodes_pre = n_pre
         self.num_graph_nodes_post = n_post
         self.num_graph_nodes = n_pre + n_post
@@ -700,24 +978,35 @@ class Qwen4BatchDecodeGraphRunner:
     return toks, None, (t_p1 - t_p0), (t_end - t_p1)
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
     from tinygrad.runtime.autogen import cuda
+    dev = getattr(self, "dev", None)
     for attr in ("gexec", "gexec_pre", "gexec_post"):
       g = getattr(self, attr, None)
       if g is not None:
         try:
-          cuda.cuCtxSetCurrent(self.dev.context)
+          if dev is not None:
+            cuda.cuCtxSetCurrent(dev.context)
           cuda.cuGraphExecDestroy(g)
         except Exception:
           pass
         setattr(self, attr, None)
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
     self._h_emb = None
     self._h_ple = None
     self._h_pos = None
     self._h_topv = None
     self._h_topi = None
     for attr in ("_p_emb", "_p_ple", "_p_pos", "_p_topv", "_p_topi"):
-      _free_pinned_ptr(self.dev, getattr(self, attr, None))
+      _free_pinned_ptr(dev, getattr(self, attr, None))
       setattr(self, attr, None)
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass
 
 
 class Qwen4BatchMTPGraphRunner:
@@ -735,7 +1024,6 @@ class Qwen4BatchMTPGraphRunner:
     ple_row_bytes: int = 132,
     top_k_out: int = 64,
   ):
-    assert batch_size >= 1 and k_draft >= 1
     self.device = device
     self.batch_size = int(batch_size)
     self.hidden_size = int(hidden_size)
@@ -748,45 +1036,80 @@ class Qwen4BatchMTPGraphRunner:
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
     self.top_k_out = int(top_k_out)
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
-
-    ple_rows = self.bt * max(self.num_ple_heads, 1)
-    self.v_hyper_x_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
-    self.mtp_in_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
-    self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
-    self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
-    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
-    self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
-    self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
-    self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
-    self.mtp_sync_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
-    self.mtp_step_meta_bufs = [
-      Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
-      for _ in range(self.k_draft - 1)
-    ]
-
-    self._h_mtp_in, self._p_mtp_in = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
-    self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
-    self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
-    self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
-    self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
-    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-    self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
-    self._h_smeta, self._p_smeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
-    self._h_step_meta: list[tuple[np.ndarray, ctypes.c_void_p]] = [
-      _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32) for _ in range(self.k_draft - 1)
-    ]
-
+    self.dev = None
+    self.stream = None
+    self.v_hyper_x_buf = None
+    self.mtp_in_toks_buf = None
+    self.cand_toks_buf = None
+    self.mid_hx_buf = None
+    self.ple_raw_buf = None
+    self.v_topv_buf = None
+    self.v_topi_buf = None
+    self.v_logits_buf = None
+    self.verify_meta_buf = None
+    self.mtp_sync_meta_buf = None
+    self.mtp_step_meta_bufs: list[Tensor] = []
+    self._h_mtp_in = None
+    self._h_cand = None
+    self._h_vtopv = None
+    self._h_vtopi = None
+    self._h_vlogits = None
+    self._h_ple = None
+    self._h_vmeta = None
+    self._h_smeta = None
+    self._p_mtp_in = None
+    self._p_cand = None
+    self._p_vtopv = None
+    self._p_vtopi = None
+    self._p_vlogits = None
+    self._p_ple = None
+    self._p_vmeta = None
+    self._p_smeta = None
+    self._h_step_meta: list[tuple[np.ndarray, ctypes.c_void_p]] = []
     self.gexec_draft = None
     self.gexec_verify_pre = None
     self.gexec_verify_post = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
     self.num_nodes_draft = 0
     self.num_nodes_vpre = 0
     self.num_nodes_vpost = 0
     self.num_stripped_nodes = 0
+
+    assert batch_size >= 1 and k_draft >= 1
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+
+      ple_rows = self.bt * max(self.num_ple_heads, 1)
+      self.v_hyper_x_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
+      self.mtp_in_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
+      self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
+      self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
+      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+      self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
+      self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+      self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+      self.mtp_sync_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+      self.mtp_step_meta_bufs = [
+        Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+        for _ in range(self.k_draft - 1)
+      ]
+
+      self._h_mtp_in, self._p_mtp_in = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
+      self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
+      self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
+      self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
+      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
+      self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+      self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+      self._h_smeta, self._p_smeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+      for _ in range(self.k_draft - 1):
+        self._h_step_meta.append(_alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32))
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -888,6 +1211,7 @@ class Qwen4BatchMTPGraphRunner:
         self.gexec_draft, self.num_nodes_draft, s_d = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: draft_jit(*draft_args),
         )
+        self._captured_jits.append(draft_jit)
         self.num_stripped_nodes = s_d
         check(cuda.cuGraphLaunch(self.gexec_draft, self.stream))
     else:
@@ -908,6 +1232,7 @@ class Qwen4BatchMTPGraphRunner:
         self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
         )
+        self._captured_jits.append(verify_pre_jit)
         self.num_stripped_nodes += s_vp
         check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
         cuda.cuStreamQuery(self.stream)
@@ -931,6 +1256,7 @@ class Qwen4BatchMTPGraphRunner:
         self.gexec_verify_post, self.num_nodes_vpost, s_vo = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: verify_post_jit(*vpost_args),
         )
+        self._captured_jits.append(verify_post_jit)
         self.num_stripped_nodes += s_vo
         check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
     else:
@@ -969,22 +1295,44 @@ class Qwen4BatchMTPGraphRunner:
     return self._h_vlogits.reshape(self.batch_size, self.t_v, self.vocab_size).copy()
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
     from tinygrad.runtime.autogen import cuda
+    dev = getattr(self, "dev", None)
     for attr in ("gexec_draft", "gexec_verify_pre", "gexec_verify_post"):
       g = getattr(self, attr, None)
       if g is not None:
         try:
-          cuda.cuCtxSetCurrent(self.dev.context)
+          if dev is not None:
+            cuda.cuCtxSetCurrent(dev.context)
           cuda.cuGraphExecDestroy(g)
         except Exception:
           pass
         setattr(self, attr, None)
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
+    self._h_mtp_in = None
+    self._h_cand = None
+    self._h_vtopv = None
+    self._h_vtopi = None
+    self._h_vlogits = None
+    self._h_ple = None
+    self._h_vmeta = None
+    self._h_smeta = None
+    step_meta = getattr(self, "_h_step_meta", [])
+    step_ptrs = [p for _, p in step_meta]
+    if isinstance(step_meta, list):
+      step_meta.clear()
     for p_attr in ("_p_mtp_in", "_p_cand", "_p_vtopv", "_p_vtopi", "_p_vlogits", "_p_ple", "_p_vmeta", "_p_smeta"):
-      _free_pinned_ptr(self.dev, getattr(self, p_attr, None))
+      _free_pinned_ptr(dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
-    for _, p in self._h_step_meta:
-      _free_pinned_ptr(self.dev, p)
-    self._h_step_meta.clear()
+    for p in step_ptrs:
+      _free_pinned_ptr(dev, p)
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass
 
 
 class SimpleCUDAGraph:
@@ -992,13 +1340,20 @@ class SimpleCUDAGraph:
 
   def __init__(self, device: str, jit_fn):
     self.device = device
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
+    self.dev = None
+    self.stream = None
     self.jit_fn = jit_fn
     self.gexec = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
     self.num_nodes = 0
     self.num_stripped_nodes = 0
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -1018,19 +1373,31 @@ class SimpleCUDAGraph:
         self.gexec, self.num_nodes, self.num_stripped_nodes = _capture_strip_and_instantiate(
           self.dev, self.stream, self.jit_fn,
         )
+        self._captured_jits.append(self.jit_fn)
         check(cuda.cuGraphLaunch(self.gexec, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec, self.stream))
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
     from tinygrad.runtime.autogen import cuda
-    if self.gexec is not None:
+    dev = getattr(self, "dev", None)
+    if getattr(self, "gexec", None) is not None:
       try:
-        cuda.cuCtxSetCurrent(self.dev.context)
+        if dev is not None:
+          cuda.cuCtxSetCurrent(dev.context)
         cuda.cuGraphExecDestroy(self.gexec)
       except Exception:
         pass
       self.gexec = None
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass
 
 
 class Qwen4DFlash2VerifyGraphRunner:
@@ -1049,7 +1416,6 @@ class Qwen4DFlash2VerifyGraphRunner:
     ple_row_bytes: int = 132,
     top_k_out: int = 64,
   ):
-    assert batch_size >= 1 and t_v >= 2 and num_taps >= 1
     self.device = device
     self.batch_size = int(batch_size)
     self.hidden_size = int(hidden_size)
@@ -1062,32 +1428,60 @@ class Qwen4DFlash2VerifyGraphRunner:
     self.num_ple_heads = int(num_ple_heads)
     self.ple_row_bytes = int(ple_row_bytes)
     self.top_k_out = int(top_k_out)
-    self.dev = Device[device]
-    self.stream = self.dev.streams[0]
-
-    ple_rows = self.bt * max(self.num_ple_heads, 1)
-    self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
-    self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
-    self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
-    self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
-    self.v_taps_bf16_buf = Tensor.zeros((self.batch_size, self.t_v, self.num_taps, self.hidden_size), dtype=dtypes.bfloat16, device=device).realize()
-    self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
-    self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
-    self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
-
-    self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
-    self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
-    self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
-    self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
-    self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
-    self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
-
+    self.dev = None
+    self.stream = None
+    self.cand_toks_buf = None
+    self.verify_meta_buf = None
+    self.mid_hx_buf = None
+    self.ple_raw_buf = None
+    self.v_taps_bf16_buf = None
+    self.v_topv_buf = None
+    self.v_topi_buf = None
+    self.v_logits_buf = None
+    self._h_cand = None
+    self._h_vmeta = None
+    self._h_ple = None
+    self._h_vtopv = None
+    self._h_vtopi = None
+    self._h_vlogits = None
+    self._p_cand = None
+    self._p_vmeta = None
+    self._p_ple = None
+    self._p_vtopv = None
+    self._p_vtopi = None
+    self._p_vlogits = None
     self.gexec_verify_pre = None
     self.gexec_verify_post = None
+    self._captured_jits: list[object] = []
     self.warmup_calls = 0
     self.num_nodes_vpre = 0
     self.num_nodes_vpost = 0
     self.num_stripped_nodes = 0
+
+    assert batch_size >= 1 and t_v >= 2 and num_taps >= 1
+    try:
+      self.dev = Device[device]
+      self.stream = self.dev.streams[0]
+
+      ple_rows = self.bt * max(self.num_ple_heads, 1)
+      self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
+      self.verify_meta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=device).realize()
+      self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
+      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      self.v_taps_bf16_buf = Tensor.zeros((self.batch_size, self.t_v, self.num_taps, self.hidden_size), dtype=dtypes.bfloat16, device=device).realize()
+      self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
+      self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
+      self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
+
+      self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
+      self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
+      self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
+      self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
+      self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
+      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def is_captured(self) -> bool:
@@ -1138,6 +1532,7 @@ class Qwen4DFlash2VerifyGraphRunner:
         self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
         )
+        self._captured_jits.append(verify_pre_jit)
         self.num_stripped_nodes += s_vp
         check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
         cuda.cuStreamQuery(self.stream)
@@ -1161,6 +1556,7 @@ class Qwen4DFlash2VerifyGraphRunner:
         self.gexec_verify_post, self.num_nodes_vpost, s_vo = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: verify_post_jit(*vpost_args),
         )
+        self._captured_jits.append(verify_post_jit)
         self.num_stripped_nodes += s_vo
         check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
     else:
@@ -1191,16 +1587,33 @@ class Qwen4DFlash2VerifyGraphRunner:
     return self._h_vlogits.reshape(self.batch_size, self.t_v, self.vocab_size).copy()
 
   def close(self) -> None:
+    _sync_stream_safe(getattr(self, "dev", None), getattr(self, "stream", None))
     from tinygrad.runtime.autogen import cuda
+    dev = getattr(self, "dev", None)
     for attr in ("gexec_verify_pre", "gexec_verify_post"):
       g = getattr(self, attr, None)
       if g is not None:
         try:
-          cuda.cuCtxSetCurrent(self.dev.context)
+          if dev is not None:
+            cuda.cuCtxSetCurrent(dev.context)
           cuda.cuGraphExecDestroy(g)
         except Exception:
           pass
         setattr(self, attr, None)
+    if hasattr(self, "_captured_jits"):
+      self._captured_jits.clear()
+    self._h_cand = None
+    self._h_vmeta = None
+    self._h_ple = None
+    self._h_vtopv = None
+    self._h_vtopi = None
+    self._h_vlogits = None
     for p_attr in ("_p_cand", "_p_vmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits"):
-      _free_pinned_ptr(self.dev, getattr(self, p_attr, None))
+      _free_pinned_ptr(dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
+
+  def __del__(self) -> None:
+    try:
+      self.close()
+    except Exception:
+      pass

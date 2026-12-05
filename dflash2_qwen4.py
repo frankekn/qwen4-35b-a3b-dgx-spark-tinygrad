@@ -7,6 +7,7 @@ CUDA Graph capture (cuda_runtime.py).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass
 import gc
@@ -19,15 +20,18 @@ import numpy as np
 from tinygrad import Device, Tensor, TinyJit, dtypes
 
 from cuda_kernels_qwen4 import (
+  _supports_sm12x_block_scaled_mma,
   cuda_bf16_linear,
   cuda_dflash2_attn,
   cuda_dflash2_block_qkv,
   cuda_dflash2_conv,
   cuda_dflash2_ctx_kv,
+  cuda_dflash2_ctx_kv_batch,
   cuda_dflash2_swiglu,
   cuda_dflash2_top16_select,
   cuda_embed_lookup,
   cuda_mxfp8_dense_gemm,
+  cuda_mxfp8_dense_gemm_128x128_hw,
   cuda_rmsnorm_1d,
 )
 from cuda_runtime import SimpleCUDAGraph, _alloc_pinned_np, _free_pinned_ptr
@@ -110,6 +114,8 @@ class DFlash2Qwen4Drafter:
     self._h_pf_pb: np.ndarray | None = None
     self._ingest_blk_graph: SimpleCUDAGraph | None = None
     self._draft_states: dict[int, tuple] = {}
+    self._draft_states_short: dict[tuple[int, int], tuple] = {}
+    self._ingest_batch_states: dict[tuple[int, int], tuple] = {}
 
     assert weight_fmt in ("mxfp8", "bf16"), f"Unsupported DFlash2 weight_fmt={weight_fmt}"
     self.target = target
@@ -301,6 +307,15 @@ class DFlash2Qwen4Drafter:
       st[0].close()
       draft_ptrs.extend(st[-1])
     self._draft_states.clear()
+    for st in self._draft_states_short.values():
+      st[0].close()
+      draft_ptrs.extend(st[-1])
+    self._draft_states_short.clear()
+    for st in self._ingest_batch_states.values():
+      st[0].close()
+      if st[-1] is not None:
+        draft_ptrs.append(st[-1])
+    self._ingest_batch_states.clear()
     for p in draft_ptrs:
       _free_pinned_ptr(dev_obj, p)
     self.max_batch = new_b
@@ -319,6 +334,11 @@ class DFlash2Qwen4Drafter:
   def _lin(self, lw: _LinearWeight, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
     if lw.fmt == "mxfp8":
       assert lw.s is not None
+      M = int(x.shape[0])
+      O, I = (int(d) for d in lw.w.shape)
+      # Lossless drafter: use native sm_12x W8A8 HW MXFP8 TC for M >= 16 (~2x faster; target verifies every token).
+      if M >= 16 and I % 64 == 0 and O % 2 == 0 and _supports_sm12x_block_scaled_mma(self.device):
+        return cuda_mxfp8_dense_gemm_128x128_hw(lw.w, lw.s, x, pos_buf=pos_buf)
       return cuda_mxfp8_dense_gemm(lw.w, lw.s, x, pos_buf=pos_buf)
     return cuda_bf16_linear(lw.w, x, pos_buf=pos_buf)
 
@@ -381,22 +401,105 @@ class DFlash2Qwen4Drafter:
       dev.synchronize()
     self.ring_end[slot_id] = pos0 + n_valid
 
-  def _ensure_draft_state(self, S: int):
-    st = self._draft_states.get(S)
+  def _ensure_ingest_batch_state(self, S: int, t_cap: int):
+    key = (int(S), int(t_cap))
+    st = self._ingest_batch_states.get(key)
+    if st is None:
+      dev = self.device
+      dev_obj = Device[dev]
+      taps_in_buf = Tensor.zeros(
+        key[0], key[1], self.num_taps, self.hidden_size, dtype=dtypes.bfloat16, device=dev,
+      ).realize()
+      meta_buf = Tensor.zeros(key[0], 4, dtype=dtypes.int32, device=dev).realize()
+      h_meta, p_meta = _alloc_pinned_np(dev_obj, (key[0], 4), np.int32)
+      try:
+        @TinyJit
+        def _jit_ingest_batch():
+          x = taps_in_buf.reshape(key[0] * key[1], self.num_taps * self.hidden_size).cast(dtypes.float32)
+          ctx = cuda_rmsnorm_1d(self._lin(self.fc, x), self.hnorm, eps=self.eps)
+          ring = self.ring_bf16
+          for li, layer in enumerate(self.layers):
+            kv = self._lin(layer.kv, ctx)
+            ring = cuda_dflash2_ctx_kv_batch(
+              kv, layer.k_norm, ring, meta_buf, li, t_cap=key[1],
+              kv_heads=self.kv_heads, win=self.win, n_layers=self.n_layers, eps=self.eps, theta=self.theta,
+            )
+          ring.realize()
+
+        igraph = SimpleCUDAGraph(dev, _jit_ingest_batch)
+        st = (igraph, taps_in_buf, meta_buf, h_meta, p_meta)
+        self._ingest_batch_states[key] = st
+      except BaseException:
+        _free_pinned_ptr(dev_obj, p_meta)
+        raise
+    return st
+
+  def ingest_taps_batch(
+    self,
+    slot_ids: list[int],
+    taps_bf16: Tensor,
+    anchors: list[int],
+    n_valids: list[int],
+    sync: bool = True,
+  ) -> None:
+    """Single-launch batched tap ingest projecting fc + 5x layer.kv once across all S slots."""
+    S = len(slot_ids)
+    assert 1 <= S <= self.max_batch and len(anchors) == S and len(n_valids) == S
+    t_cap = int(taps_bf16.shape[1])
+    assert int(taps_bf16.shape[0]) == S and 1 <= t_cap <= self.block_size
+    any_valid = any(int(a) >= 0 and int(nv) > 0 for a, nv in zip(anchors, n_valids))
+    if not any_valid:
+      return
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    igraph, taps_in_buf, meta_buf, h_meta, _ = self._ensure_ingest_batch_state(S, t_cap)
+    for r in range(S):
+      sid = int(slot_ids[r])
+      pos0 = int(anchors[r])
+      nv = int(n_valids[r])
+      if pos0 < 0 or nv <= 0:
+        h_meta[r, :] = (0, -1, 0, 0)
+        continue
+      assert nv <= t_cap, f"ingest_taps_batch n_valid={nv} > t_cap={t_cap}"
+      if pos0 == 0 or pos0 > self.ring_end[sid] or self.ring_end[sid] == 0:
+        self.ring_from[sid] = pos0
+      h_meta[r, :] = (sid, pos0, nv, 0)
+      self.ring_end[sid] = pos0 + nv
+
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    nbytes = S * t_cap * self.num_taps * self.hidden_size * 2
+    src_base = taps_bf16.uop.buffer._buf
+    dst_base = taps_in_buf.uop.buffer._buf
+    src_ptr = int(src_base.value) if hasattr(src_base, "value") else int(src_base)
+    dst_ptr = int(dst_base.value) if hasattr(dst_base, "value") else int(dst_base)
+    check(cuda.cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(meta_buf.uop.buffer._buf, h_meta.ctypes.data, h_meta.nbytes, stream))
+    igraph.run()
+    if sync:
+      check(cuda.cuStreamSynchronize(stream))
+
+  def _ensure_draft_state(self, S: int, draft_depth: int | None = None):
+    d_eff = self.depth if draft_depth is None else int(draft_depth)
+    assert 1 <= d_eff <= self.depth
+    is_full = (d_eff == self.depth)
+    st = self._draft_states.get(S) if is_full else self._draft_states_short.get((S, d_eff))
     if st is None:
       dev = self.device
       dev_obj = Device[dev]
       M = S * self.block_size
-      M_draft = S * self.depth
+      M_draft = S * d_eff
       ids_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
       bpos_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
       slot_meta_buf = Tensor.zeros(S, 3, dtype=dtypes.int32, device=dev).realize()
       anchors_buf = Tensor.zeros(S, dtype=dtypes.int32, device=dev).realize()
       keys_buf = Tensor.zeros(S, 4, dtype=dtypes.int32, device=dev).realize()
-      walks_buf = Tensor.zeros(S, self.block_size, dtype=dtypes.int32, device=dev).realize()
-      chances_buf = Tensor.zeros(S, self.block_size, dtype=dtypes.float32, device=dev).realize()
-      cand_ids_buf = Tensor.zeros(S, self.depth, 16, dtype=dtypes.int32, device=dev).realize()
-      cand_probs_buf = Tensor.zeros(S, self.depth, 16, dtype=dtypes.float32, device=dev).realize()
+      walks_buf = Tensor.zeros(S, d_eff + 1, dtype=dtypes.int32, device=dev).realize()
+      chances_buf = Tensor.zeros(S, d_eff + 1, dtype=dtypes.float32, device=dev).realize()
+      cand_ids_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.int32, device=dev).realize()
+      cand_probs_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.float32, device=dev).realize()
 
       alloc_ptrs: list[ctypes.c_void_p] = []
       try:
@@ -410,13 +513,13 @@ class DFlash2Qwen4Drafter:
         alloc_ptrs.append(p_anc)
         h_keys, p_keys = _alloc_pinned_np(dev_obj, (S, 4), np.int32)
         alloc_ptrs.append(p_keys)
-        h_walks, p_walks = _alloc_pinned_np(dev_obj, (S, self.block_size), np.int32)
+        h_walks, p_walks = _alloc_pinned_np(dev_obj, (S, d_eff + 1), np.int32)
         alloc_ptrs.append(p_walks)
-        h_chances, p_chances = _alloc_pinned_np(dev_obj, (S, self.block_size), np.float32)
+        h_chances, p_chances = _alloc_pinned_np(dev_obj, (S, d_eff + 1), np.float32)
         alloc_ptrs.append(p_chances)
-        h_cids, p_cids = _alloc_pinned_np(dev_obj, (S, self.depth, 16), np.int32)
+        h_cids, p_cids = _alloc_pinned_np(dev_obj, (S, d_eff, 16), np.int32)
         alloc_ptrs.append(p_cids)
-        h_cprobs, p_cprobs = _alloc_pinned_np(dev_obj, (S, self.depth, 16), np.float32)
+        h_cprobs, p_cprobs = _alloc_pinned_np(dev_obj, (S, d_eff, 16), np.float32)
         alloc_ptrs.append(p_cprobs)
 
         target = self.target
@@ -451,12 +554,12 @@ class DFlash2Qwen4Drafter:
             x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
 
           y = cuda_rmsnorm_1d(x, self.norm, eps=self.eps)
-          y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1:, :].contiguous().reshape(M_draft, self.hidden_size)
+          y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
           logits = target._draft_lm_head(y_draft)
           g = self._lin(self.hproj, y_draft)
           walks, chances, c_ids, c_probs = cuda_dflash2_top16_select(
             logits, g, anchors_buf, self.pred_bf16, self.succ_bf16, keys_buf,
-            vocab_size=self.vocab_size, cap=self.cap,
+            vocab_size=self.vocab_size, cap=self.cap, depth=d_eff,
             walks_buf=walks_buf, chances_buf=chances_buf,
             cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf,
           )
@@ -469,7 +572,10 @@ class DFlash2Qwen4Drafter:
           h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances, h_cids, h_cprobs,
           (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_walks, p_chances, p_cids, p_cprobs),
         )
-        self._draft_states[S] = st
+        if is_full:
+          self._draft_states[S] = st
+        else:
+          self._draft_states_short[(S, d_eff)] = st
       except BaseException:
         for p in alloc_ptrs:
           _free_pinned_ptr(dev_obj, p)
@@ -485,17 +591,20 @@ class DFlash2Qwen4Drafter:
     seeds: list[int],
     *,
     return_proposal: bool = False,
+    max_tv: int | None = None,
+    on_gpu_launched: Callable[[], None] | None = None,
   ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
     S = len(slot_ids)
     assert 1 <= S <= self.max_batch
+    d_eff = self.depth if max_tv is None else min(self.depth, max(1, int(max_tv) - 1))
     (
       dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
       walks_buf, chances_buf, cand_ids_buf, cand_probs_buf,
       h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances, h_cids, h_cprobs, _ptrs,
-    ) = self._ensure_draft_state(S)
+    ) = self._ensure_draft_state(S, draft_depth=d_eff)
 
     for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
       base_r = si * self.block_size
@@ -537,8 +646,14 @@ class DFlash2Qwen4Drafter:
       check(cuda.cuMemcpyDtoHAsync_v2(h_chances.ctypes.data, chances_buf.uop.buffer._buf, h_chances.nbytes, stream))
       check(cuda.cuMemcpyDtoHAsync_v2(h_cids.ctypes.data, cand_ids_buf.uop.buffer._buf, h_cids.nbytes, stream))
       check(cuda.cuMemcpyDtoHAsync_v2(h_cprobs.ctypes.data, cand_probs_buf.uop.buffer._buf, h_cprobs.nbytes, stream))
+      if on_gpu_launched is not None:
+        cuda.cuStreamQuery(stream)
+        on_gpu_launched()
       check(cuda.cuStreamSynchronize(stream))
       return h_walks.copy(), h_chances.copy(), h_cids.copy(), h_cprobs.copy()
+    if on_gpu_launched is not None:
+      cuda.cuStreamQuery(stream)
+      on_gpu_launched()
     check(cuda.cuStreamSynchronize(stream))
     return h_walks.copy()
 
@@ -569,6 +684,25 @@ class DFlash2Qwen4Drafter:
       draft_ptrs.extend(st[-1])
     if isinstance(draft_states, dict):
       draft_states.clear()
+    draft_states_short = getattr(self, "_draft_states_short", {})
+    for st in draft_states_short.values():
+      try:
+        st[0].close()
+      except Exception:
+        pass
+      draft_ptrs.extend(st[-1])
+    if isinstance(draft_states_short, dict):
+      draft_states_short.clear()
+    ingest_batch_states = getattr(self, "_ingest_batch_states", {})
+    for st in ingest_batch_states.values():
+      try:
+        st[0].close()
+      except Exception:
+        pass
+      if st[-1] is not None:
+        draft_ptrs.append(st[-1])
+    if isinstance(ingest_batch_states, dict):
+      ingest_batch_states.clear()
     self._h_ingest_meta = None
     self._h_pf_meta = None
     self._h_pf_pb = None

@@ -19,6 +19,7 @@ from cuda_kernels_qwen4 import (
   cuda_dflash2_block_qkv,
   cuda_dflash2_conv,
   cuda_dflash2_ctx_kv,
+  cuda_dflash2_ctx_kv_batch,
   cuda_dflash2_swiglu,
   cuda_dflash2_top16_select,
   cuda_gdn_recurrence_commit,
@@ -806,11 +807,14 @@ class TestDFlash2Qwen4(unittest.TestCase):
       for s_i, pr in enumerate(prompts_4):
         lg_s = m_df.prefill_slot(s_i, pr, reset_slot=True, sync_dflash2=True).numpy()[0]
         pends_4.append(int(np.argmax(lg_s)))
-      # Verify draft_blocks S=4 with 1 dummy row (anc=-1) matches S=1 bit-identically on active slots [0, 2, 3]
-      w_s1 = [
-        m_df.dflash2.draft_blocks([s_i], [pends_4[s_i]], [int(m_df.seq_positions[s_i])], [0.0], [0])[0]
-        for s_i in (0, 2, 3)
-      ]
+      # Verify draft_blocks S=4 with 1 dummy row (anc=-1) matches unpadded S=4 bit-identically on active slots [0, 2, 3]
+      w_s4_full = m_df.dflash2.draft_blocks(
+        [0, 2, 3, 1],
+        [pends_4[0], pends_4[2], pends_4[3], pends_4[1]],
+        [int(m_df.seq_positions[0]), int(m_df.seq_positions[2]), int(m_df.seq_positions[3]), int(m_df.seq_positions[1])],
+        [0.0, 0.0, 0.0, 0.0],
+        [0, 0, 0, 0],
+      )
       w_s4_pad = m_df.dflash2.draft_blocks(
         [0, 2, 3, 0],
         [pends_4[0], pends_4[2], pends_4[3], 0],
@@ -818,8 +822,8 @@ class TestDFlash2Qwen4(unittest.TestCase):
         [0.0, 0.0, 0.0, 0.0],
         [0, 0, 0, 0],
       )
-      for r_i, w_ref in enumerate(w_s1):
-        np.testing.assert_array_equal(w_s4_pad[r_i], w_ref, err_msg=f"draft_blocks S=4 padded row {r_i} diverged from S=1")
+      for r_i in range(3):
+        np.testing.assert_array_equal(w_s4_pad[r_i], w_s4_full[r_i], err_msg=f"draft_blocks S=4 padded row {r_i} diverged from unpadded S=4")
       np.testing.assert_array_equal(w_s4_pad[3], np.zeros(8, dtype=np.int32))
 
       # B=2, T_v=4 (M=8, 0-ULP FP32 exact) across 4 steps -> exact token match vs B=1
@@ -839,13 +843,58 @@ class TestDFlash2Qwen4(unittest.TestCase):
       for s_i, pr in enumerate(prompts_4):
         lg_s = m_df.prefill_slot(s_i, pr, reset_slot=True, sync_dflash2=True).numpy()[0]
         pends_b4.append(int(np.argmax(lg_s)))
+      # Verify max_tv=4 M_draft slicing matches full max_tv=8 bit-identically on positions 0..3 (both greedy & sampled)
+      hook_hits = [0]
+      pos_p4 = [int(m_df.seq_positions[s_i]) for s_i in range(4)]
+      w_full_s, ch_full_s, ci_full_s, cp_full_s = m_df.dflash2.draft_blocks(
+        [0, 1, 2, 3], pends_b4, pos_p4, [0.6, 0.0, 0.7, 0.0], [311, 0, 322, 0], return_proposal=True, max_tv=8,
+      )
+      w_sh_s, ch_sh_s, ci_sh_s, cp_sh_s = m_df.dflash2.draft_blocks(
+        [0, 1, 2, 3], pends_b4, pos_p4, [0.6, 0.0, 0.7, 0.0], [311, 0, 322, 0],
+        return_proposal=True, max_tv=4, on_gpu_launched=lambda: hook_hits.__setitem__(0, hook_hits[0] + 1),
+      )
+      self.assertEqual(hook_hits[0], 1, "on_gpu_launched hook must run once per draft_blocks call")
+      self.assertEqual(w_sh_s.shape, (4, 4))
+      self.assertEqual(ci_sh_s.shape, (4, 3, 16))
+      # Verify S=1 max_tv=4 (M_draft=3) vs max_tv=8 (M_draft=7) matches walks/cids exactly and probabilities within FP32 reduction tol
+      # (On synthetic 4L without NVFP4 draft LM head, M=3 uses bf16_gemv while M=7 uses bf16_gemm_bm8 -> ~5e-5 reduction order diff.)
+      w_f1, ch_f1, ci_f1, cp_f1 = m_df.dflash2.draft_blocks(
+        [0], [pends_b4[0]], [pos_p4[0]], [0.6], [411], return_proposal=True, max_tv=8,
+      )
+      w_s1, ch_s1, ci_s1, cp_s1 = m_df.dflash2.draft_blocks(
+        [0], [pends_b4[0]], [pos_p4[0]], [0.6], [411], return_proposal=True, max_tv=4,
+      )
+      np.testing.assert_array_equal(w_s1, w_f1[:, :4], err_msg="S=1 max_tv=4 walks mismatch vs max_tv=8")
+      np.testing.assert_allclose(ch_s1, ch_f1[:, :4], rtol=2e-3, atol=2e-4)
+      np.testing.assert_array_equal(ci_s1, ci_f1[:, :3, :], err_msg="S=1 max_tv=4 cids mismatch vs max_tv=8")
+      np.testing.assert_allclose(cp_s1, cp_f1[:, :3, :], rtol=2e-3, atol=2e-4)
+      # Verify S=2 max_tv=4 (M_draft=6 FP32 hproj) vs max_tv=8 (M_draft=14 BF16TC hproj) matches within BF16 tolerance
+      w_f2, ch_f2, ci_f2, cp_f2 = m_df.dflash2.draft_blocks(
+        [0, 1], pends_b4[:2], pos_p4[:2], [0.6, 0.0], [411, 0], return_proposal=True, max_tv=8,
+      )
+      w_s2, ch_s2, ci_s2, cp_s2 = m_df.dflash2.draft_blocks(
+        [0, 1], pends_b4[:2], pos_p4[:2], [0.6, 0.0], [411, 0], return_proposal=True, max_tv=4,
+      )
+      np.testing.assert_array_equal(w_s2, w_f2[:, :4], err_msg="S=2 max_tv=4 walks mismatch vs max_tv=8")
+      np.testing.assert_allclose(ch_s2, ch_f2[:, :4], rtol=1e-3, atol=1e-4)
+      np.testing.assert_array_equal(ci_s2, ci_f2[:, :3, :], err_msg="S=2 max_tv=4 cids mismatch vs max_tv=8")
+      np.testing.assert_allclose(cp_s2, cp_f2[:, :3, :], rtol=1e-3, atol=1e-4)
+
       cur_b4 = list(pends_b4)
       for _ in range(4):
         em_map, _, _ = m_df.dflash2_decode_batch_step([0, 1, 2, 3], cur_b4, cur_tv=4, sync_commit=True)
         cur_b4 = [em_map[s_i][-1] for s_i in range(4)]
       self.assertTrue(m_df._dflash2_verify_runners[(4, 4)][0].is_captured)
-      self.assertTrue(m_df.dflash2._draft_states[4][0].is_captured)
+      self.assertTrue(m_df.dflash2._draft_states_short[(4, 3)][0].is_captured)
+      self.assertTrue(m_df.dflash2._ingest_batch_states[(4, 4)][0].is_captured)
       self.assertTrue(m_df._gdn_commit_graphs[4][0].is_captured)
+      # Exercise B=4 cur_tv=8 (M=32 tiled_bf16tc MoE + M_draft=28 BF16x draft LM head + batched ingest 4x8)
+      for _ in range(4):
+        em_map8, _, _ = m_df.dflash2_decode_batch_step([0, 1, 2, 3], cur_b4, cur_tv=8, sync_commit=True)
+        cur_b4 = [em_map8[s_i][-1] for s_i in range(4)]
+      self.assertTrue(m_df._dflash2_verify_runners[(4, 8)][0].is_captured)
+      self.assertTrue(m_df.dflash2._draft_states[4][0].is_captured)
+      self.assertTrue(m_df.dflash2._ingest_batch_states[(4, 8)][0].is_captured)
       # Non-contiguous B=3 -> padded to B_eff=4 (also tests mixed greedy + Leviathan temp=0.6 sampling)
       pos_before_b3 = [int(m_df.seq_positions[s_i]) for s_i in (0, 1, 2, 3)]
       w_prop, ch_prop, ci_prop, cp_prop = m_df.dflash2.draft_blocks(
@@ -1121,6 +1170,53 @@ class TestDFlash2Qwen4(unittest.TestCase):
     acc_eq, tok_eq = _leviathan_accept_or_resample(idx_k, probs_k, 30, 0.15, idx_k, probs_k, rng)
     self.assertTrue(acc_eq)
     self.assertEqual(tok_eq, 30)
+
+  def test_06_b4_acceleration_kernels_parity(self):
+    rng = np.random.default_rng(202612056)
+
+    # 1. cuda_mxfp8_dense_gemm (W8A16 smallm_bf16tc MT=1/2) at M=16, 24, 32 vs FP64 reference
+    for O_m, I_m in ((2048, 2048), (1024, 2048), (2048, 4096)):
+      w_f = (rng.standard_normal((O_m, I_m)) * 0.05).astype(np.float32)
+      w_u8, s_u8 = quantize_mxfp8_np(w_f)
+      w_dq = dequant_mxfp8(w_u8, s_u8).astype(np.float64)
+      wt, st = Tensor(w_u8, device="CUDA").realize(), Tensor(s_u8, device="CUDA").realize()
+      for M_m in (16, 24, 32):
+        x_np = (rng.standard_normal((M_m, I_m)) * 0.3).astype(np.float32)
+        got = cuda_mxfp8_dense_gemm(wt, st, Tensor(x_np, device="CUDA").realize()).numpy()
+        ref = (x_np.astype(np.float64) @ w_dq.T).astype(np.float64)
+        self.assertTrue(np.all(np.isfinite(got)), f"Non-finite in mxfp8 M={M_m} {O_m}x{I_m}")
+        cos = float(np.sum(got.astype(np.float64) * ref) / (np.linalg.norm(got.astype(np.float64)) * np.linalg.norm(ref) + 1e-12))
+        self.assertGreaterEqual(cos, 0.9999, f"mxfp8 W8A16 smallm_bf16tc M={M_m} {O_m}x{I_m} cos={cos}")
+
+    # 2. cuda_dflash2_ctx_kv_batch 0-ULP bit-exact parity vs sequential cuda_dflash2_ctx_kv
+    B_kv, T_cap, kvh, win, nl = 4, 4, 2, 16, 5
+    kv_np = (rng.standard_normal((B_kv, T_cap, 2 * kvh * 128)) * 0.4).astype(np.float32)
+    kn_np = (rng.standard_normal((128,)) * 0.1 + 1.0).astype(np.float32)
+    kn_t = Tensor(kn_np, device="CUDA").realize()
+    meta_rows = [
+      (0, 14, 4, 0),  # wraps around win=16 (positions 14, 15, 0, 1)
+      (2, 5, 1, 0),   # partial n_valid=1
+      (3, 8, 3, 0),   # n_valid=3
+      (0, -1, 0, 0),  # padded dummy row (must NOT overwrite slot 0!)
+    ]
+    ring_seq = Tensor.zeros((B_kv, nl, 2, win, kvh, 128), dtype=dtypes.bfloat16, device="CUDA").realize()
+    ring_bat = Tensor.zeros((B_kv, nl, 2, win, kvh, 128), dtype=dtypes.bfloat16, device="CUDA").realize()
+    for r, (sid, pos0, nv, _) in enumerate(meta_rows):
+      if pos0 < 0 or nv <= 0:
+        continue
+      kv_r = Tensor(kv_np[r], device="CUDA").realize()
+      m_r = Tensor(np.array([sid, pos0, nv, 0], dtype=np.int32), device="CUDA").realize()
+      ring_seq = cuda_dflash2_ctx_kv(kv_r, kn_t, ring_seq, m_r, layer_idx=2, kv_heads=kvh, win=win, n_layers=nl).realize()
+    kv_all = Tensor(kv_np.reshape(B_kv * T_cap, 2 * kvh * 128), device="CUDA").realize()
+    m_all = Tensor(np.array(meta_rows, dtype=np.int32), device="CUDA").realize()
+    ring_bat = cuda_dflash2_ctx_kv_batch(
+      kv_all, kn_t, ring_bat, m_all, layer_idx=2, t_cap=T_cap, kv_heads=kvh, win=win, n_layers=nl,
+    ).realize()
+    np.testing.assert_array_equal(
+      ring_bat.bitcast(dtypes.uint16).numpy(),
+      ring_seq.bitcast(dtypes.uint16).numpy(),
+      err_msg="cuda_dflash2_ctx_kv_batch must be 0-ULP bit-exact vs sequential cuda_dflash2_ctx_kv",
+    )
 
 
 if __name__ == "__main__":

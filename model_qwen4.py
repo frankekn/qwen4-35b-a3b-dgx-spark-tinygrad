@@ -1482,6 +1482,9 @@ class Qwen4TinygradModel:
     return out_buf.assign(lg) if out_buf is not None else lg
 
   def _draft_lm_head(self, x_last: Tensor) -> Tensor:
+    # For M >= 16, BF16x Tensor Core (~3.5-3.6 ms flat) outperforms SIMT NVFP4 (~4.5-6.3 ms) with full BF16x precision.
+    if int(x_last.shape[0]) >= 16 and self.lm_head_bf16x is not None:
+      return self._lm_head(x_last)
     if self.lm_head_draft_nvfp4 is not None:
       assert self._draft_sel0 is not None
       return cuda_nvfp4_draft_lm_head(
@@ -1636,7 +1639,19 @@ class Qwen4TinygradModel:
     router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
     sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
 
-    if self.verify_moe_grouped:
+    if M > 16 and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
+      pb_sort = None if batch_meta else pos_buf
+      sp64, tm64, tc64 = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=64)
+      mid = cuda_nvfp4_moe_tiled_bf16tc_gu(
+        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+        x2, sp64, tm64, tc64, E=E, K=K, M=M,
+      )
+      d = cuda_nvfp4_moe_tiled_bf16tc_down(
+        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+        mid, sp64, tm64, tc64, E=E, K=K, M=M,
+      )
+    elif self.verify_moe_grouped:
       pb_sort = None if batch_meta else pos_buf
       act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, pb_sort, E=E, K=K, M=M)
       mid = cuda_nvfp4_moe_compact_gu_silu(
@@ -1648,7 +1663,7 @@ class Qwen4TinygradModel:
         w.down_exps.w, w.down_exps.s, w.down_exps.s2,
         mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
       )
-    elif 2 <= M <= 16:
+    elif 2 <= M <= 32:
       act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, None, E=E, K=K, M=M)
       mid = cuda_nvfp4_moe_compact_gu_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -3899,14 +3914,17 @@ class Qwen4TinygradModel:
     chances_np: np.ndarray | None = None
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
+    is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
+    prefetch_fn = (lambda: self._lookup_ple_raw([[int(pending_tok)]], slot_ids=[slot])) if self.ple_storage is not None else None
+    draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
     if temperature > 0.0:
       assert rng is not None
       draft_seed = int(rng.integers(1, (1 << 63) - 1))
       walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
-        [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True,
+        [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True, **draft_kw,
       )
     else:
-      walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0])
+      walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0], **draft_kw)
     cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     ts1 = time.perf_counter()
 
@@ -4113,12 +4131,16 @@ class Qwen4TinygradModel:
     chances_np: np.ndarray | None = None
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
+    is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
+    active_pends = [[int(t)] for t in pending_toks]
+    prefetch_fn = (lambda: self._lookup_ple_raw(active_pends, slot_ids=slot_ids)) if self.ple_storage is not None else None
+    draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
     if any_sampled:
       walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
-        padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True,
+        padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True, **draft_kw,
       )
     else:
-      walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds)
+      walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, **draft_kw)
     cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     if n_pad > 0:
       cand_arr[n_act:, :] = 0
@@ -4289,11 +4311,7 @@ class Qwen4TinygradModel:
     ti0 = time.perf_counter()
     do_sync = bool(sync_commit or not self.use_cuda_graph)
     self._run_gdn_commit(padded_sids, padded_anchors, padded_nkeeps, sync=False)
-    for r, sid in enumerate(slot_ids):
-      df.ingest_taps(
-        sid, v_taps_buf, padded_anchors[r], padded_nkeeps[r],
-        src_batch_idx=r, sync=(do_sync and r == n_act - 1),
-      )
+    df.ingest_taps_batch(padded_sids, v_taps_buf, padded_anchors, padded_nkeeps, sync=do_sync)
     ti1 = time.perf_counter()
 
     return emitted_by_slot, acc_by_slot, {

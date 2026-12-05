@@ -193,7 +193,7 @@ assert ctypes.sizeof(_IoUringSqe) == 64 and ctypes.sizeof(_IoUringCqe) == 16
 class _IoUringBatchReader:
   """Zero-dependency ctypes Linux io_uring batch O_DIRECT reader."""
 
-  def __init__(self, qd: int = 256, slot_bytes: int = IO_URING_SLOT_BYTES, align: int = ALIGN_BYTES):
+  def __init__(self, qd: int = 512, slot_bytes: int = IO_URING_SLOT_BYTES, align: int = ALIGN_BYTES):
     self.qd = int(qd)
     self.align = int(align)
     self.slot_bytes = max(int(slot_bytes), IO_URING_SLOT_BYTES, 2 * self.align)

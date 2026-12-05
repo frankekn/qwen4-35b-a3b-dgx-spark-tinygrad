@@ -379,6 +379,8 @@ class Qwen4ServerEngine:
     self._total_dflash2_accepted = 0
     self._total_dflash2_tv4_steps = 0
     self._total_dflash2_tv8_steps = 0
+    self._df2_batch_tv: dict[int, int] = {2: 4, self.max_batch: 4}
+    self._df2_batch_ema_acc: dict[int, float] = {2: 1.5, self.max_batch: 1.5}
     self._length_truncations = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
@@ -453,16 +455,18 @@ class Qwen4ServerEngine:
         self.model.sync_state_slot_to_base(0)
       if self.max_batch >= 2:
         df2_bs = sorted({2, self.max_batch})
+        batch_tvs = [4, 8] if (self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8) else [4]
         for b_eff in df2_bs:
           sids = list(range(b_eff))
-          for s in sids:
-            self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
-          toks_df = [5] * b_eff
-          for _ in range(3):
-            em_map, _, _ = self.model.dflash2_decode_batch_step(sids, toks_df, cur_tv=4, sync_commit=True)
-            toks_df = [em_map[s][-1] for s in sids]
-          for s in sids:
-            self.model.sync_state_slot_to_base(s)
+          for tv_b in batch_tvs:
+            for s in sids:
+              self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
+            toks_df = [5] * b_eff
+            for _ in range(3):
+              em_map, _, _ = self.model.dflash2_decode_batch_step(sids, toks_df, cur_tv=tv_b, sync_commit=True)
+              toks_df = [em_map[s][-1] for s in sids]
+            for s in sids:
+              self.model.sync_state_slot_to_base(s)
     # 3. Warm B=1 single-slot decode graph
     self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=False, sync_dflash2=False)
     tok_cur = 5
@@ -505,6 +509,14 @@ class Qwen4ServerEngine:
       {str(s): bool(st[0].is_captured) for s, st in _safe_items(df._draft_states)}
       if df is not None else {}
     )
+    df2_draft_short_map = (
+      {f"{s}x{d + 1}": bool(st[0].is_captured) for (s, d), st in _safe_items(df._draft_states_short)}
+      if df is not None else {}
+    )
+    df2_ingest_batch_map = (
+      {f"{s}x{t}": bool(st[0].is_captured) for (s, t), st in _safe_items(df._ingest_batch_states)}
+      if df is not None else {}
+    )
     df2_commit_map = {
       str(b): bool(entry[0].is_captured)
       for b, entry in _safe_items(self.model._gdn_commit_graphs)
@@ -515,7 +527,9 @@ class Qwen4ServerEngine:
     }
     df2_map = {
       "draft": df2_draft_map,
+      "draft_short": df2_draft_short_map,
       "ingest": bool(df is not None and df._ingest_blk_graph.is_captured),
+      "ingest_batch": df2_ingest_batch_map,
       "commit": df2_commit_map,
       "verify": df2_verify_map,
     }
@@ -1069,9 +1083,16 @@ class Qwen4ServerEngine:
               "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
               "rng": req.rng,
             }
+          b_key = 2 if len(df2_slots) == 2 else self.max_batch
+          cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 4
+          if cur_tv_b > 4:
+            for s in df2_slots:
+              if int(self.model.seq_positions[s]) + cur_tv_b > self.model.cfg.max_context:
+                cur_tv_b = 4
+                break
           try:
             emitted_by_slot, acc_by_slot, _timing = self.model.dflash2_decode_batch_step(
-              df2_slots, pending_toks, cur_tv=4, params_by_slot=params_by_slot, sync_commit=False,
+              df2_slots, pending_toks, cur_tv=cur_tv_b, params_by_slot=params_by_slot, sync_commit=False,
             )
           except Exception as e:
             for s in df2_slots:
@@ -1085,6 +1106,14 @@ class Qwen4ServerEngine:
               return
           else:
             b_tag = f"batch_dflash2_b{len(df2_slots)}"
+            batch_mean_acc = sum(acc_by_slot[s] for s in df2_slots) / float(len(df2_slots))
+            if self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
+              ema = 0.75 * self._df2_batch_ema_acc.get(b_key, 1.5) + 0.25 * batch_mean_acc
+              self._df2_batch_ema_acc[b_key] = ema
+              if cur_tv_b == 4 and ema >= 2.55:
+                self._df2_batch_tv[b_key] = 8
+              elif cur_tv_b == 8 and ema < 2.25:
+                self._df2_batch_tv[b_key] = 4
             for s in df2_slots:
               req = self._active.get(s)
               if req is None:
@@ -1092,7 +1121,10 @@ class Qwen4ServerEngine:
               req.mode = b_tag
               req.dflash2_steps += 1
               req.dflash2_accepted += acc_by_slot[s]
-              req.dflash2_tv4_steps += 1
+              if cur_tv_b == 4:
+                req.dflash2_tv4_steps += 1
+              else:
+                req.dflash2_tv8_steps += 1
               done_slot = False
               for tid in emitted_by_slot[s]:
                 if tid in req.stop_ids:

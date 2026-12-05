@@ -39,6 +39,9 @@ def main() -> None:
   ap.add_argument("--no-cuda-graph", action="store_true", default=False)
   ap.add_argument("--mtp", action="store_true", default=False, help="Enable built-in 1-layer Hybrid MTP speculative decoding")
   ap.add_argument("--mtp-k", type=int, default=2, help="Number of MTP draft tokens per speculative cycle")
+  ap.add_argument("--dflash2", type=Path, default=None, help="Path to standalone DFlash2 drafter directory")
+  ap.add_argument("--dflash2-fmt", choices=("mxfp8", "bf16"), default="mxfp8", help="DFlash2 projection weight format")
+  ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
   ap.add_argument("--draft-lm-head", choices=("nvfp4", "bf16x"), default="nvfp4")
   ap.add_argument("--verify-moe", choices=("grouped", "ungrouped"), default="grouped")
   args = ap.parse_args()
@@ -56,6 +59,8 @@ def main() -> None:
     prefill_chunk_size=args.prefill_chunk,
     enable_mtp=args.mtp,
     mtp_k=args.mtp_k,
+    dflash2_dir=args.dflash2,
+    dflash2_weight_fmt=args.dflash2_fmt,
     draft_lm_head_mode=args.draft_lm_head,
     verify_moe_grouped=(args.verify_moe == "grouped"),
     batch_size=args.batch_size,
@@ -67,12 +72,24 @@ def main() -> None:
     stop_ids = {tok.eos_id, tok.eot_id}
 
     def _run_gen(ids: list[int], mt: int) -> dict:
+      if args.dflash2 is not None:
+        return model.generate_dflash2(ids, max_new_tokens=mt, stop_ids=stop_ids, adaptive_tv=not args.no_adaptive_tv)
       return (
         model.generate_mtp(ids, max_new_tokens=mt, stop_ids=stop_ids)
         if args.mtp else model.generate_greedy(ids, max_new_tokens=mt, stop_ids=stop_ids)
       )
 
     def _fmt_stats(res: dict) -> str:
+      if args.dflash2 is not None:
+        return (
+          f"prefill={res['prefill_tok_s']:.1f} tok/s ({res['prefill_s']*1e3:.1f} ms) | "
+          f"DFlash2(B={res['block_size']}, tv4={res['tv4_steps']}/tv8={res['tv8_steps']}) steady={res['decode_steady_tok_s']:.2f} tok/s "
+          f"(avg_acc={res['steady_avg_accepted']:.2f}/{res['dflash2_depth']}, avg_emit={res['steady_avg_emitted']:.2f}, "
+          f"draft+ci={res['draft_ms']:.2f} ms, ple={res['ple_overlap_ms']:.2f} ms, "
+          f"vpost={res['verify_post_ms']:.2f} ms, step={res['step_ms']:.2f} ms med={res['step_med_ms']:.2f} ms) | "
+          f"graphs=(d:{res['graph_nodes_draft']}, ig:{res['graph_nodes_ingest']}, gc:{res['graph_nodes_commit']}, "
+          f"vp:{res['graph_nodes_vpre']}, vo:{res['graph_nodes_vpost']}, stripped:{res['stripped_nodes']})"
+        )
       if args.mtp:
         return (
           f"prefill={res['prefill_tok_s']:.1f} tok/s ({res['prefill_s']*1e3:.1f} ms) | "
@@ -97,7 +114,7 @@ def main() -> None:
       )
       res = _run_gen(ids, args.max_tokens)
       parsed = tok.parse_assistant_ids([t for t in res["tokens"] if t not in stop_ids])
-      print(f"\n[prompt ({len(ids)} toks, effort={args.reasoning_effort}, mtp={args.mtp})]", flush=True)
+      print(f"\n[prompt ({len(ids)} toks, effort={args.reasoning_effort}, mtp={args.mtp}, dflash2={args.dflash2 is not None})]", flush=True)
       if parsed.get("reasoning_content"):
         print(f"<think>\n{parsed['reasoning_content']}\n</think>", flush=True)
       print(parsed.get("content") or tok.decode(res["tokens"], skip_special_tokens=True), flush=True)

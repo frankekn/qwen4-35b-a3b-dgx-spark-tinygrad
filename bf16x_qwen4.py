@@ -197,7 +197,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   constexpr int NT = {NT};
   constexpr int TC = {TC};
   constexpr int CHUNKS = KT / TC;
-  constexpr int ROWS = MT * 16;
+  constexpr int ROWS = {ROWS};
   constexpr int K_CHUNK = TC * 32;
   constexpr int SH_STRIDE = K_CHUNK + 8;
   constexpr int QKV_MODE = {qkv_mode};
@@ -294,8 +294,12 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
         #pragma unroll
         for (int mi = 0; mi < MT; mi++) {{
           const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq][k_sub]);
-          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq + 8][k_sub]);
-          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          unsigned int a0 = sx0[lt], a2 = sx0[4 + lt];
+          unsigned int a1 = 0u, a3 = 0u;
+          if constexpr (ROWS > 8) {{
+            const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq + 8][k_sub]);
+            a1 = sx1[lt]; a3 = sx1[4 + lt];
+          }}
           #pragma unroll
           for (int j = 0; j < NT; j++) {{
             unsigned int b0 = (s == 0) ? bw[j].x : bw[j].z;
@@ -326,8 +330,10 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       if (gm0 < m_eff) {{
         {store_gm0}
       }}
-      if (gm1 < m_eff) {{
-        {store_gm1}
+      if constexpr (ROWS > 8) {{
+        if (gm1 < m_eff) {{
+          {store_gm1}
+        }}
       }}
     }}
   }}
@@ -469,8 +475,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) {name}(
       if (gm0 < m_eff) {{
         {store_gm0}
       }}
-      if (gm1 < m_eff) {{
-        {store_gm1}
+      if constexpr (ROWS > 8) {{
+        if (gm1 < m_eff) {{
+          {store_gm1}
+        }}
       }}
     }}
   }}
@@ -533,7 +541,7 @@ def pack_bf16_to_bf16x(w_buf: Tensor, O: int, I: int) -> tuple[Tensor, Tensor, T
 def cuda_dense_bf16x_gemm(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_buf: Tensor, x: Tensor,
                           M: int, O: int, I: int, pos_buf: Tensor | None = None,
                           qkv_mode: bool = False, k_off: int = 3072, v_off: int = 4096, g_off: int = 5120,
-                          out_dtype: DType = dtypes.float32) -> Tensor:
+                          out_dtype: DType = dtypes.float32, out_buf: Tensor | None = None) -> Tensor:
   assert I % 32 == 0 and O > 0 and M > 0
   dev = sm_buf.device
   assert isinstance(dev, str)
@@ -610,10 +618,14 @@ def cuda_dense_bf16x_gemm(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_
       store_gm1 = ("if (col < O) out[(unsigned long long)gm1 * O + col] = __float2bfloat16_rn(acc[mi][j][2]);\n"
                    "        if (col + 1 < O) out[(unsigned long long)gm1 * O + col + 1] = __float2bfloat16_rn(acc[mi][j][3]);")
   else:
-    store_gm0 = ("if (col < O) out[(unsigned long long)gm0 * O + col] = acc[mi][j][0];\n"
-                 "        if (col + 1 < O) out[(unsigned long long)gm0 * O + col + 1] = acc[mi][j][1];")
-    store_gm1 = ("if (col < O) out[(unsigned long long)gm1 * O + col] = acc[mi][j][2];\n"
-                 "        if (col + 1 < O) out[(unsigned long long)gm1 * O + col + 1] = acc[mi][j][3];")
+    if O % 2 == 0:
+      store_gm0 = "if (col + 1 < O) *reinterpret_cast<float2*>(&out[(unsigned long long)gm0 * O + col]) = make_float2(acc[mi][j][0], acc[mi][j][1]);"
+      store_gm1 = "if (col + 1 < O) *reinterpret_cast<float2*>(&out[(unsigned long long)gm1 * O + col]) = make_float2(acc[mi][j][2], acc[mi][j][3]);"
+    else:
+      store_gm0 = ("if (col < O) out[(unsigned long long)gm0 * O + col] = acc[mi][j][0];\n"
+                   "        if (col + 1 < O) out[(unsigned long long)gm0 * O + col + 1] = acc[mi][j][1];")
+      store_gm1 = ("if (col < O) out[(unsigned long long)gm1 * O + col] = acc[mi][j][2];\n"
+                   "        if (col + 1 < O) out[(unsigned long long)gm1 * O + col + 1] = acc[mi][j][3];")
 
   pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
   m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
@@ -628,19 +640,25 @@ def cuda_dense_bf16x_gemm(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_
     g0 = ceildiv(O, 128)
     g1 = ceildiv(M, 128)
   else:
-    name = f"q38_bf16x_{in_tag}_{'bf16' if out_bf16 else 'f32'}_{M}_{O}_{I}_w{warps}_mt{MT}_nt{NT}_tc{TC}_{int(has_pb)}_{int(qkv_mode)}"
+    rows_tile = 8 if (MT == 1 and M <= 8) else (MT * 16)
+    name = f"q38_bf16x_{in_tag}_{'bf16' if out_bf16 else 'f32'}_{M}_{O}_{I}_w{warps}_r{rows_tile}_nt{NT}_tc{TC}_{int(has_pb)}_{int(qkv_mode)}"
     src = _TC_MMA_HELPER + _BF16X_HELPER + _DENSE_BF16X_GEMM_BODY.format(
       extra_header=extra_header, name=name, out_ct=out_ct, x_ct=x_ct, pb_param=pb_param,
-      M=M, O=O, I=I, N8=N8, KT=KT, warps=warps, threads=threads, MT=MT, NT=NT, TC=TC, qkv_mode=int(qkv_mode),
-      k_off=k_off, v_off=v_off, g_off=g_off, m_eff_expr=m_eff_expr,
+      M=M, O=O, I=I, N8=N8, KT=KT, warps=warps, threads=threads, MT=MT, NT=NT, TC=TC, ROWS=rows_tile,
+      qkv_mode=int(qkv_mode), k_off=k_off, v_off=v_off, g_off=g_off, m_eff_expr=m_eff_expr,
       x_loads_per_row=x_loads_per_row, x_stage_body=x_stage_body,
       store_gm0=store_gm0, store_gm1=store_gm1)
     g0 = ceildiv(N8, warps * NT)
-    g1 = ceildiv(M, MT * 16)
+    g1 = ceildiv(M, rows_tile)
   lib = _compile_cuda(dev, name, src)
   est = Estimates(ops=M * O * I * 2, mem=int(O * I * 1.54) + M * (3 if qkv_mode else 1) * I * in_dt.itemsize + M * O * (2 if out_bf16 else 4))
   x_c = _as_contig(x, in_dt)
-  out = Tensor.empty((M, O), dtype=(dtypes.bfloat16 if out_bf16 else dtypes.float32), device=dev)
+  out_dt_actual = dtypes.bfloat16 if out_bf16 else dtypes.float32
+  if out_buf is not None:
+    assert tuple(int(d) for d in out_buf.shape) == (M, O) and out_buf.dtype == out_dt_actual and out_buf.device == dev
+    out = out_buf
+  else:
+    out = Tensor.empty((M, O), dtype=out_dt_actual, device=dev)
   extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
 
   def fxn(*uops: UOp) -> UOp:
@@ -819,7 +837,8 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   constexpr int NT = {NT};
   constexpr int TC = {TC};
   constexpr int CHUNKS = KT / TC;
-  constexpr int ROWS = MT * 16;
+  constexpr int N_BUFS = (CHUNKS == 1) ? 1 : 2;
+  constexpr int ROWS = {ROWS};
   constexpr int K_CHUNK = TC * 32;
   constexpr int SH_STRIDE = K_CHUNK + 8;
   constexpr float INV_HC = 1.0f / float(HC);
@@ -837,7 +856,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   int lt = lane & 3;
   int nb0 = (blockIdx.x * WARPS + warp) * NT;
 
-  __shared__ __align__(16) __nv_bfloat16 sh_x[2][ROWS][SH_STRIDE];
+  __shared__ __align__(16) __nv_bfloat16 sh_x[N_BUFS][ROWS][SH_STRIDE];
 
   unsigned long long tile0[NT];
   #pragma unroll
@@ -887,18 +906,21 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     #pragma unroll
     for (int j = 0; j < NT; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
 
-  uint4 cur[NT][TC], nxt[NT][TC];
+  uint4 cur[NT][TC];
+  uint4 nxt[NT][TC];
   unsigned int hc = heads(0);
-  unsigned int hn = heads(1);
+  unsigned int hn = (CHUNKS > 1) ? heads(1) : 0u;
   load_tiles(cur, hc, 0);
   stage_x(0, 0);
   __syncthreads();
 
   for (int c = 0; c < CHUNKS; ++c) {{
-    int cur_buf = c & 1;
-    if (c + 1 < CHUNKS) {{
-      load_tiles(nxt, hn, c + 1);
-      stage_x(cur_buf ^ 1, c + 1);
+    int cur_buf = (N_BUFS == 1) ? 0 : (c & 1);
+    if constexpr (CHUNKS > 1) {{
+      if (c + 1 < CHUNKS) {{
+        load_tiles(nxt, hn, c + 1);
+        stage_x(cur_buf ^ 1, c + 1);
+      }}
     }}
     unsigned int hcur = hc;
     #pragma unroll
@@ -916,8 +938,12 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
         #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {{
           const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq][k_sub]);
-          const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq + 8][k_sub]);
-          unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+          unsigned int a0 = sx0[lt], a2 = sx0[4 + lt];
+          unsigned int a1 = 0u, a3 = 0u;
+          if constexpr (ROWS > 8) {{
+            const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][mi * 16 + gq + 8][k_sub]);
+            a1 = sx1[lt]; a3 = sx1[4 + lt];
+          }}
           #pragma unroll
           for (int j = 0; j < NT; ++j) {{
             unsigned int b0 = (s == 0) ? bw[j].x : bw[j].z;
@@ -927,14 +953,16 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
         }}
       }}
     }}
-    if (c + 1 < CHUNKS) {{
-      #pragma unroll
-      for (int j = 0; j < NT; ++j)
+    if constexpr (CHUNKS > 1) {{
+      if (c + 1 < CHUNKS) {{
         #pragma unroll
-        for (int t = 0; t < TC; ++t) cur[j][t] = nxt[j][t];
-      hc = hn;
-      hn = heads(c + 2);
-      __syncthreads();
+        for (int j = 0; j < NT; ++j)
+          #pragma unroll
+          for (int t = 0; t < TC; ++t) cur[j][t] = nxt[j][t];
+        hc = hn;
+        hn = heads(c + 2);
+        __syncthreads();
+      }}
     }}
   }}
 
@@ -960,16 +988,18 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
         out[(unsigned long long)gm0 * D + d] = p0 * INV_HC;
       }}
 
-      float p1 = 0.0f;
-      if (gm1 < m_eff && valid_d) {{
-        float mw2 = 1.0f / (1.0f + expf(-acc[mi][j][2]));
-        float mw3 = 1.0f / (1.0f + expf(-acc[mi][j][3]));
-        unsigned long long xb = (unsigned long long)gm1 * O + d;
-        p1 = mw2 * xn[xb + (unsigned long long)s0 * D] + mw3 * xn[xb + (unsigned long long)s1 * D];
-      }}
-      p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
-      if (gm1 < m_eff && valid_d && (lt & 1) == 0) {{
-        out[(unsigned long long)gm1 * D + d] = p1 * INV_HC;
+      if constexpr (ROWS > 8) {{
+        float p1 = 0.0f;
+        if (gm1 < m_eff && valid_d) {{
+          float mw2 = 1.0f / (1.0f + expf(-acc[mi][j][2]));
+          float mw3 = 1.0f / (1.0f + expf(-acc[mi][j][3]));
+          unsigned long long xb = (unsigned long long)gm1 * O + d;
+          p1 = mw2 * xn[xb + (unsigned long long)s0 * D] + mw3 * xn[xb + (unsigned long long)s1 * D];
+        }}
+        p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
+        if (gm1 < m_eff && valid_d && (lt & 1) == 0) {{
+          out[(unsigned long long)gm1 * D + d] = p1 * INV_HC;
+        }}
       }}
     }}
   }}
@@ -1521,6 +1551,7 @@ def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw
   O = LR + (HC if has_inject else 0)
   N8 = ceildiv(O, 8)
   has_pb = pos_buf is not None
+  use_m1_fast = (M <= 8 and not has_pb and not x_is_bf16)
   name, src, MT, threads, n8_per_cta = build_bf16x_hc_down_inj_src(M, LR, HC, I, has_inject, has_pb, x_is_bf16=x_is_bf16)
   lib = _compile_cuda(dev, name, src)
 
@@ -1532,7 +1563,6 @@ def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw
   est = Estimates(ops=M * O * I * 2, mem=int(O * I * 1.54) + M * (I * (2 if x_is_bf16 else 4) + O * 4))
 
   extra_in: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
-  use_m1_fast = (M <= 8 and not has_pb and not x_is_bf16)
 
   def fxn(*uops: UOp) -> UOp:
     lidx = UOp.special(threads, "lidx0")
@@ -1579,7 +1609,10 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
     return name, src, 4, 4, 2, 256
 
   assert not xn_is_bf16, "小批次 bf16x_hc_up_mix 僅支援 float32 xn"
-  if M <= 16:
+  if M <= 8:
+    MT, warps, NT = 1, 4, 1
+    TC = 2 if KT % 2 == 0 else 1
+  elif M <= 16:
     MT, warps, NT = 1, 4, 1
     TC = 8 if KT == 8 else (4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1))
   elif M <= 32:
@@ -1588,13 +1621,14 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
   else:
     MT, warps, NT = 4, 8, 2
     TC = 2 if KT % 2 == 0 else 1
+  rows_tile = 8 if (MT == 1 and M <= 8) else (MT * 16)
   threads = warps * 32
-  name = f"q38_bf16x_hc_up_{M}_{D}_{HC}_{LR}_w{warps}_mt{MT}_nt{NT}_tc{TC}_{int(has_pb)}"
+  name = f"q38_bf16x_hc_up_{M}_{D}_{HC}_{LR}_w{warps}_r{rows_tile}_nt{NT}_tc{TC}_{int(has_pb)}"
   pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
   m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
   src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_UP_MIX_BODY.format(
     name=name, pb_param=pb_param, m_eff_expr=m_eff_expr,
-    M=M, D=D, HC=HC, LR=LR, warps=warps, threads=threads, MT=MT, NT=NT, TC=TC,
+    M=M, D=D, HC=HC, LR=LR, warps=warps, threads=threads, MT=MT, NT=NT, TC=TC, ROWS=rows_tile,
   )
   return name, src, MT, warps, NT, threads
 
@@ -1609,14 +1643,17 @@ def cuda_bf16x_hc_up_mix(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw_b
   O = D * hc_count
   N8 = O // 8
   has_pb = pos_buf is not None
-  name, src, MT, warps, NT, threads = build_bf16x_hc_up_mix_src(M, D, hc_count, LR, has_pb, xn_is_bf16=x_is_bf16)
+  name, src, MT, warps, NT, threads = build_bf16x_hc_up_mix_src(
+    M, D, hc_count, LR, has_pb, xn_is_bf16=x_is_bf16,
+  )
   lib = _compile_cuda(dev, name, src)
 
   mid_c = _as_contig(mix_mid, dtypes.float32)
   xn_c = _as_contig(xn, dtypes.uint16 if x_is_bf16 else dtypes.float32)
   out = Tensor.empty((M, D), dtype=dtypes.float32, device=dev)
+  rows_tile = 8 if (MT == 1 and M <= 8) else (MT * 16)
   g0 = ceildiv(N8, warps * NT)
-  g1 = ceildiv(M, MT * 16)
+  g1 = ceildiv(M, rows_tile)
   est = Estimates(ops=M * O * LR * 2, mem=int(O * LR * 1.54) + M * (O * (2 if x_is_bf16 else 4) + LR * 4 + D * 4))
   extra_in: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
 

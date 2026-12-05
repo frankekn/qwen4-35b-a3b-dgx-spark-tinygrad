@@ -43,8 +43,10 @@ from cuda_kernels_qwen4 import (
   cuda_expand_hyper_x,
   cuda_gather_last_row,
   cuda_gather_last_valid_row_batch,
+  cuda_gdn_recurrence_commit,
   cuda_gdn_recurrence_fused_inplace,
   cuda_gdn_recurrence_verify_batch,
+  cuda_gdn_recurrence_verify_ro,
   cuda_grouped_rmsnorm,
   cuda_grouped_rmsnorm_bf16,
   cuda_hc_inject_add,
@@ -81,18 +83,22 @@ from cuda_kernels_qwen4 import (
   cuda_rmsnorm_gated_sigmoid,
   cuda_router_topk,
   cuda_topk_batch_f32,
+  cuda_write_tap_slice_bf16,
   cuda_write_tok_col_batch,
   cuda_write_tok_from_last_valid_batch,
 )
 from cuda_runtime import (
   Qwen4BatchDecodeGraphRunner,
   Qwen4BatchMTPGraphRunner,
+  Qwen4DFlash2VerifyGraphRunner,
   Qwen4DecodeGraphRunner,
   Qwen4PrefillGraphRunner,
+  SimpleCUDAGraph,
   _alloc_pinned_np,
   _free_pinned_ptr,
   _supports_hw_fp4,
 )
+from dflash2_qwen4 import DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids
 from quant_sm121 import quantize_nvfp4_cuda
 from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32
@@ -631,6 +637,7 @@ class Qwen4TinygradModel:
     verify_moe_grouped: bool = True,
     prefill_w4a4_moe: bool = False,
     batch_size: int = 1,
+    dflash2_t_v: int = 0,
   ):
     self.cfg = cfg
     self.device = device
@@ -645,7 +652,8 @@ class Qwen4TinygradModel:
     self.lm_head_draft_nvfp4 = lm_head_draft_nvfp4
     self.mtp = mtp
     self.mtp_k = int(mtp_k) if mtp is not None else 0
-    self.t_v = (self.mtp_k + 1) if mtp is not None else 1
+    self.dflash2: DFlash2Qwen4Drafter | None = None
+    self.t_v = max((self.mtp_k + 1) if mtp is not None else 1, int(dflash2_t_v))
     self.verify_moe_grouped = bool(verify_moe_grouped)
     self.prefill_w4a4_moe = bool(prefill_w4a4_moe)
     if self.mtp is not None and self.embed_tokens_gpu is None:
@@ -685,6 +693,9 @@ class Qwen4TinygradModel:
     self._decode_jit_post: TinyJit | None = None
     self._compact_decode_runners: dict[int, tuple[Qwen4BatchDecodeGraphRunner, TinyJit | None, TinyJit | None, TinyJit | None]] = {}
     self._batch_mtp_runners: dict[int, tuple[Qwen4BatchMTPGraphRunner, TinyJit, TinyJit, TinyJit]] = {}
+    self._dflash2_verify_runners: dict[tuple[int, int], tuple[Qwen4DFlash2VerifyGraphRunner, TinyJit, TinyJit]] = {}
+    self._gdn_commit_graphs: dict[int, tuple[SimpleCUDAGraph, Tensor, np.ndarray, ctypes.c_void_p | None]] = {}
+    self._gdn_step_caches: dict[int, Tensor] = {}
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None
@@ -760,6 +771,15 @@ class Qwen4TinygradModel:
     for m_entry in self._batch_mtp_runners.values():
       m_entry[0].close()
     self._batch_mtp_runners.clear()
+    for d_entry in self._dflash2_verify_runners.values():
+      d_entry[0].close()
+    self._dflash2_verify_runners.clear()
+    dev_obj_c = Device[self.device]
+    for c_entry in self._gdn_commit_graphs.values():
+      c_entry[0].close()
+      _free_pinned_ptr(dev_obj_c, c_entry[3])
+    self._gdn_commit_graphs.clear()
+    self._gdn_step_caches.clear()
     self._decode_jit = None
     self._decode_jit_pre = None
     self._decode_jit_post = None
@@ -780,7 +800,10 @@ class Qwen4TinygradModel:
     self._last_slot_topk: tuple[np.ndarray, np.ndarray] | None = None
     self._last_hyper_x: np.ndarray | None = None
 
-    n_slots = (batch_size * self.t_v) if (self.mtp is not None) else batch_size
+    n_slots = (batch_size * self.t_v) if (self.mtp is not None or self.dflash2 is not None or self.t_v > 1) else batch_size
+    n_rec_slots = (batch_size * self.t_v) if (self.mtp is not None) else batch_size
+    need_gdn_step_cache = bool(self.dflash2 is not None or (self.mtp is None and self.t_v > 1))
+    gdn_cache_stride = cfg.linear_num_key_heads * 128 + cfg.linear_num_value_heads * 128 + 2 * cfg.linear_num_value_heads
     conv_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim
     gdn_conv_len = cfg.linear_conv_kernel_dim - 1
     ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
@@ -812,9 +835,13 @@ class Qwen4TinygradModel:
           n_slots, gdn_conv_len, conv_dim, dtype=dtypes.float32, device=self.device
         ).realize()
         self.gdn_rec_states[i] = Tensor.zeros(
-          n_slots, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim,
+          n_rec_slots, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim,
           dtype=dtypes.float32, device=self.device
         ).realize()
+        if need_gdn_step_cache:
+          self._gdn_step_caches[i] = Tensor.zeros(
+            batch_size, self.t_v, gdn_cache_stride, dtype=dtypes.float32, device=self.device
+          ).realize()
       else:
         self.kv_k_caches[i] = Tensor.zeros(
           batch_size, cfg.num_key_value_heads, cfg.max_context, cfg.head_dim,
@@ -870,6 +897,9 @@ class Qwen4TinygradModel:
     self._slot_mtp_synced_pos = [-1 for _ in range(batch_size)]
     self._last_slot_topk = None
     self._last_hyper_x = None
+    if self.dflash2 is not None:
+      for s in range(min(batch_size, self.dflash2.max_batch)):
+        self.dflash2.reset_slot(s)
 
   def sync_state_slot_to_base(self, slot: int) -> None:
     """Copy committed MTP rollback slot for `slot` back into canonical slot `slot`."""
@@ -884,7 +914,8 @@ class Qwen4TinygradModel:
       for st in self.gdn_conv_states.values():
         outs.append(cuda_copy_slot_to_base(st, sd))
       for st in self.gdn_rec_states.values():
-        outs.append(cuda_copy_slot_to_base(st, sd))
+        if int(st.shape[0]) > self.batch_size:
+          outs.append(cuda_copy_slot_to_base(st, sd))
       for st in self.ple_conv_states.values():
         outs.append(cuda_copy_slot_to_base(st, sd))
       if outs:
@@ -911,6 +942,18 @@ class Qwen4TinygradModel:
     for m_entry in self._batch_mtp_runners.values():
       m_entry[0].close()
     self._batch_mtp_runners.clear()
+    for d_entry in self._dflash2_verify_runners.values():
+      d_entry[0].close()
+    self._dflash2_verify_runners.clear()
+    dev_obj_c = Device[self.device]
+    for c_entry in self._gdn_commit_graphs.values():
+      c_entry[0].close()
+      _free_pinned_ptr(dev_obj_c, c_entry[3])
+    self._gdn_commit_graphs.clear()
+    self._gdn_step_caches.clear()
+    if self.dflash2 is not None:
+      self.dflash2.close()
+      self.dflash2 = None
     if self.ple_storage is not None:
       self.ple_storage.close()
       self.ple_storage = None
@@ -933,6 +976,32 @@ class Qwen4TinygradModel:
         dev_obj.allocator.free_cache()
     except Exception:
       pass
+
+  def attach_dflash2(self, dflash_dir: str | Path, weight_fmt: str = "mxfp8") -> DFlash2Qwen4Drafter:
+    """Attach a standalone DFlash2 block-diffusion drafter and ensure T_v rollback caches are sized."""
+    if self.embed_tokens_gpu is None:
+      self.embed_tokens_gpu = Tensor(self.embed_tokens_u16, dtype=dtypes.uint16, device=self.device).realize()
+    if self.dflash2 is not None:
+      self.dflash2.close()
+      self.dflash2 = None
+    drafter = DFlash2Qwen4Drafter(self, dflash_dir, weight_fmt=weight_fmt)
+    self.dflash2 = drafter
+    need_t_v = max(self.t_v, drafter.block_size)
+    need_slots = self.batch_size * need_t_v
+    cur_slots = next(iter(self.gdn_conv_states.values())).shape[0] if self.gdn_conv_states else 0
+    cur_cache_tv = next(iter(self._gdn_step_caches.values())).shape[1] if self._gdn_step_caches else 0
+    self.t_v = need_t_v
+    if cur_slots < need_slots or cur_cache_tv < need_t_v:
+      self._init_caches(batch_size=self.batch_size)
+    else:
+      if self._prefill_runner is not None:
+        self._prefill_runner.close()
+        self._prefill_runner = None
+      self._prefill_jit = None
+      for d_entry in self._dflash2_verify_runners.values():
+        d_entry[0].close()
+      self._dflash2_verify_runners.clear()
+    return drafter
 
   def _embed_np(self, token_ids_np: np.ndarray) -> np.ndarray:
     u16 = self.embed_tokens_u16[token_ids_np]
@@ -1223,13 +1292,14 @@ class Qwen4TinygradModel:
     )
     return out.reshape(B, T, D)
 
-  def _lm_head(self, x_last: Tensor) -> Tensor:
+  def _lm_head(self, x_last: Tensor, out_buf: Tensor | None = None) -> Tensor:
     B = int(x_last.shape[0])
     if self.lm_head_bf16x is not None:
       sm_b, exp_b, hdr_b, raw_b, O, I = self.lm_head_bf16x
-      return cuda_dense_bf16x_gemm(sm_b, exp_b, hdr_b, raw_b, x_last, B, O, I)
+      return cuda_dense_bf16x_gemm(sm_b, exp_b, hdr_b, raw_b, x_last, B, O, I, out_buf=out_buf)
     assert self.lm_head_bf16_fallback is not None
-    return cuda_bf16_linear(self.lm_head_bf16_fallback, x_last)
+    lg = cuda_bf16_linear(self.lm_head_bf16_fallback, x_last)
+    return out_buf.assign(lg) if out_buf is not None else lg
 
   def _draft_lm_head(self, x_last: Tensor) -> Tensor:
     if self.lm_head_draft_nvfp4 is not None:
@@ -1452,7 +1522,7 @@ class Qwen4TinygradModel:
     gated, conv_in = cuda_ple_gate_and_norm(k, v, q, ple_w.norm_conv, hc_count=cfg.hc_count, eps=cfg.rms_norm_eps, pos_buf=None)
     conv_out, ple_st_after = cuda_causal_conv1d_silu_verify_batch(
       conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], meta_buf,
-      max_batch=self.batch_size, dilation=cfg.ngram_size,
+      max_batch=self.batch_size, dilation=cfg.ngram_size, state_t_v=self.t_v,
     )
     return cuda_add3(hyper_x, gated, conv_out, pos_buf=None), ple_st_after
 
@@ -1462,6 +1532,7 @@ class Qwen4TinygradModel:
     x: Tensor,
     w: GDNWeights,
     meta_buf: Tensor,
+    use_ro_gdn: bool = False,
   ) -> tuple[Tensor, Tensor, Tensor]:
     assert w.in_proj_fused is not None and w.out_proj is not None
     assert w.conv1d is not None and w.neg_exp_a is not None and w.dt_bias is not None and w.norm_w is not None
@@ -1474,13 +1545,21 @@ class Qwen4TinygradModel:
     fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=None)
     conv_out, conv_st_after = cuda_causal_conv1d_silu_verify_batch(
       fused, w.conv1d, self.gdn_conv_states[layer_idx], meta_buf,
-      max_batch=self.batch_size, dilation=1, x_stride=total_dim,
+      max_batch=self.batch_size, dilation=1, x_stride=total_dim, state_t_v=self.t_v,
     )
-    core, rec_st_after = cuda_gdn_recurrence_verify_batch(
-      conv_out, fused, fused, w.neg_exp_a, w.dt_bias, self.gdn_rec_states[layer_idx], meta_buf,
-      max_batch=self.batch_size, h_k=cfg.linear_num_key_heads, h_v=h_v,
-      ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + h_v,
-    )
+    if use_ro_gdn:
+      core, rec_st_after = cuda_gdn_recurrence_verify_ro(
+        conv_out, fused, fused, w.neg_exp_a, w.dt_bias,
+        self.gdn_rec_states[layer_idx], self._gdn_step_caches[layer_idx], meta_buf,
+        h_k=cfg.linear_num_key_heads, h_v=h_v,
+        ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + h_v,
+      )
+    else:
+      core, rec_st_after = cuda_gdn_recurrence_verify_batch(
+        conv_out, fused, fused, w.neg_exp_a, w.dt_bias, self.gdn_rec_states[layer_idx], meta_buf,
+        max_batch=self.batch_size, h_k=cfg.linear_num_key_heads, h_v=h_v,
+        ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + h_v,
+      )
     gated = cuda_rmsnorm_gated_sigmoid(
       core, fused, w.norm_w, eps=cfg.rms_norm_eps, z_stride=total_dim, z_offset=conv_dim, pos_buf=None,
     )
@@ -1495,6 +1574,10 @@ class Qwen4TinygradModel:
     end_layer: int,
     init_hx: Tensor | None = None,
     final_hc_norm_w: Tensor | None = None,
+    taps_bf16_buf: Tensor | None = None,
+    tap_layer_map: dict[int, int] | None = None,
+    t_v_override: int | None = None,
+    use_ro_gdn: bool = False,
   ) -> tuple[Tensor, list[Tensor], Tensor | None]:
     cfg = self.cfg
     extra_realize: list[Tensor] = []
@@ -1503,11 +1586,13 @@ class Qwen4TinygradModel:
     else:
       assert cand_toks_buf is not None and self.embed_tokens_gpu is not None
       B = int(cand_toks_buf.shape[0])
-      emb = cuda_embed_lookup(self.embed_tokens_gpu, cand_toks_buf.reshape(B * self.t_v)).reshape(
-        B, self.t_v, cfg.hidden_size
+      t_v_cur = int(cand_toks_buf.shape[1]) if t_v_override is None else int(t_v_override)
+      emb = cuda_embed_lookup(self.embed_tokens_gpu, cand_toks_buf.reshape(B * t_v_cur)).reshape(
+        B, t_v_cur, cfg.hidden_size
       )
       hyper_x = cuda_expand_hyper_x(emb, hc_count=cfg.hc_count, pos_buf=None)
     cur_xn: Tensor | None = None
+    wrote_taps = False
     for i in range(start_layer, end_layer):
       layer = self.layers[i]
       if layer.ple is not None:
@@ -1517,9 +1602,12 @@ class Qwen4TinygradModel:
         cur_xn = None
       mixed, inj_w = self._gated_residual_pre(hyper_x, layer.attn_hc, pos_buf=None, pre_normed_xn=cur_xn)
       assert inj_w is not None
+      if taps_bf16_buf is not None and tap_layer_map is not None and i in tap_layer_map:
+        taps_bf16_buf = cuda_write_tap_slice_bf16(taps_bf16_buf, mixed, tap_layer_map[i], pos_buf=None)
+        wrote_taps = True
       if layer.layer_type == "linear_attention":
         assert layer.gdn is not None
-        sub, conv_a, rec_a = self._gdn_forward_verify_batch(i, mixed, layer.gdn, meta_buf)
+        sub, conv_a, rec_a = self._gdn_forward_verify_batch(i, mixed, layer.gdn, meta_buf, use_ro_gdn=use_ro_gdn)
         extra_realize.extend((conv_a, rec_a))
       else:
         assert layer.qsa is not None
@@ -1538,6 +1626,8 @@ class Qwen4TinygradModel:
       else:
         hyper_x = self._gated_residual_inject(hyper_x, moe_out, inj_m, pos_buf=None)
         cur_xn = None
+    if wrote_taps and taps_bf16_buf is not None:
+      extra_realize.append(taps_bf16_buf)
     return hyper_x, extra_realize, cur_xn
 
   def _batch_mtp_draft_body(
@@ -1609,10 +1699,46 @@ class Qwen4TinygradModel:
     )
     vhx_after = v_hyper_x_buf.assign(hyper_x)
     final_hidden, _ = self._gated_residual_pre(hyper_x, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
-    logits = self._lm_head(final_hidden.reshape(BT, self.cfg.hidden_size))
+    logits = self._lm_head(final_hidden.reshape(BT, self.cfg.hidden_size), out_buf=v_logits_buf)
     tv_after, ti_after = cuda_topk_batch_f32(logits, v_topv_buf, v_topi_buf, k_out=int(v_topi_buf.shape[1]))
-    vlogits_after = v_logits_buf.assign(logits)
-    Tensor.realize(vhx_after, tv_after, ti_after, vlogits_after, *extra)
+    Tensor.realize(vhx_after, tv_after, ti_after, logits, *extra)
+
+  def _dflash2_verify_pre_body(self, cand_toks_buf: Tensor, verify_meta_buf: Tensor, mid_hx_buf: Tensor) -> None:
+    split_idx = self._ple_split_idx if self._ple_split_idx is not None else 1
+    assert self.dflash2 is not None and all(cl >= split_idx for cl in self.dflash2.tap_capture_layers)
+    t_v_cur = int(cand_toks_buf.shape[1])
+    hyper_x, extra, _ = self._run_layers_verify_batch(
+      cand_toks_buf, None, verify_meta_buf, start_layer=0, end_layer=split_idx,
+      t_v_override=t_v_cur, use_ro_gdn=True,
+    )
+    mid_after = mid_hx_buf.assign(hyper_x)
+    Tensor.realize(mid_after, *extra)
+
+  def _dflash2_verify_post_body(
+    self,
+    mid_hx_buf: Tensor,
+    ple_raw_buf: Tensor,
+    verify_meta_buf: Tensor,
+    v_taps_bf16_buf: Tensor,
+    v_topv_buf: Tensor,
+    v_topi_buf: Tensor,
+    v_logits_buf: Tensor,
+  ) -> None:
+    assert self.dflash2 is not None
+    split_idx = self._ple_split_idx if self._ple_split_idx is not None else 1
+    B = int(mid_hx_buf.shape[0])
+    t_v_cur = int(mid_hx_buf.shape[1])
+    BT = B * t_v_cur
+    hyper_x, extra, final_xn = self._run_layers_verify_batch(
+      None, ple_raw_buf, verify_meta_buf, start_layer=split_idx, end_layer=len(self.layers),
+      init_hx=mid_hx_buf, final_hc_norm_w=self.final_hc.hc_norm_w,
+      taps_bf16_buf=v_taps_bf16_buf, tap_layer_map=self.dflash2.tap_layer_map,
+      t_v_override=t_v_cur, use_ro_gdn=True,
+    )
+    final_hidden, _ = self._gated_residual_pre(hyper_x, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+    logits = self._lm_head(final_hidden.reshape(BT, self.cfg.hidden_size), out_buf=v_logits_buf)
+    tv_after, ti_after = cuda_topk_batch_f32(logits, v_topv_buf, v_topi_buf, k_out=int(v_topi_buf.shape[1]))
+    Tensor.realize(tv_after, ti_after, logits, *extra)
 
   def _run_layers_static_fused(
     self,
@@ -1626,6 +1752,8 @@ class Qwen4TinygradModel:
     final_hc_norm_w: Tensor | None = None,
     per_slot_pos: bool = False,
     batch_meta: bool = False,
+    taps_bf16_buf: Tensor | None = None,
+    tap_layer_map: dict[int, int] | None = None,
   ) -> tuple[Tensor, Tensor | None]:
     cfg = self.cfg
     pb = pos_buf if is_prefill_graph else None
@@ -1657,6 +1785,8 @@ class Qwen4TinygradModel:
         hyper_x, layer.attn_hc, pos_buf=pb, pre_normed_xn=cur_xn, pre_normed_is_bf16=cur_xn_bf16,
       )
       assert inj_w is not None
+      if taps_bf16_buf is not None and tap_layer_map is not None and i in tap_layer_map:
+        taps_bf16_buf = cuda_write_tap_slice_bf16(taps_bf16_buf, mixed, tap_layer_map[i], pos_buf=pb).realize()
       if layer.layer_type == "linear_attention":
         assert layer.gdn is not None
         sub = self._gdn_forward(
@@ -1715,11 +1845,13 @@ class Qwen4TinygradModel:
   def _run_layers_static(self, emb_buf: Tensor | None, ple_raw_buf: Tensor | None, pos_buf: Tensor,
                          is_prefill_graph: bool, start_layer: int = 0, end_layer: int | None = None,
                          init_hx: Tensor | None = None, per_slot_pos: bool = False,
-                         batch_meta: bool = False) -> Tensor:
+                         batch_meta: bool = False, taps_bf16_buf: Tensor | None = None,
+                         tap_layer_map: dict[int, int] | None = None) -> Tensor:
     hyper_x, _ = self._run_layers_static_fused(
       emb_buf, ple_raw_buf, pos_buf, is_prefill_graph=is_prefill_graph,
       start_layer=start_layer, end_layer=end_layer, init_hx=init_hx,
       per_slot_pos=per_slot_pos, batch_meta=batch_meta,
+      taps_bf16_buf=taps_bf16_buf, tap_layer_map=tap_layer_map,
     )
     return hyper_x
 
@@ -1804,6 +1936,28 @@ class Qwen4TinygradModel:
     chunk_after = chunk_hx_buf.assign(hyper_x)
     Tensor.realize(last_after, chunk_after)
 
+  def _prefill_graph_body_dflash2(self, emb_buf: Tensor, ple_raw_buf: Tensor, pos_buf: Tensor,
+                                  last_hx_buf: Tensor, chunk_taps_bf16_buf: Tensor) -> None:
+    assert self.dflash2 is not None
+    hyper_x = self._run_layers_static(
+      emb_buf, ple_raw_buf, pos_buf, is_prefill_graph=True,
+      taps_bf16_buf=chunk_taps_bf16_buf, tap_layer_map=self.dflash2.tap_layer_map,
+    )
+    last_after = cuda_gather_last_row(hyper_x, pos_buf, last_hx_buf)
+    last_after.realize()
+
+  def _prefill_graph_body_mtp_dflash2(self, emb_buf: Tensor, ple_raw_buf: Tensor, pos_buf: Tensor,
+                                      last_hx_buf: Tensor, chunk_hx_buf: Tensor,
+                                      chunk_taps_bf16_buf: Tensor) -> None:
+    assert self.dflash2 is not None
+    hyper_x = self._run_layers_static(
+      emb_buf, ple_raw_buf, pos_buf, is_prefill_graph=True,
+      taps_bf16_buf=chunk_taps_bf16_buf, tap_layer_map=self.dflash2.tap_layer_map,
+    )
+    last_after = cuda_gather_last_row(hyper_x, pos_buf, last_hx_buf)
+    chunk_after = chunk_hx_buf.assign(hyper_x)
+    Tensor.realize(last_after, chunk_after)
+
   def _head_body(self, last_hx: Tensor) -> Tensor:
     final_hidden, _ = self._gated_residual_pre(last_hx, self.final_hc, pos_buf=None)
     return self._lm_head(final_hidden.reshape(1, self.cfg.hidden_size)).realize()
@@ -1826,14 +1980,23 @@ class Qwen4TinygradModel:
 
   def _ensure_prefill_runner(self) -> tuple[Qwen4PrefillGraphRunner, TinyJit, TinyJit]:
     want_chunk_hx = self.mtp is not None
+    n_df2_taps = self.dflash2.num_taps if self.dflash2 is not None else 0
     if self._prefill_runner is None:
       self._prefill_runner = Qwen4PrefillGraphRunner(
         self.device, self.prefill_chunk_size, self.cfg.hidden_size,
         hc_count=self.cfg.hc_count, num_ple_heads=self.num_ple_heads,
         ple_row_bytes=self.ple_row_bytes, save_chunk_hx=want_chunk_hx,
+        num_dflash2_taps=n_df2_taps,
       )
     if self._prefill_jit is None:
-      self._prefill_jit = TinyJit(self._prefill_graph_body_mtp if want_chunk_hx else self._prefill_graph_body)
+      if n_df2_taps > 0 and want_chunk_hx:
+        self._prefill_jit = TinyJit(self._prefill_graph_body_mtp_dflash2)
+      elif n_df2_taps > 0:
+        self._prefill_jit = TinyJit(self._prefill_graph_body_dflash2)
+      elif want_chunk_hx:
+        self._prefill_jit = TinyJit(self._prefill_graph_body_mtp)
+      else:
+        self._prefill_jit = TinyJit(self._prefill_graph_body)
     if self._head_jit is None:
       self._head_jit = TinyJit(self._head_body)
     return self._prefill_runner, self._prefill_jit, self._head_jit
@@ -1878,6 +2041,91 @@ class Qwen4TinygradModel:
       )
       self._batch_mtp_runners[b_eff] = entry
     return entry
+
+  def _ensure_dflash2_verify_runner(
+    self, b_eff: int, t_v: int | None = None,
+  ) -> tuple[Qwen4DFlash2VerifyGraphRunner, TinyJit, TinyJit]:
+    assert self.dflash2 is not None
+    b_eff = int(b_eff)
+    t_v_use = self.t_v if t_v is None else int(t_v)
+    assert 1 <= b_eff <= self.batch_size and 2 <= t_v_use <= self.t_v
+    key = (b_eff, t_v_use)
+    entry = self._dflash2_verify_runners.get(key)
+    if entry is None:
+      runner = Qwen4DFlash2VerifyGraphRunner(
+        self.device, b_eff, self.cfg.hidden_size, self.cfg.vocab_size,
+        hc_count=self.cfg.hc_count, t_v=t_v_use, num_taps=self.dflash2.num_taps,
+        num_ple_heads=self.num_ple_heads, ple_row_bytes=self.ple_row_bytes,
+      )
+      entry = (
+        runner,
+        TinyJit(self._dflash2_verify_pre_body),
+        TinyJit(self._dflash2_verify_post_body),
+      )
+      self._dflash2_verify_runners[key] = entry
+    return entry
+
+  def _ensure_gdn_commit_graph(self, b_eff: int) -> tuple[SimpleCUDAGraph, Tensor, np.ndarray, ctypes.c_void_p | None]:
+    b_eff = int(b_eff)
+    entry = self._gdn_commit_graphs.get(b_eff)
+    if entry is None:
+      dev_obj = Device[self.device]
+      cmeta_buf = Tensor.zeros((b_eff, 4), dtype=dtypes.int32, device=self.device).realize()
+      h_cmeta, p_cmeta = _alloc_pinned_np(dev_obj, (b_eff, 4), np.int32)
+      cfg = self.cfg
+      gdn_ids = sorted(self._gdn_step_caches.keys())
+
+      @TinyJit
+      def _jit_commit():
+        outs = [
+          cuda_gdn_recurrence_commit(
+            self.gdn_rec_states[li], self._gdn_step_caches[li], cmeta_buf,
+            h_k=cfg.linear_num_key_heads, h_v=cfg.linear_num_value_heads,
+          )
+          for li in gdn_ids
+        ]
+        if outs:
+          Tensor.realize(*outs)
+
+      cgraph = SimpleCUDAGraph(self.device, _jit_commit)
+      entry = (cgraph, cmeta_buf, h_cmeta, p_cmeta)
+      self._gdn_commit_graphs[b_eff] = entry
+    return entry
+
+  def _run_gdn_commit(self, slot_ids: list[int], anchors: list[int], n_keeps: list[int], sync: bool = False) -> None:
+    if not self._gdn_step_caches:
+      return
+    B = len(slot_ids)
+    if self.use_cuda_graph:
+      from tinygrad.runtime.autogen import cuda
+      from tinygrad.runtime.ops_cuda import check
+
+      cgraph, cmeta_buf, h_cmeta, _ = self._ensure_gdn_commit_graph(B)
+      for r in range(B):
+        h_cmeta[r, 0] = int(anchors[r])
+        h_cmeta[r, 1] = int(n_keeps[r])
+        h_cmeta[r, 2] = int(slot_ids[r])
+        h_cmeta[r, 3] = 0
+      dev = Device[self.device]
+      stream = dev.streams[0]
+      check(cuda.cuCtxSetCurrent(dev.context))
+      check(cuda.cuMemcpyHtoDAsync_v2(cmeta_buf.uop.buffer._buf, h_cmeta.ctypes.data, h_cmeta.nbytes, stream))
+      cgraph.run()
+      if sync:
+        check(cuda.cuStreamSynchronize(stream))
+    else:
+      cmeta_np = np.array([[int(anchors[r]), int(n_keeps[r]), int(slot_ids[r]), 0] for r in range(B)], dtype=np.int32)
+      cmeta_t = Tensor(cmeta_np, dtype=dtypes.int32, device=self.device).realize()
+      cfg = self.cfg
+      outs = [
+        cuda_gdn_recurrence_commit(
+          self.gdn_rec_states[li], self._gdn_step_caches[li], cmeta_t,
+          h_k=cfg.linear_num_key_heads, h_v=cfg.linear_num_value_heads,
+        )
+        for li in sorted(self._gdn_step_caches.keys())
+      ]
+      if outs:
+        Tensor.realize(*outs)
 
   def decode_slot_step(
     self,
@@ -2056,6 +2304,7 @@ class Qwen4TinygradModel:
     tokens: list[int],
     reset_slot: bool = True,
     sync_mtp: bool = False,
+    sync_dflash2: bool = False,
     cancel_check: Callable[[], bool] | None = None,
   ) -> Tensor:
     """Prefill a single prompt sequence directly into cache slot `slot` (0..batch_size-1)."""
@@ -2077,11 +2326,14 @@ class Qwen4TinygradModel:
       self._mtp_active_slots[slot] = False
       self._slot_last_hyper_x[slot] = None
       self._slot_mtp_synced_pos[slot] = -1
+      if self.dflash2 is not None and slot < self.dflash2.max_batch:
+        self.dflash2.reset_slot(slot)
       if slot == 0:
         self.seq_pos = 0
         self._last_hyper_x = None
 
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
+    do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
 
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
@@ -2090,17 +2342,21 @@ class Qwen4TinygradModel:
       launched = False
 
       def _maybe_sync_mtp_chunk(off_i: int, end_i: int, n_val: int, start_pos_i: int) -> None:
-        if not do_mtp_sync:
+        if not do_mtp_sync and not do_df2_sync:
           return
-        assert pf_runner.chunk_hx_buf is not None
         pf_runner.sync()
-        mtp_valid = (n_val - 1) if (end_i >= T) else n_val
-        if mtp_valid > 0:
-          next_pad = np.zeros((chunk,), dtype=np.int32)
-          next_pad[:mtp_valid] = tokens[off_i + 1:off_i + 1 + mtp_valid]
-          self._mtp_prefill_kv(
-            next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, slot_id=slot,
-          )
+        if do_mtp_sync:
+          assert pf_runner.chunk_hx_buf is not None
+          mtp_valid = (n_val - 1) if (end_i >= T) else n_val
+          if mtp_valid > 0:
+            next_pad = np.zeros((chunk,), dtype=np.int32)
+            next_pad[:mtp_valid] = tokens[off_i + 1:off_i + 1 + mtp_valid]
+            self._mtp_prefill_kv(
+              next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, slot_id=slot,
+            )
+        if do_df2_sync:
+          assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
+          self.dflash2.ingest_taps(slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_val, src_batch_idx=0)
 
       def _abort_if_cancelled() -> None:
         if cancel_check is not None and cancel_check():
@@ -2173,6 +2429,10 @@ class Qwen4TinygradModel:
 
     logits: Tensor | None = None
     last_hx_eager: Tensor | None = None
+    taps_1 = (
+      Tensor.zeros((1, 1, self.dflash2.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
+      if (do_df2_sync and self.dflash2 is not None) else None
+    )
     for idx_t, tok in enumerate(tokens):
       if cancel_check is not None and cancel_check():
         self.seq_positions[slot] = 0
@@ -2191,11 +2451,17 @@ class Qwen4TinygradModel:
         Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
         if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
       )
-      hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
+      hx = self._run_layers_static(
+        emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
+        taps_bf16_buf=taps_1,
+        tap_layer_map=(self.dflash2.tap_layer_map if (taps_1 is not None and self.dflash2 is not None) else None),
+      )
       last_hx_eager = hx
       if do_mtp_sync and idx_t + 1 < T:
         next_pad = np.array([tokens[idx_t + 1]], dtype=np.int32)
         self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
+      if taps_1 is not None and self.dflash2 is not None:
+        self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
       self.seq_positions[slot] += 1
       self.token_histories[slot].append(int(tok))
       logits = self._head_body(hx)
@@ -3309,6 +3575,219 @@ class Qwen4TinygradModel:
       "stripped_nodes": m_runner.num_stripped_nodes if m_runner is not None else 0,
     }
 
+  def generate_dflash2(self, prompt_tokens: list[int], max_new_tokens: int = 128,
+                       stop_ids: set[int] | None = None, adaptive_tv: bool = True) -> dict:
+    """Lossless greedy generation using standalone DFlash2 block-diffusion drafter (block_size=8, adaptive T_v in {4, 8})."""
+    assert self.dflash2 is not None and len(prompt_tokens) > 0 and max_new_tokens > 0
+    df = self.dflash2
+    assert self.t_v >= df.block_size
+    stop = {self.cfg.eos_token_id, self.cfg.eot_token_id} if stop_ids is None else set(stop_ids)
+
+    t_pf0 = time.perf_counter()
+    logits = self.prefill_slot(0, prompt_tokens, reset_slot=True, sync_dflash2=True)
+    first_tok = int(np.argmax(logits.numpy()[0]))
+    t_pf1 = time.perf_counter()
+
+    generated: list[int] = [first_tok]
+    step_times: list[float] = []
+    draft_times: list[float] = []
+    ple_times: list[float] = []
+    vpost_times: list[float] = []
+    ingest_times: list[float] = []
+    acc_counts: list[int] = []
+    emit_counts: list[int] = []
+    was_warmups: list[bool] = []
+    tv4_steps = 0
+    tv8_steps = 0
+
+    pending_tok = first_tok
+    prev_slot = 0
+    self._mtp_slots[0] = 0
+    self._mtp_active_slots[0] = True
+    anchor = int(self.seq_positions[0])
+    cur_tv = df.block_size
+    ema_acc = 3.5
+
+    if first_tok not in stop and max_new_tokens > 1:
+      while len(generated) < max_new_tokens:
+        if anchor + cur_tv > self.cfg.max_context:
+          if cur_tv > 4 and anchor + 4 <= self.cfg.max_context:
+            cur_tv = 4
+          else:
+            break
+        d_st0 = df._draft_states.get(1)
+        d_cap = bool(d_st0 is not None and d_st0[0].is_captured)
+        v_ent0 = self._dflash2_verify_runners.get((1, cur_tv))
+        v_cap = bool(v_ent0 is not None and v_ent0[0].is_captured)
+        c_ent0 = self._gdn_commit_graphs.get(1)
+        c_cap = bool(c_ent0 is not None and c_ent0[0].is_captured) if self._gdn_step_caches else True
+        is_warm_step = bool(self.use_cuda_graph and (not d_cap or not v_cap or not c_cap or not df._ingest_blk_graph.is_captured))
+
+        ts0 = time.perf_counter()
+        walks = df.draft_blocks([0], [pending_tok], [anchor], [0.0], [0])
+        cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+        ts1 = time.perf_counter()
+
+        if self.use_cuda_graph:
+          v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
+          _, topi, v_taps_buf, v_timing = v_runner.step(
+            vpre_jit, vpost_jit, [0], cand_arr, [anchor], [prev_slot],
+            lambda h_cand: self._lookup_ple_raw([[int(t) for t in h_cand[0]]], slot_ids=[0]),
+          )
+          ple_s = v_timing["ple_overlap_s"]
+          vpost_s = v_timing["verify_post_s"]
+        else:
+          t_e0 = time.perf_counter()
+          ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[0])
+          ple_t = (
+            Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+            if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          )
+          cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+          meta_t = Tensor(np.array([[anchor, cur_tv, 0, prev_slot]], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
+          v_taps_buf = Tensor.zeros((1, cur_tv, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
+          t_e1 = time.perf_counter()
+          hx, extra, final_xn = self._run_layers_verify_batch(
+            cand_t, ple_t, meta_t, start_layer=0, end_layer=len(self.layers),
+            final_hc_norm_w=self.final_hc.hc_norm_w,
+            taps_bf16_buf=v_taps_buf, tap_layer_map=df.tap_layer_map,
+            t_v_override=cur_tv, use_ro_gdn=True,
+          )
+          fh, _ = self._gated_residual_pre(hx, self.final_hc, pos_buf=None, pre_normed_xn=final_xn)
+          lg = self._lm_head(fh.reshape(cur_tv, self.cfg.hidden_size))
+          Tensor.realize(lg, *extra)
+          topi = np.argmax(lg.numpy(), axis=-1).astype(np.int32).reshape(1, cur_tv, 1)
+          t_e2 = time.perf_counter()
+          ple_s = t_e1 - t_e0
+          vpost_s = t_e2 - t_e1
+
+        n_acc = 0
+        emitted: list[int] = []
+        v_depth = cur_tv - 1
+        for k in range(v_depth):
+          t_pred = int(topi[0, k, 0])
+          if t_pred == int(cand_arr[0, k + 1]):
+            emitted.append(t_pred)
+            n_acc += 1
+          else:
+            emitted.append(t_pred)
+            break
+        else:
+          emitted.append(int(topi[0, v_depth, 0]))
+
+        if cur_tv == 4:
+          tv4_steps += 1
+        else:
+          tv8_steps += 1
+
+        n_keep = n_acc + 1
+        self.token_histories[0].extend(int(cand_arr[0, j]) for j in range(n_keep))
+        self.seq_positions[0] = anchor + n_keep
+        self.seq_pos = self.seq_positions[0]
+        prev_slot = n_acc
+        self._mtp_slots[0] = prev_slot
+        self._mtp_base_positions[0] = anchor
+        self._mtp_prev_emitted_slots[0] = emitted
+
+        # Zero-sync pipelining: launch gdn_commit + ingest_taps async on dev.streams[0];
+        # next iteration's draft_blocks runs on the same stream and syncs on walks DtoH.
+        ti0 = time.perf_counter()
+        self._run_gdn_commit([0], [anchor], [n_keep], sync=not self.use_cuda_graph)
+        df.ingest_taps(0, v_taps_buf, anchor, n_keep, src_batch_idx=0, sync=not self.use_cuda_graph)
+        ti1 = time.perf_counter()
+
+        anchor += n_keep
+        pending_tok = emitted[-1]
+
+        step_times.append(ti1 - ts0)
+        draft_times.append(ts1 - ts0)
+        ple_times.append(ple_s)
+        vpost_times.append(vpost_s)
+        ingest_times.append(ti1 - ti0)
+        acc_counts.append(n_acc)
+        was_warmups.append(is_warm_step)
+
+        if adaptive_tv and df.block_size == 8:
+          ema_acc = 0.65 * ema_acc + 0.35 * float(n_acc)
+          if cur_tv == 8 and len(step_times) >= 2 and ema_acc < 1.6:
+            cur_tv = 4
+          elif cur_tv == 4 and (ema_acc > 2.3 or n_acc == 3):
+            cur_tv = 8
+            if n_acc == 3:
+              ema_acc = max(ema_acc, 3.0)
+
+        hit_stop = False
+        added = 0
+        for tok in emitted:
+          generated.append(tok)
+          added += 1
+          if tok in stop:
+            hit_stop = True
+            break
+          if len(generated) >= max_new_tokens:
+            break
+        emit_counts.append(added)
+        if hit_stop:
+          break
+
+      if self.use_cuda_graph:
+        Device[self.device].synchronize()
+
+    pf_s = t_pf1 - t_pf0
+    v_entry = self._dflash2_verify_runners.get((1, df.block_size)) or self._dflash2_verify_runners.get((1, 4))
+    v_runner = v_entry[0] if v_entry is not None else None
+    keep_idx = [i for i, w in enumerate(was_warmups) if not w]
+    if not keep_idx:
+      keep_idx = list(range(len(step_times)))
+    st_s = [step_times[i] for i in keep_idx]
+    st_d = [draft_times[i] for i in keep_idx]
+    st_p = [ple_times[i] for i in keep_idx]
+    st_v = [vpost_times[i] for i in keep_idx]
+    st_i = [ingest_times[i] for i in keep_idx]
+    st_a = [acc_counts[i] for i in keep_idx]
+    st_e = [emit_counts[i] for i in keep_idx]
+
+    steady_toks = sum(st_e)
+    steady_time = sum(st_s)
+    d_st = df._draft_states.get(1)
+    d_nodes = d_st[0].num_nodes if d_st is not None else 0
+    c_ent = self._gdn_commit_graphs.get(1)
+    c_nodes = c_ent[0].num_nodes if c_ent is not None else 0
+    return {
+      "tokens": generated,
+      "prompt_len": len(prompt_tokens),
+      "prefill_s": pf_s,
+      "prefill_tok_s": len(prompt_tokens) / max(pf_s, 1e-9),
+      "block_size": df.block_size,
+      "dflash2_depth": df.depth,
+      "adaptive_tv": bool(adaptive_tv),
+      "tv4_steps": tv4_steps,
+      "tv8_steps": tv8_steps,
+      "decode_steps": len(step_times),
+      "steady_steps": len(st_s),
+      "steady_tokens": steady_toks,
+      "decode_steady_s": steady_time,
+      "decode_steady_tok_s": steady_toks / max(steady_time, 1e-9) if st_s else 0.0,
+      "avg_accepted": (sum(acc_counts) / len(acc_counts)) if acc_counts else 0.0,
+      "steady_avg_accepted": (sum(st_a) / len(st_a)) if st_a else 0.0,
+      "steady_avg_emitted": (steady_toks / len(st_s)) if st_s else 0.0,
+      "draft_ms": (sum(st_d) * 1e3 / len(st_d)) if st_d else 0.0,
+      "ple_overlap_ms": (sum(st_p) * 1e3 / len(st_p)) if st_p else 0.0,
+      "verify_post_ms": (sum(st_v) * 1e3 / len(st_v)) if st_v else 0.0,
+      "ingest_ms": (sum(st_i) * 1e3 / len(st_i)) if st_i else 0.0,
+      "step_ms": (steady_time * 1e3 / len(st_s)) if st_s else 0.0,
+      "step_med_ms": round(float(np.median(st_s)) * 1e3, 2) if st_s else 0.0,
+      "graph_nodes_draft": d_nodes,
+      "graph_nodes_ingest": df._ingest_blk_graph.num_nodes,
+      "graph_nodes_commit": c_nodes,
+      "graph_nodes_vpre": v_runner.num_nodes_vpre if v_runner is not None else 0,
+      "graph_nodes_vpost": v_runner.num_nodes_vpost if v_runner is not None else 0,
+      "stripped_nodes": sum(e[0].num_stripped_nodes for e in self._dflash2_verify_runners.values())
+        + (d_st[0].num_stripped_nodes if d_st is not None else 0)
+        + df._ingest_blk_graph.num_stripped_nodes
+        + (c_ent[0].num_stripped_nodes if c_ent is not None else 0),
+    }
+
 
 def load_qwen4_packed(
   packed_dir: str | Path,
@@ -3321,6 +3800,8 @@ def load_qwen4_packed(
   use_bf16x_head: bool = True,
   enable_mtp: bool = False,
   mtp_k: int = 2,
+  dflash2_dir: str | Path | None = None,
+  dflash2_weight_fmt: str = "mxfp8",
   draft_lm_head_mode: str = "nvfp4",
   verify_moe_grouped: bool = True,
   prefill_w4a4_moe: bool = False,
@@ -3388,19 +3869,20 @@ def load_qwen4_packed(
     )
     return _pack_hc_weights(hc, cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank)
 
-  # Embed tokens kept in host uint16 BF16 (0.95 GiB); also upload GPU copy when MTP is enabled
+  # Embed tokens kept in host uint16 BF16 (0.95 GiB); also upload GPU copy when MTP or DFlash2 is enabled
+  need_spec_gpu = bool(enable_mtp or dflash2_dir is not None)
   emb_key = "model.language_model.embed_tokens.weight"
   emb_m = reader.meta(emb_key)
   embed_tokens_u16 = np.frombuffer(reader.read_bytes(emb_key), dtype=np.uint16).reshape(tuple(emb_m["shape"])).copy()
   embed_tokens_gpu = (
-    Tensor(embed_tokens_u16, dtype=dtypes.uint16, device=device).realize() if enable_mtp else None
+    Tensor(embed_tokens_u16, dtype=dtypes.uint16, device=device).realize() if need_spec_gpu else None
   )
 
-  # Final hyper_connection_mixer & LM Head (+ optional NVFP4 draft LM head for fast MTP)
+  # Final hyper_connection_mixer & LM Head (+ optional NVFP4 draft LM head for fast MTP/DFlash2)
   final_hc = _load_hc("model.language_model.hyper_connection_mixer", has_inject=False)
   lm_bf16 = _load_bf16("lm_head.weight")
   lm_head_draft_nvfp4: NVFP4ExpertStack | None = None
-  if enable_mtp and draft_lm_head_mode == "nvfp4":
+  if need_spec_gpu and draft_lm_head_mode == "nvfp4":
     t_dlm = time.perf_counter()
     w4_d, s4_d, s2_d = quantize_nvfp4_cuda(lm_bf16.cast(dtypes.float32))
     w4_d = w4_d.unsqueeze(0).contiguous()
@@ -3556,6 +4038,11 @@ def load_qwen4_packed(
     reader.drop_shard_cache(sh)
   gc.collect()
 
+  dflash2_t_v = 0
+  if dflash2_dir is not None:
+    df_cfg_raw = json.loads((Path(dflash2_dir) / "config.json").read_text(encoding="utf-8"))
+    dflash2_t_v = int(df_cfg_raw.get("dflash_config", {}).get("block_size", 8))
+
   model = Qwen4TinygradModel(
     cfg=cfg,
     embed_tokens_bf16=embed_tokens_u16,
@@ -3575,7 +4062,20 @@ def load_qwen4_packed(
     verify_moe_grouped=verify_moe_grouped,
     prefill_w4a4_moe=prefill_w4a4_moe,
     batch_size=batch_size,
+    dflash2_t_v=dflash2_t_v,
   )
+  if dflash2_dir is not None:
+    t_df = time.perf_counter()
+    df = model.attach_dflash2(dflash2_dir, weight_fmt=dflash2_weight_fmt)
+    if verbose:
+      mi = read_meminfo_gib()
+      print(
+        f"[load] DFlash2 attached in {(time.perf_counter() - t_df)*1e3:.1f} ms "
+        f"(L={df.n_layers}, B={df.block_size}, fmt={df.weight_fmt}, draft_lm={draft_lm_head_mode}, "
+        f"taps={list(df.target_layer_ids)}->cap={list(df.tap_capture_layers)}, causal={df.is_causal}) "
+        f"| MemAvail={mi.get('MemAvailable', 0):.1f} GiB",
+        flush=True,
+      )
   if verbose:
     mi = read_meminfo_gib()
     print(

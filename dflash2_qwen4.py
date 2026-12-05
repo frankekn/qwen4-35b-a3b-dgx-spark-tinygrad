@@ -1,0 +1,477 @@
+"""Pure-tinygrad DFlash2 block-diffusion speculative drafter for Qwen4-35B-A3B on GB10 (sm_121a).
+
+Zero PyTorch / SGLang / tinygrad.llm.* dependencies: uses only standard upstream tinygrad,
+our sm_121a CUDA kernels (cuda_kernels_qwen4.py), MXFP8 quantizer (quant_sm121.py), and
+CUDA Graph capture (cuda_runtime.py).
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+import gc
+import json
+import math
+from pathlib import Path
+import struct
+
+import numpy as np
+from tinygrad import Device, Tensor, TinyJit, dtypes
+
+from cuda_kernels_qwen4 import (
+  cuda_bf16_linear,
+  cuda_dflash2_attn,
+  cuda_dflash2_block_qkv,
+  cuda_dflash2_conv,
+  cuda_dflash2_ctx_kv,
+  cuda_dflash2_swiglu,
+  cuda_dflash2_top16_select,
+  cuda_embed_lookup,
+  cuda_mxfp8_dense_gemm,
+  cuda_rmsnorm_1d,
+)
+from cuda_runtime import SimpleCUDAGraph, _alloc_pinned_np, _free_pinned_ptr
+from quant_sm121 import quantize_mxfp8_cuda
+
+
+def _f32_to_i32(x: float) -> int:
+  return struct.unpack("<i", struct.pack("<f", float(x)))[0]
+
+
+def _u64_to_i32_pair(v: int) -> tuple[int, int]:
+  u = int(v) & 0xFFFFFFFFFFFFFFFF
+  lo = u & 0xFFFFFFFF
+  hi = (u >> 32) & 0xFFFFFFFF
+  return (
+    lo if lo < 0x80000000 else lo - 0x100000000,
+    hi if hi < 0x80000000 else hi - 0x100000000,
+  )
+
+
+def _bf16_raw_to_f32_np(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
+  u16 = np.frombuffer(raw, dtype=np.uint16)
+  return (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
+
+
+def _bf16_raw_to_tensor(raw: bytes, shape: tuple[int, ...], device: str) -> Tensor:
+  u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape).copy()
+  return Tensor(u16, dtype=dtypes.uint16, device=device).bitcast(dtypes.bfloat16).contiguous().realize()
+
+
+def _load_safetensors_raw(st_path: Path) -> dict[str, tuple[str, tuple[int, ...], bytes]]:
+  out: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+  with open(st_path, "rb") as f:
+    hlen = struct.unpack("<Q", f.read(8))[0]
+    hdr = json.loads(f.read(hlen))
+    base = 8 + hlen
+    for k, meta in hdr.items():
+      if k == "__metadata__":
+        continue
+      o0, o1 = meta["data_offsets"]
+      f.seek(base + o0)
+      out[k] = (str(meta["dtype"]), tuple(int(d) for d in meta["shape"]), f.read(o1 - o0))
+  return out
+
+
+@dataclass
+class _LinearWeight:
+  fmt: str  # "mxfp8" or "bf16"
+  w: Tensor
+  s: Tensor | None = None
+
+
+@dataclass
+class _DFlash2Layer:
+  qkv: _LinearWeight
+  kv: _LinearWeight
+  o: _LinearWeight
+  gu: _LinearWeight
+  down: _LinearWeight
+  a_proj: _LinearWeight
+  m_proj: _LinearWeight
+  in_norm: Tensor
+  post_norm: Tensor
+  q_norm: Tensor
+  k_norm: Tensor
+  a_base: Tensor
+  m_base: Tensor
+
+
+class DFlash2Qwen4Drafter:
+  """Lossless-target DFlash2 block-diffusion drafter for Qwen4-35B-A3B on CUDA (sm_121a)."""
+
+  def __init__(self, target, model_dir: str | Path, weight_fmt: str = "mxfp8"):
+    assert weight_fmt in ("mxfp8", "bf16"), f"Unsupported DFlash2 weight_fmt={weight_fmt}"
+    self.target = target
+    self.device: str = str(target.device)
+    self.max_batch: int = max(int(target.batch_size), 1)
+    self.weight_fmt: str = weight_fmt
+
+    mdir = Path(model_dir)
+    cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
+    dcfg = cfg["dflash_config"]
+    self.cfg = cfg
+    self.dcfg = dcfg
+
+    self.n_layers: int = int(cfg["num_hidden_layers"])
+    self.hidden_size: int = int(cfg["hidden_size"])
+    self.inter_size: int = int(cfg["intermediate_size"])
+    self.q_heads: int = int(cfg["num_attention_heads"])
+    self.kv_heads: int = int(cfg["num_key_value_heads"])
+    self.head_dim: int = int(cfg["head_dim"])
+    self.win: int = int(cfg.get("sliding_window", 2048))
+    self.block_size: int = int(dcfg.get("block_size", 8))
+    self.depth: int = self.block_size - 1
+    self.mask_token_id: int = int(dcfg["mask_token_id"])
+    self.target_layer_ids: tuple[int, ...] = tuple(int(x) for x in dcfg["target_layer_ids"])
+    # Verified empirically on 40L Qwen4-35B-A3B: target_layer_ids k captures the
+    # post-next-HC-mix (`layers[k+1].attn_hc` output `mixed`).
+    self.tap_capture_layers: tuple[int, ...] = tuple(k + 1 for k in self.target_layer_ids)
+    self.tap_layer_map: dict[int, int] = {cap_l: idx for idx, cap_l in enumerate(self.tap_capture_layers)}
+    self.num_taps: int = len(self.target_layer_ids)
+    self.conv_group_size: int = int(dcfg.get("conv_group_size", 16))
+    self.rank: int = int(dcfg.get("selector_rank", 256))
+    self.top_k: int = int(dcfg.get("selector_top_k", 16))
+    self.is_causal: bool = bool(cfg.get("is_causal", True))
+    self.eps: float = float(cfg.get("rms_norm_eps", 1e-6))
+    rope_p = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
+    self.theta: float = float(rope_p.get("rope_theta", cfg.get("rope_theta", 10000000.0)))
+    softcap = dcfg.get("final_logit_softcapping")
+    self.cap: float = float(softcap) if softcap is not None else 0.0
+    self.vocab_size: int = int(target.cfg.vocab_size)
+
+    assert self.hidden_size == int(target.cfg.hidden_size)
+    assert self.head_dim == 128 and self.block_size == 8 and self.rank == 256 and self.top_k == 16
+    assert self.q_heads % (self.kv_heads * 4) == 0
+
+    raw_st = _load_safetensors_raw(mdir / "model.safetensors")
+    dev = self.device
+
+    def _to_f32_np(name: str) -> np.ndarray:
+      dt, sh, raw = raw_st[name]
+      if dt == "BF16":
+        return _bf16_raw_to_f32_np(raw, sh)
+      if dt == "F32":
+        return np.frombuffer(raw, dtype=np.float32).reshape(sh).copy()
+      raise ValueError(f"Unsupported tensor dtype {dt} for {name}")
+
+    def _to_f32(name: str) -> Tensor:
+      return Tensor(_to_f32_np(name), dtype=dtypes.float32, device=dev).contiguous().realize()
+
+    def _to_bf16(name: str, max_rows: int | None = None) -> Tensor:
+      dt, sh, raw = raw_st[name]
+      if dt == "BF16":
+        t = _bf16_raw_to_tensor(raw, sh, dev)
+        if max_rows is not None and int(t.shape[0]) > max_rows:
+          t = t[:max_rows].contiguous().realize()
+        return t
+      arr = _to_f32_np(name)
+      if max_rows is not None and arr.shape[0] > max_rows:
+        arr = arr[:max_rows]
+      return Tensor(arr, dtype=dtypes.float32, device=dev).cast(dtypes.bfloat16).contiguous().realize()
+
+    def _pack_lin(*names: str) -> _LinearWeight:
+      if len(names) == 1:
+        arr = _to_f32_np(names[0])
+      else:
+        arr = np.concatenate([_to_f32_np(n) for n in names], axis=0)
+      if self.weight_fmt == "mxfp8":
+        w_f32 = Tensor(arr, dtype=dtypes.float32, device=dev).contiguous().realize()
+        w_u8, s_u8 = quantize_mxfp8_cuda(w_f32)
+        Tensor.realize(w_u8, s_u8)
+        del w_f32
+        return _LinearWeight("mxfp8", w_u8, s_u8)
+      w_bf16 = Tensor(arr, dtype=dtypes.float32, device=dev).cast(dtypes.bfloat16).contiguous().realize()
+      return _LinearWeight("bf16", w_bf16, None)
+
+    self.layers: list[_DFlash2Layer] = []
+    q_dim = self.q_heads * self.head_dim
+    kv_dim = self.kv_heads * self.head_dim
+    for i in range(self.n_layers):
+      pfx = f"layers.{i}."
+      qkv_w = _pack_lin(pfx + "self_attn.q_proj.weight", pfx + "self_attn.k_proj.weight", pfx + "self_attn.v_proj.weight")
+      if self.weight_fmt == "mxfp8":
+        assert qkv_w.s is not None
+        kv_w = _LinearWeight(
+          "mxfp8",
+          qkv_w.w[q_dim:q_dim + 2 * kv_dim].contiguous().realize(),
+          qkv_w.s[q_dim:q_dim + 2 * kv_dim].contiguous().realize(),
+        )
+      else:
+        kv_w = _LinearWeight("bf16", qkv_w.w[q_dim:q_dim + 2 * kv_dim].contiguous().realize(), None)
+      self.layers.append(_DFlash2Layer(
+        qkv=qkv_w,
+        kv=kv_w,
+        o=_pack_lin(pfx + "self_attn.o_proj.weight"),
+        gu=_pack_lin(pfx + "mlp.gate_proj.weight", pfx + "mlp.up_proj.weight"),
+        down=_pack_lin(pfx + "mlp.down_proj.weight"),
+        a_proj=_pack_lin(pfx + "attention_conv.kernel_projection.weight"),
+        m_proj=_pack_lin(pfx + "mlp_conv.kernel_projection.weight"),
+        in_norm=_to_f32(pfx + "input_layernorm.weight"),
+        post_norm=_to_f32(pfx + "post_attention_layernorm.weight"),
+        q_norm=_to_f32(pfx + "self_attn.q_norm.weight"),
+        k_norm=_to_f32(pfx + "self_attn.k_norm.weight"),
+        a_base=_to_f32(pfx + "attention_conv.base_kernel"),
+        m_base=_to_f32(pfx + "mlp_conv.base_kernel"),
+      ))
+
+    self.fc = _pack_lin("fc.weight")
+    self.hproj = _pack_lin("candidate_selector.hidden_projection.weight")
+    self.hnorm = _to_f32("hidden_norm.weight")
+    self.norm = _to_f32("norm.weight")
+    self.pred_bf16 = _to_bf16("candidate_selector.predecessor_codebook", max_rows=self.vocab_size)
+    self.succ_bf16 = _to_bf16("candidate_selector.successor_codebook", max_rows=self.vocab_size)
+    del raw_st
+    gc.collect()
+    dev_obj = Device[dev]
+    if hasattr(dev_obj.allocator, "free_cache"):
+      dev_obj.allocator.free_cache()
+
+    # Per-slot BF16 context KV ring: (max_batch, n_layers, 2, win, kv_heads, head_dim)
+    self.ring_bf16 = Tensor.zeros(
+      self.max_batch, self.n_layers, 2, self.win, self.kv_heads, self.head_dim,
+      dtype=dtypes.bfloat16, device=dev,
+    ).realize()
+    self.ring_from: list[int] = [0] * self.max_batch
+    self.ring_end: list[int] = [0] * self.max_batch
+
+    # Ingest state for N <= block_size (CUDAGraph captured)
+    self._ingest_taps_buf = Tensor.zeros(
+      self.block_size, self.num_taps, self.hidden_size, dtype=dtypes.bfloat16, device=dev,
+    ).realize()
+    self._ingest_meta_buf = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+    self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
+
+    @TinyJit
+    def _jit_ingest_blk():
+      x = self._ingest_taps_buf.reshape(self.block_size, self.num_taps * self.hidden_size).cast(dtypes.float32)
+      ctx = cuda_rmsnorm_1d(self._lin(self.fc, x), self.hnorm, eps=self.eps)
+      ring = self.ring_bf16
+      for li, layer in enumerate(self.layers):
+        kv = self._lin(layer.kv, ctx)
+        ring = cuda_dflash2_ctx_kv(
+          kv, layer.k_norm, ring, self._ingest_meta_buf, li,
+          kv_heads=self.kv_heads, win=self.win, n_layers=self.n_layers, eps=self.eps, theta=self.theta,
+        )
+      ring.realize()
+
+    self._ingest_blk_graph = SimpleCUDAGraph(dev, _jit_ingest_blk)
+
+    # Prefill chunk ingest state (TinyJit keyed by chunk buffer length N_buf)
+    self._ingest_pf_meta = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+    self._ingest_pf_pb = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
+    self._h_pf_meta, self._p_pf_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
+    self._h_pf_pb, self._p_pf_pb = _alloc_pinned_np(dev_obj, (4,), np.int32)
+    self._ingest_pf_jits: dict[int, TinyJit] = {}
+
+    # Block draft state per active batch size S
+    self._draft_states: dict[int, tuple] = {}
+
+  def _lin(self, lw: _LinearWeight, x: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+    if lw.fmt == "mxfp8":
+      assert lw.s is not None
+      return cuda_mxfp8_dense_gemm(lw.w, lw.s, x, pos_buf=pos_buf)
+    return cuda_bf16_linear(lw.w, x, pos_buf=pos_buf)
+
+  def reset_slot(self, slot_id: int) -> None:
+    self.ring_from[slot_id] = 0
+    self.ring_end[slot_id] = 0
+
+  def _get_ingest_pf_jit(self, n_buf: int) -> TinyJit:
+    jf = self._ingest_pf_jits.get(n_buf)
+    if jf is None:
+      @TinyJit
+      def _jit_pf(taps_bf16: Tensor):
+        x = taps_bf16.reshape(n_buf, self.num_taps * self.hidden_size).cast(dtypes.float32)
+        c1 = self._lin(self.fc, x, pos_buf=self._ingest_pf_pb)
+        ctx = cuda_rmsnorm_1d(c1, self.hnorm, eps=self.eps, pos_buf=self._ingest_pf_pb)
+        ring = self.ring_bf16
+        for li, layer in enumerate(self.layers):
+          kv = self._lin(layer.kv, ctx, pos_buf=self._ingest_pf_pb)
+          ring = cuda_dflash2_ctx_kv(
+            kv, layer.k_norm, ring, self._ingest_pf_meta, li,
+            kv_heads=self.kv_heads, win=self.win, n_layers=self.n_layers, eps=self.eps, theta=self.theta,
+          )
+        ring.realize()
+      jf = self._ingest_pf_jits[n_buf] = _jit_pf
+    return jf
+
+  def ingest_taps(self, slot_id: int, taps_bf16: Tensor, pos0: int, n_valid: int, src_batch_idx: int = 0,
+                  sync: bool = True) -> None:
+    if n_valid <= 0:
+      return
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    if pos0 == 0 or pos0 > self.ring_end[slot_id] or self.ring_end[slot_id] == 0:
+      self.ring_from[slot_id] = pos0
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    row_bytes = self.num_taps * self.hidden_size * 2
+    if n_valid <= self.block_size:
+      src_base = taps_bf16.uop.buffer._buf
+      src_ptr = (int(src_base.value) if hasattr(src_base, "value") else int(src_base)) + src_batch_idx * int(taps_bf16.shape[1]) * row_bytes
+      dst_base = self._ingest_taps_buf.uop.buffer._buf
+      dst_ptr = int(dst_base.value) if hasattr(dst_base, "value") else int(dst_base)
+      check(cuda.cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, n_valid * row_bytes, stream))
+      self._h_ingest_meta[:] = (int(slot_id), int(pos0), int(n_valid), 0)
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_meta_buf.uop.buffer._buf, self._h_ingest_meta.ctypes.data, 16, stream))
+      self._ingest_blk_graph.run()
+      if sync:
+        check(cuda.cuStreamSynchronize(stream))
+    else:
+      assert src_batch_idx == 0 and int(taps_bf16.shape[0]) == 1
+      n_buf = int(taps_bf16.shape[1])
+      assert n_valid <= n_buf
+      self._h_pf_pb[:] = (0, int(n_valid), 0, 0)
+      self._h_pf_meta[:] = (int(slot_id), int(pos0), int(n_valid), 0)
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_pb.uop.buffer._buf, self._h_pf_pb.ctypes.data, 16, stream))
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_meta.uop.buffer._buf, self._h_pf_meta.ctypes.data, 16, stream))
+      self._get_ingest_pf_jit(n_buf)(taps_bf16)
+      dev.synchronize()
+    self.ring_end[slot_id] = pos0 + n_valid
+
+  def _ensure_draft_state(self, S: int):
+    st = self._draft_states.get(S)
+    if st is None:
+      dev = self.device
+      dev_obj = Device[dev]
+      M = S * self.block_size
+      M_draft = S * self.depth
+      ids_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
+      bpos_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
+      slot_meta_buf = Tensor.zeros(S, 3, dtype=dtypes.int32, device=dev).realize()
+      anchors_buf = Tensor.zeros(S, dtype=dtypes.int32, device=dev).realize()
+      keys_buf = Tensor.zeros(S, 4, dtype=dtypes.int32, device=dev).realize()
+      walks_buf = Tensor.zeros(S, self.block_size, dtype=dtypes.int32, device=dev).realize()
+      chances_buf = Tensor.zeros(S, self.block_size, dtype=dtypes.float32, device=dev).realize()
+      cand_ids_buf = Tensor.zeros(S, self.depth, 16, dtype=dtypes.int32, device=dev).realize()
+      cand_probs_buf = Tensor.zeros(S, self.depth, 16, dtype=dtypes.float32, device=dev).realize()
+
+      h_ids, p_ids = _alloc_pinned_np(dev_obj, (M,), np.int32)
+      h_bpos, p_bpos = _alloc_pinned_np(dev_obj, (M,), np.int32)
+      h_smeta, p_smeta = _alloc_pinned_np(dev_obj, (S, 3), np.int32)
+      h_anc, p_anc = _alloc_pinned_np(dev_obj, (S,), np.int32)
+      h_keys, p_keys = _alloc_pinned_np(dev_obj, (S, 4), np.int32)
+      h_walks, p_walks = _alloc_pinned_np(dev_obj, (S, self.block_size), np.int32)
+      h_chances, p_chances = _alloc_pinned_np(dev_obj, (S, self.block_size), np.float32)
+
+      target = self.target
+      assert target.embed_tokens_gpu is not None
+
+      @TinyJit
+      def _jit_draft():
+        x = cuda_embed_lookup(target.embed_tokens_gpu, ids_buf, pos_buf=None)
+        for li, layer in enumerate(self.layers):
+          y = cuda_rmsnorm_1d(x, layer.in_norm, eps=self.eps)
+          dyn = self._lin(layer.a_proj, y)
+          y2 = cuda_dflash2_conv(y, dyn, layer.a_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+          qkv = self._lin(layer.qkv, y2)
+          q, kb, vb = cuda_dflash2_block_qkv(
+            qkv, layer.q_norm, layer.k_norm, bpos_buf,
+            q_heads=self.q_heads, kv_heads=self.kv_heads, eps=self.eps, theta=self.theta,
+          )
+          att = cuda_dflash2_attn(
+            q, kb, vb, self.ring_bf16, slot_meta_buf, li,
+            q_heads=self.q_heads, kv_heads=self.kv_heads, win=self.win,
+            n_layers=self.n_layers, block_size=self.block_size, is_causal=self.is_causal,
+          )
+          a = self._lin(layer.o, att)
+          x = cuda_dflash2_conv(a, dyn, layer.a_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+
+          y = cuda_rmsnorm_1d(x, layer.post_norm, eps=self.eps)
+          dyn_m = self._lin(layer.m_proj, y)
+          y2_m = cuda_dflash2_conv(y, dyn_m, layer.m_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+          gu = self._lin(layer.gu, y2_m)
+          act = cuda_dflash2_swiglu(gu)
+          am = self._lin(layer.down, act)
+          x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+
+        y = cuda_rmsnorm_1d(x, self.norm, eps=self.eps)
+        y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1:, :].contiguous().reshape(M_draft, self.hidden_size)
+        logits = target._draft_lm_head(y_draft)
+        g = self._lin(self.hproj, y_draft)
+        walks, chances, c_ids, c_probs = cuda_dflash2_top16_select(
+          logits, g, anchors_buf, self.pred_bf16, self.succ_bf16, keys_buf,
+          vocab_size=self.vocab_size, cap=self.cap,
+          walks_buf=walks_buf, chances_buf=chances_buf,
+          cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf,
+        )
+        Tensor.realize(walks, chances, c_ids, c_probs)
+
+      dgraph = SimpleCUDAGraph(dev, _jit_draft)
+      st = (
+        dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
+        walks_buf, chances_buf, cand_ids_buf, cand_probs_buf,
+        h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, h_chances,
+        (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_walks, p_chances),
+      )
+      self._draft_states[S] = st
+    return st
+
+  def draft_blocks(
+    self,
+    slot_ids: list[int],
+    pending_toks: list[int],
+    anchors: list[int],
+    temps: list[float],
+    seeds: list[int],
+  ) -> np.ndarray:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    S = len(slot_ids)
+    assert 1 <= S <= self.max_batch
+    (
+      dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
+      walks_buf, chances_buf, _cib, _cpb,
+      h_ids, h_bpos, h_smeta, h_anc, h_keys, h_walks, _h_chances, _ptrs,
+    ) = self._ensure_draft_state(S)
+
+    for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
+      assert self.ring_end[slot] == anc, f"DFlash2 context gap on slot {slot}: ring_end={self.ring_end[slot]} != anchor={anc}"
+      base_r = si * self.block_size
+      h_ids[base_r] = int(pend)
+      h_bpos[base_r] = int(anc)
+      for t in range(1, self.block_size):
+        h_ids[base_r + t] = self.mask_token_id
+        h_bpos[base_r + t] = int(anc + t)
+      h_smeta[si, 0] = int(slot)
+      h_smeta[si, 1] = int(anc)
+      h_smeta[si, 2] = int(self.ring_from[slot])
+      h_anc[si] = int(pend)
+      inv_t = (1.0 / float(tp)) if float(tp) > 1e-6 else 0.0
+      lo, hi = _u64_to_i32_pair(sd)
+      h_keys[si, 0] = lo
+      h_keys[si, 1] = hi
+      h_keys[si, 2] = _f32_to_i32(inv_t)
+      h_keys[si, 3] = int(anc + 1)
+
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    check(cuda.cuCtxSetCurrent(dev.context))
+    check(cuda.cuMemcpyHtoDAsync_v2(ids_buf.uop.buffer._buf, h_ids.ctypes.data, h_ids.nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(bpos_buf.uop.buffer._buf, h_bpos.ctypes.data, h_bpos.nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(slot_meta_buf.uop.buffer._buf, h_smeta.ctypes.data, h_smeta.nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(anchors_buf.uop.buffer._buf, h_anc.ctypes.data, h_anc.nbytes, stream))
+    check(cuda.cuMemcpyHtoDAsync_v2(keys_buf.uop.buffer._buf, h_keys.ctypes.data, h_keys.nbytes, stream))
+    dgraph.run()
+    check(cuda.cuMemcpyDtoHAsync_v2(h_walks.ctypes.data, walks_buf.uop.buffer._buf, h_walks.nbytes, stream))
+    check(cuda.cuStreamSynchronize(stream))
+    return h_walks.copy()
+
+  def close(self) -> None:
+    dev_obj = Device[self.device]
+    self._ingest_blk_graph.close()
+    _free_pinned_ptr(dev_obj, self._p_ingest_meta)
+    _free_pinned_ptr(dev_obj, self._p_pf_meta)
+    _free_pinned_ptr(dev_obj, self._p_pf_pb)
+    self._p_ingest_meta = None
+    self._p_pf_meta = None
+    self._p_pf_pb = None
+    for st in self._draft_states.values():
+      st[0].close()
+      for p in st[-1]:
+        _free_pinned_ptr(dev_obj, p)
+    self._draft_states.clear()

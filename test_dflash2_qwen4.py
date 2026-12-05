@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import tracemalloc
 import unittest
 
 import numpy as np
@@ -58,7 +59,7 @@ from model_qwen4 import (
   Qwen4TinygradModel,
   _leviathan_accept_or_resample,
 )
-from ple_nvme import PLEStorage, count_resident_pages
+from ple_nvme import PLE_CACHE_ENTRY_OVERHEAD_BYTES, PLEStorage, count_resident_pages
 from quant_sm121 import dequant_mxfp8, dequant_nvfp4, quantize_mxfp8_np, quantize_nvfp4_cuda, quantize_nvfp4_np
 import test_model_qwen4 as tm
 import test_mtp_qwen4 as tmtp
@@ -370,10 +371,11 @@ class TestDFlash2Qwen4(unittest.TestCase):
       best_c = int(np.argmax(sc))
       prev = int(top_idx[best_c])
       ref_walk.append(prev)
-      # Verify softmax probabilities sum to 1 and match
-      sc_s = sc - sc.max()
-      pr = np.exp(sc_s) / np.sum(np.exp(sc_s))
-      np.testing.assert_allclose(cp_got[d], pr, rtol=1e-4, atol=1e-4)
+      # Greedy draft (inv_t == 0) must report deterministic delta distribution (1 at best_c, 0 elsewhere)
+      pr = np.zeros((16,), dtype=np.float64)
+      pr[best_c] = 1.0
+      np.testing.assert_allclose(cp_got[d], pr, rtol=1e-6, atol=1e-6)
+      self.assertAlmostEqual(float(ch_t.numpy()[0, d + 1]), 1.0, places=6)
     np.testing.assert_array_equal(w_got, np.array(ref_walk, dtype=np.int32))
 
     # Also verify cap=30.0 with temperature sampling produces valid top-16 tokens & normalized probs
@@ -734,6 +736,7 @@ class TestDFlash2Qwen4(unittest.TestCase):
       self.assertEqual(res_adapt["tokens"], res_b1["tokens"], "Adaptive T_v DFlash2 must match B=1 exactly")
       self.assertGreater(res_adapt["tv8_steps"], 0)
       self.assertGreater(res_adapt["tv4_steps"], 0)
+      self.assertIn((1, 3), m_df.dflash2._draft_states_short, "CLI adaptive T_v=4 must use short-draft state")
 
       # 1c. Bit-exact 0-ULP logit equality on verify step 0 (j=0) for both T_v=8 and T_v=4 vs B=1
       lg_pf_b1 = m_b1.prefill_slot(0, prompt1, reset_slot=True).numpy()[0].copy()
@@ -750,8 +753,27 @@ class TestDFlash2Qwen4(unittest.TestCase):
           vp_chk, vo_chk, [0], cand_chk, [anc_chk], [0],
           lambda hc: m_df._lookup_ple_raw([[int(t) for t in hc[0]]], slot_ids=[0]),
         )
-        lg_df_j0 = vr_chk.v_logits_buf.numpy()[0].copy()
+        self.assertIsNone(vr_chk._h_vlogits, "Pinned host logits buffer must stay unallocated until read_vlogits()")
+        lg_df_j0 = vr_chk.read_vlogits()[0, 0].copy()
+        self.assertIsNotNone(vr_chk._h_vlogits)
         np.testing.assert_array_equal(lg_df_j0, lg_step1_b1, err_msg=f"4L DFlash2 T_v={tv_chk} j=0 logits must be 0-ULP bit-exact vs B=1")
+
+      # 1d. Pre-capture checkpoint size estimate exactness & oversized skip without DMA/allocation
+      m_df.prefill_slot(0, prompt1, reset_slot=True, sync_dflash2=True)
+      est_bytes = m_df.estimate_slot_checkpoint_bytes(0)
+      self.assertGreater(est_bytes, 0)
+      orig_ensure_pin = m_df._ensure_ckpt_pinned_buf
+      def _fail_if_called(*_a, **_kw):
+        raise AssertionError("_ensure_ckpt_pinned_buf must not be called when estimate > max_bytes")
+      m_df._ensure_ckpt_pinned_buf = _fail_if_called
+      try:
+        self.assertIsNone(m_df.capture_slot_checkpoint(0, max_bytes=est_bytes - 1))
+      finally:
+        m_df._ensure_ckpt_pinned_buf = orig_ensure_pin
+      ckpt_exact = m_df.capture_slot_checkpoint(0, max_bytes=est_bytes)
+      self.assertIsNotNone(ckpt_exact)
+      assert ckpt_exact is not None
+      self.assertEqual(ckpt_exact.nbytes, est_bytes)
 
       # 2. Prompt 2 after reset (tests clean reset & graph reuse)
       prompt2 = [77, 99, 145, 256, 333, 444, 555]
@@ -1396,6 +1418,125 @@ class TestDFlash2Qwen4(unittest.TestCase):
         yref = cuda_nvfp4_smallm_gemm(wn, sn, s2n, xn).realize().numpy()
         cos_n = float(np.dot(ytc.ravel(), yref.ravel()) / (np.linalg.norm(ytc) * np.linalg.norm(yref)))
         self.assertGreaterEqual(cos_n, 0.9999)
+
+  def test_08_audit_fixes_and_memory_guards(self):
+    rng = np.random.default_rng(202612058)
+
+    # 1. Low positive temperature (0 < temp <= 1e-6 -> inv_t=0.0 greedy draft) must report delta q (1, 0, ...)
+    #    so Leviathan verification stays lossless on 16 tied candidates.
+    V_t, depth_t = 4096, 3
+    logits_tie = np.full((depth_t, V_t), -50.0, dtype=np.float32)
+    tied_ids = np.arange(16, dtype=np.int32)
+    logits_tie[:, tied_ids] = 1.0
+    g_zero = np.zeros((depth_t, 256), dtype=np.float32)
+    pred_zero = np.zeros((V_t, 256), dtype=np.uint16)
+    succ_zero = np.zeros((V_t, 256), dtype=np.uint16)
+    keys_low_t = np.array([[123, 0, 0, 1]], dtype=np.int32)  # inv_t = 0.0 (same as 0 < temp <= 1e-6)
+    walks_t, ch_t, cids_t, cprobs_t = cuda_dflash2_top16_select(
+      Tensor(logits_tie, device="CUDA").realize(),
+      Tensor(g_zero, device="CUDA").realize(),
+      Tensor(np.array([7], dtype=np.int32), device="CUDA").realize(),
+      Tensor(pred_zero, dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize(),
+      Tensor(succ_zero, dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize(),
+      Tensor(keys_low_t, dtype=dtypes.int32, device="CUDA").realize(),
+      vocab_size=V_t, cap=0.0, depth=depth_t,
+    )
+    Tensor.realize(walks_t, ch_t, cids_t, cprobs_t)
+    w_np, ch_np, ci_np, cp_np = walks_t.numpy(), ch_t.numpy(), cids_t.numpy(), cprobs_t.numpy()
+    self.assertAlmostEqual(float(ch_np[0, 1]), 1.0, places=6)
+    self.assertAlmostEqual(float(np.sum(cp_np[0, 0])), 1.0, places=6)
+    self.assertEqual(int(np.count_nonzero(cp_np[0, 0] > 0.0)), 1)
+    d_tok = int(w_np[0, 1])
+    best_pos = int(np.flatnonzero(ci_np[0, 0] == d_tok)[0])
+    self.assertAlmostEqual(float(cp_np[0, 0, best_pos]), 1.0, places=6)
+
+    # End-to-end drafter->verifier boundary across 4,096 draws against uniform 1/16 target
+    p_unif = np.full((16,), 1.0 / 16.0, dtype=np.float64)
+    counts = np.zeros((16,), dtype=np.int64)
+    for _ in range(4096):
+      _, out_tok = _leviathan_accept_or_resample(
+        ci_np[0, 0], p_unif, d_tok, float(ch_np[0, 1]), ci_np[0, 0], cp_np[0, 0], rng,
+      )
+      counts[int(np.flatnonzero(ci_np[0, 0] == out_tok)[0])] += 1
+    self.assertTrue(np.all(counts > 0), f"All 16 tied tokens must appear, got counts={counts}")
+    self.assertLess(float(np.max(np.abs(counts / 4096.0 - 1.0 / 16.0))), 0.025)
+
+    # 2. CLI generate_dflash2() tail fallback when remaining context < 4 (max_context=16, prompt=13, max_new_tokens=3/5)
+    class _FakeDF:
+      block_size = 8
+      depth = 7
+      _draft_states: dict[int, object] = {}
+      _draft_states_short: dict[tuple[int, int], object] = {}
+      _ingest_blk_graph = type("_G", (), {"num_nodes": 0, "is_captured": False, "num_stripped_nodes": 0})()
+      def draft_blocks(self, *_a, **_kw):
+        raise AssertionError("DFlash2 draft_blocks must not run when anchor + 4 > max_context")
+
+    m_tail = object.__new__(Qwen4TinygradModel)
+    m_tail.cfg = Qwen4Config(max_context=16)
+    m_tail.t_v = 8
+    m_tail.dflash2 = _FakeDF()
+    m_tail.use_cuda_graph = False
+    m_tail._dflash2_verify_runners = {}
+    m_tail._gdn_commit_graphs = {}
+    m_tail._gdn_step_caches = {}
+    m_tail._gdn_pending = {}
+    m_tail.ple_storage = None
+    m_tail.seq_positions = [0]
+    m_tail.seq_pos = 0
+    m_tail._mtp_slots = [0]
+    m_tail._mtp_active_slots = [False]
+    m_tail._dflash2_active_slots = [False]
+
+    def _fake_reset(bs: int = 1):
+      m_tail.seq_positions = [0] * bs
+      m_tail.seq_pos = 0
+
+    def _fake_prefill(slot: int, toks: list[int], reset_slot: bool = True, sync_dflash2: bool = True):
+      m_tail.seq_positions[slot] = len(toks)
+      m_tail.seq_pos = len(toks)
+      lg = np.full((1, 32), -10.0, dtype=np.float32)
+      lg[0, 20] = 10.0
+      return Tensor(lg, device="CPU")
+
+    def _fake_decode(slot: int, tok: int, return_logits: bool = False):
+      assert m_tail.seq_positions[slot] < m_tail.cfg.max_context
+      m_tail.seq_positions[slot] += 1
+      m_tail.seq_pos = m_tail.seq_positions[slot]
+      return tok + 1, None
+
+    m_tail.reset = _fake_reset
+    m_tail.prefill_slot = _fake_prefill
+    m_tail.decode_slot_step = _fake_decode
+    m_tail.flush_pending_gdn_commit = lambda sync=False: None
+
+    res3 = Qwen4TinygradModel.generate_dflash2(m_tail, list(range(13)), max_new_tokens=3, stop_ids={99})
+    self.assertEqual(res3["tokens"], [20, 21, 22])
+    self.assertEqual(res3["decode_steps"], 2)
+    res5 = Qwen4TinygradModel.generate_dflash2(m_tail, list(range(13)), max_new_tokens=5, stop_ids={99})
+    self.assertEqual(res5["tokens"], [20, 21, 22, 23])
+    self.assertEqual(m_tail.seq_positions[0], 16)
+
+    # 3. PLEStorage host-RAM-aligned max_entries & tracemalloc budget check
+    class _DummyReader:
+      o_direct = False
+      align = 4096
+      def close(self) -> None:
+        pass
+
+    budget = 1 * 1024 * 1024  # 1 MiB
+    ple_st = PLEStorage(fmt="mxfp8", row_dim=128, row_bytes=132, total_rows=50000, max_cache_bytes=budget, flat_reader=_DummyReader())
+    self.assertEqual(ple_st.max_entries, budget // (132 + PLE_CACHE_ENTRY_OVERHEAD_BYTES))
+    payload = b"\x5a" * 132
+    tracemalloc.start()
+    try:
+      _, _ = tracemalloc.get_traced_memory()
+      for rid in range(ple_st.max_entries + 1000):
+        ple_st._cache_put(rid, bytes(payload))
+      cur_b, _ = tracemalloc.get_traced_memory()
+    finally:
+      tracemalloc.stop()
+      ple_st.close()
+    self.assertLessEqual(cur_b, int(budget * 1.25), f"PLE cache traced memory {cur_b} exceeded budget {budget}")
 
 
 if __name__ == "__main__":

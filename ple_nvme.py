@@ -562,6 +562,10 @@ class _DirectFileReader:
       self.fd = -1
 
 
+# Per-entry Python dict/deque/bytes/int overhead measured via tracemalloc (~132 B on top of raw payload).
+PLE_CACHE_ENTRY_OVERHEAD_BYTES = 136
+
+
 class PLEStorage:
   """O_DIRECT + io_uring + S3-FIFO bounded hot-cache PLE storage for Qwen4-35B-A3B.
 
@@ -577,8 +581,10 @@ class PLEStorage:
     self.row_bytes = int(row_bytes)
     self.total_rows = int(total_rows)
     self.scale2 = float(scale2)
-    self.max_cache_bytes = max(self.row_bytes, int(max_cache_bytes))
-    self.max_entries = max(1, self.max_cache_bytes // self.row_bytes)
+    self.entry_overhead_bytes = PLE_CACHE_ENTRY_OVERHEAD_BYTES
+    self.effective_entry_bytes = self.row_bytes + self.entry_overhead_bytes
+    self.max_cache_bytes = max(self.effective_entry_bytes, int(max_cache_bytes))
+    self.max_entries = max(1, self.max_cache_bytes // self.effective_entry_bytes)
     self._flat_reader = flat_reader
     self._flat_offset = int(flat_offset)
 

@@ -3465,14 +3465,82 @@ class Qwen4TinygradModel:
       self._ckpt_pin_u8, self._ckpt_pin_ptr = _alloc_pinned_np(dev, (want,), np.uint8)
     return self._ckpt_pin_u8
 
-  def capture_slot_checkpoint(self, slot: int) -> PrefixCheckpoint:
+  def estimate_slot_checkpoint_bytes(self, slot: int) -> int:
+    """Compute exact host byte size of capture_slot_checkpoint(slot) without allocating or DMAing."""
+    assert 0 <= slot < self.batch_size
+    pos = int(self.seq_positions[slot])
+    if pos <= 0:
+      return 0
+    cfg = self.cfg
+    cr = cfg.indexer_compress_ratio
+    h_kv = cfg.num_key_value_heads
+    hd = cfg.head_dim
+    idx_hd = cfg.indexer_head_dim
+    n_blks = pos // cr
+    tail = pos % cr
+    nbytes = 0
+
+    last_hx = self._slot_last_hyper_x[slot]
+    if last_hx is not None:
+      nbytes += int(last_hx.nbytes)
+
+    for st in self.gdn_conv_states.values():
+      elems = 1
+      for d in st.shape[1:]:
+        elems *= int(d)
+      nbytes += elems * 4
+    for st in self.gdn_rec_states.values():
+      elems = 1
+      for d in st.shape[1:]:
+        elems *= int(d)
+      nbytes += elems * 4
+    for st in self.ple_conv_states.values():
+      elems = 1
+      for d in st.shape[1:]:
+        elems *= int(d)
+      nbytes += elems * 4
+
+    n_qsa = len(self.kv_k_caches)
+    if n_qsa > 0:
+      per_qsa = 2 * h_kv * pos * hd * 2 + n_blks * idx_hd * 2 + tail * idx_hd * 2
+      nbytes += n_qsa * per_qsa
+
+    has_mtp = (
+      self.mtp is not None
+      and self.mtp_kv_k is not None
+      and self.mtp_kv_v is not None
+      and self.mtp_idx_k_blk is not None
+      and self.mtp_idx_k_ring is not None
+      and self._slot_mtp_synced_pos[slot] == pos - 1
+      and last_hx is not None
+    )
+    if has_mtp:
+      mtp_pos = pos - 1
+      mtp_blks = mtp_pos // cr
+      mtp_tail = mtp_pos % cr
+      nbytes += 2 * h_kv * mtp_pos * hd * 2 + mtp_blks * idx_hd * 2 + mtp_tail * idx_hd * 2
+
+    if (
+      self.dflash2 is not None
+      and slot < self.dflash2.max_batch
+      and self.dflash2.ring_end[slot] == pos
+    ):
+      df = self.dflash2
+      ring_rows = pos if (pos < df.win and df.ring_from[slot] == 0) else df.win
+      nbytes += df.n_layers * 2 * ring_rows * df.kv_heads * df.head_dim * 2
+
+    return nbytes
+
+  def capture_slot_checkpoint(self, slot: int, *, max_bytes: int | None = None) -> PrefixCheckpoint | None:
     """Capture a bit-exact host PrefixCheckpoint of `slot`'s GDN, PLE, QSA KV/idx, and optional MTP KV state."""
     assert _cuda is not None and _cuda_check is not None, "CUDA runtime is required for checkpoint capture"
 
     assert 0 <= slot < self.batch_size
-    self.flush_pending_gdn_commit(sync=False)
     pos = int(self.seq_positions[slot])
     assert pos > 0 and len(self.token_histories[slot]) == pos
+    if max_bytes is not None and self.estimate_slot_checkpoint_bytes(slot) > int(max_bytes):
+      return None
+    self.flush_pending_gdn_commit(sync=False)
 
     if self._mtp_active_slots[slot] and self._mtp_slots[slot] > 0:
       phys = self.batch_size + slot * (self.t_v - 1) + (int(self._mtp_slots[slot]) - 1)
@@ -4469,20 +4537,24 @@ class Qwen4TinygradModel:
     ema_acc = 3.5
 
     if first_tok not in stop and max_new_tokens > 1:
+      hit_stop = False
+      is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
       while len(generated) < max_new_tokens:
         if anchor + cur_tv > self.cfg.max_context:
           if cur_tv > 4 and anchor + 4 <= self.cfg.max_context:
             cur_tv = 4
           else:
             break
-        d_st0 = df._draft_states.get(1)
+        d_st0 = df._draft_states.get(1) if cur_tv == df.block_size else df._draft_states_short.get((1, cur_tv - 1))
         d_cap = bool(d_st0 is not None and d_st0[0].is_captured)
         v_ent0 = self._dflash2_verify_runners.get((1, cur_tv))
         v_cap = bool(v_ent0 is not None and v_ent0[0].is_captured)
         is_warm_step = bool(self.use_cuda_graph and (not d_cap or not v_cap or not df._ingest_blk_graph.is_captured))
 
         ts0 = time.perf_counter()
-        walks = df.draft_blocks([0], [pending_tok], [anchor], [0.0], [0])
+        prefetch_fn = (lambda: self._lookup_ple_raw([[int(pending_tok)]], slot_ids=[0])) if self.ple_storage is not None else None
+        draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
+        walks = df.draft_blocks([0], [pending_tok], [anchor], [0.0], [0], **draft_kw)
         cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
         ts1 = time.perf_counter()
 
@@ -4594,6 +4666,25 @@ class Qwen4TinygradModel:
           break
 
       self.flush_pending_gdn_commit(sync=False)
+      if not hit_stop and len(generated) < max_new_tokens and int(self.seq_positions[0]) < self.cfg.max_context:
+        self._dflash2_active_slots[0] = False
+        while len(generated) < max_new_tokens and int(self.seq_positions[0]) < self.cfg.max_context:
+          ts0_t = time.perf_counter()
+          next_tok, _ = self.decode_slot_step(0, pending_tok, return_logits=False)
+          ts1_t = time.perf_counter()
+          generated.append(next_tok)
+          pending_tok = next_tok
+          step_times.append(ts1_t - ts0_t)
+          draft_times.append(0.0)
+          ple_times.append(0.0)
+          vpost_times.append(ts1_t - ts0_t)
+          ingest_times.append(0.0)
+          acc_counts.append(0)
+          emit_counts.append(1)
+          was_warmups.append(False)
+          if next_tok in stop:
+            hit_stop = True
+            break
       if self.use_cuda_graph:
         Device[self.device].synchronize()
 
@@ -4613,7 +4704,7 @@ class Qwen4TinygradModel:
 
     steady_toks = sum(st_e)
     steady_time = sum(st_s)
-    d_st = df._draft_states.get(1)
+    d_st = df._draft_states.get(1) or df._draft_states_short.get((1, 3))
     d_nodes = d_st[0].num_nodes if d_st is not None else 0
     c_ent = self._gdn_commit_graphs.get(1)
     c_nodes = c_ent[0].num_nodes if c_ent is not None else 0

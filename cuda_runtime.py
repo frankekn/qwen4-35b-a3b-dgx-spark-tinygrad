@@ -1101,7 +1101,6 @@ class Qwen4BatchMTPGraphRunner:
       self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
       self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
       self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
-      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
       self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
       self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
       self._h_smeta, self._p_smeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
@@ -1288,6 +1287,8 @@ class Qwen4BatchMTPGraphRunner:
     from tinygrad.runtime.ops_cuda import check
 
     check(cuda.cuCtxSetCurrent(self.dev.context))
+    if self._h_vlogits is None:
+      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
     check(cuda.cuMemcpyDtoHAsync_v2(
       self._h_vlogits.ctypes.data, self.v_logits_buf.uop.buffer._buf, self._h_vlogits.nbytes, self.stream,
     ))
@@ -1483,7 +1484,6 @@ class Qwen4DFlash2VerifyGraphRunner:
       self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
       self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
       self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
-      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
     except BaseException:
       self.close()
       raise
@@ -1593,6 +1593,8 @@ class Qwen4DFlash2VerifyGraphRunner:
     from tinygrad.runtime.ops_cuda import check
 
     check(cuda.cuCtxSetCurrent(self.dev.context))
+    if self._h_vlogits is None:
+      self._h_vlogits, self._p_vlogits = _alloc_pinned_np(self.dev, (self.bt, self.vocab_size), np.float32)
     check(cuda.cuMemcpyDtoHAsync_v2(
       self._h_vlogits.ctypes.data, self.v_logits_buf.uop.buffer._buf, self._h_vlogits.nbytes, self.stream,
     ))

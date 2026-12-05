@@ -812,8 +812,9 @@ class Qwen4ServerEngine:
       and req.cached_tokens < len(req.prompt_ids)
     ):
       try:
-        ckpt = self.model.capture_slot_checkpoint(slot)
-        self.prefix_cache.put(ckpt)
+        ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.max_bytes)
+        if ckpt is not None:
+          self.prefix_cache.put(ckpt)
       except Exception as e:
         print(f"[server] prefix checkpoint capture skipped on slot {slot}: {e}", flush=True)
 

@@ -12713,21 +12713,24 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
           if (sc[c] > sc[best]) best = c;
         }}
       }}
-      float scale_t = (inv_t > 0.0f) ? inv_t : 1.0f;
-      float max_s = -1e38f;
-      float scaled[TOP];
-      for (int c = 0; c < TOP; ++c) {{
-        float sv_c = HAS_CAP ? (CAP * tanhf(sc[c] / CAP)) : sc[c];
-        scaled[c] = sv_c * scale_t;
-        if (scaled[c] > max_s) max_s = scaled[c];
+      if (inv_t > 0.0f) {{
+        float max_s = -1e38f;
+        float scaled[TOP];
+        for (int c = 0; c < TOP; ++c) {{
+          float sv_c = HAS_CAP ? (CAP * tanhf(sc[c] / CAP)) : sc[c];
+          scaled[c] = sv_c * inv_t;
+          if (scaled[c] > max_s) max_s = scaled[c];
+        }}
+        float z = 0.0f;
+        for (int c = 0; c < TOP; ++c) {{
+          scaled[c] = expf(scaled[c] - max_s);
+          z += scaled[c];
+        }}
+        float inv_z = 1.0f / z;
+        for (int c = 0; c < TOP; ++c) q_sh[c] = scaled[c] * inv_z;
+      }} else {{
+        for (int c = 0; c < TOP; ++c) q_sh[c] = (c == best) ? 1.0f : 0.0f;
       }}
-      float z = 0.0f;
-      for (int c = 0; c < TOP; ++c) {{
-        scaled[c] = expf(scaled[c] - max_s);
-        z += scaled[c];
-      }}
-      float inv_z = 1.0f / z;
-      for (int c = 0; c < TOP; ++c) q_sh[c] = scaled[c] * inv_z;
       int id = cand[(unsigned long long)r * 2 * TOP + best];
       walk[t] = id;
       ch[t] = q_sh[best];

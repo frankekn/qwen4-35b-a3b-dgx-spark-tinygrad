@@ -4,7 +4,7 @@
 
 ![Qwen4-35B-A3B：零寄存器溢出，跑满内存带宽](assets/banner.png)
 
-![单台 NVIDIA DGX Spark 上的 Qwen4-35B-A3B：243.6 GB/s 峰值带宽、0B/0B PTXAS 溢出、4 路 DFlash2 217.4 tok/s、262K 编程评测 92.90% 平衡得分](assets/hero.png)
+[![单台 DGX Spark 实测：单路解码 60.17 tok/s、四路合计 131.05 tok/s、约 9K token 冷缓存测试的首 token 延迟 5.20 秒。SGLang 使用社区实测与其原有权重及缓存格式。](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
 面向单台 NVIDIA DGX Spark（GB10，128 GiB 统一 LPDDR5X 内存，理论峰值带宽 273 GB/s）打造的 [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 原生 `sm_121a` 推理引擎，直接构建于未修改 HCQ 运行时的上游原版 TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy 和 Python 3.12 标准库之上。零 PyTorch、零 `transformers`、零 `tiktoken`、零 `safetensors`、零 vLLM、零 SGLang——通过 **141/141** 个经审计的核心 `sm_121a` CUDA/PTX 内核及 NVFP4 KV / Device-Accept 内核，实现 **`0B/0B` PTXAS 寄存器溢出（register spills）**，并在已捕获的 CUDA Graph 中达到最高 **GB10 理论 DRAM 带宽的 89.2%（`243.6 / 273 GB/s`）**。
 

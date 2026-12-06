@@ -4,7 +4,7 @@ English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [�
 
 ![Qwen4-35B-A3B: zero spills, full bandwidth](assets/banner.png)
 
-![Qwen4-35B-A3B on one NVIDIA DGX Spark: 243.6 GB/s peak bandwidth, 0B/0B PTXAS spills, 217.4 tok/s 4-way DFlash2, 92.90% Balanced on 262K coding suite](assets/hero.png)
+[![Single-Spark Qwen4 benchmark: 60.17 tok/s single-stream decode, 131.05 tok/s across four streams, 5.20 s cold first-token latency for a ~9K prompt. SGLang community reference shown with its own weights and KV format.](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
 Native `sm_121a` inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a single NVIDIA DGX Spark (GB10, 128 GiB unified LPDDR5X, 273 GB/s theoretical peak), built directly on stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ runtime), NumPy, and the Python 3.12 standard library. Zero PyTorch, zero `transformers`, zero `tiktoken`, zero `safetensors`, zero vLLM, and zero SGLang — with **141/141** audited core `sm_121a` CUDA/PTX kernels plus NVFP4 KV & Device-Accept kernels at **`0B/0B` PTXAS register spills** and up to **89.2% of GB10 theoretical DRAM bandwidth (`243.6 / 273 GB/s`)** inside captured CUDA Graphs.
 

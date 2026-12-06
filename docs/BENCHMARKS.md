@@ -243,7 +243,9 @@ Measured under official Qwen4 reasoning defaults (`reasoning_effort=high`, `temp
 
 ### 8C. Unmodified `tonyd2wild/ab_bench.py` (`512` tok, `thinking=off`, `dropped_caches=true`) & Published Single-Spark References
 
-| Engine / Profile | Target & KV Precision | Drafter | `presence_penalty` | `B=1` Decode | `B=4` Agg Decode | `9K` Cold TTFT |
+The TinyGrad rows are local measurements on one DGX Spark. The [SGLang run JSON](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/d7c3e1bf7fcf55a54570e03f47ed7ad4f0d4e986/bench/results/ab_sgl_nvfp4_dflash2.json) and [vLLM run JSON](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/d7c3e1bf7fcf55a54570e03f47ed7ad4f0d4e986/bench/results/ab_vllm_nvfp4_mtp1.json) are community measurements on another single DGX Spark. The [benchmark client](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/d7c3e1bf7fcf55a54570e03f47ed7ad4f0d4e986/bench/ab_bench.py) reports decode rate after the first token for `B=1` and total output tokens divided by elapsed batch time for `B=4`. Cold TTFT measures the first token after dropping the OS page cache.
+
+| Engine / Profile | Target & KV Precision | Drafter | `presence_penalty` | `B=1` Decode | `B=4` Aggregate Output | `9K` Cold TTFT |
 |---|---|---|---|---:|---:|---:|
 | **SGLang NVFP4 + DFlash2** *(published reference)* | RadixArk NVFP4 + BF16 KV | BF16 DFlash2 | `1.5` | `49.1 tok/s` | `115.6 tok/s` | `2.15 s` |
 | **vLLM NVFP4 + MTP=1** *(published reference)* | RadixArk NVFP4 + FP8 KV | MTP-1 | `1.5` | `48.1 tok/s` | `140.9 tok/s` | `1.79 s` |

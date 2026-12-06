@@ -4,7 +4,7 @@
 
 ![Qwen4-35B-A3B: レジスタスピルゼロ、フル帯域幅](assets/banner.png)
 
-![単一 NVIDIA DGX Spark 上の Qwen4-35B-A3B: ピーク帯域幅 243.6 GB/s、0B/0B PTXAS スピル、4並列 DFlash2 217.4 tok/s、262K コーディング評価 92.90% バランススコア](assets/hero.png)
+[![DGX Spark 1台の実測：単一ストリームのデコード 60.17 tok/s、4並列の合計 131.05 tok/s、約9Kトークンのコールド時の初回トークンまで 5.20 秒。SGLang はコミュニティの測定値です。](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
 単一の NVIDIA DGX Spark（GB10、128 GiB ユニファイド LPDDR5X メモリ、理論ピーク帯域幅 273 GB/s）向けに設計された [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 用ネイティブ `sm_121a` 推論エンジンです。HCQ ランタイムを一切改変しない上流の素の TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy、および Python 3.12 標準ライブラリのみで直接構築されています。PyTorch・`transformers`・`tiktoken`・`safetensors`・vLLM・SGLang は一切不要です。監査済み **141/141** 個のコア `sm_121a` CUDA/PTX カーネルと NVFP4 KV / Device-Accept カーネルが **`0B/0B` の PTXAS レジスタスピル**で動作し、キャプチャ済み CUDA Graph 内で **GB10 理論 DRAM 帯域幅の最大 89.2%（`243.6 / 273 GB/s`）**を達成しています。
 

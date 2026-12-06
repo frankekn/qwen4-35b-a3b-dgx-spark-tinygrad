@@ -117,6 +117,8 @@ Drafter checkpoint: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/Ra
 | **`B=2`** (`T_v=4, M=8`, **0-ULP bit-exact vs `B=1`**) | **`187.3 tok/s`** | `153.3 tok/s` | `100.2 + 87.1 tok/s`; stays in exact-FP32 `M <= 12` regime |
 | **`B=4`** (`T_v=4, M=16`, mixed 4-prompt HTTP) | **`167.4 tok/s`** | `125.7 tok/s` | `PY_code 50.6`, `THINK_dice 50.8`, `EN_math 43.3`, `ZHTW_dgx 22.7`; `PLE mincore_pages = 0` |
 | **`B=4` v4 Zero-Loss** (`T_v=4 / T_v=8`, 40L warm, `temp=0.6`) | **`177.9 / 151.5 tok/s`** | `55.64 / 76.55 ms/step` | `4x4`: `64.78 -> 55.64 ms/step` (`44.48 tok/s/stream`); `4x8`: `87.42 -> 76.55 ms/step` (`37.89 tok/s/stream`); `10x` QSA radix top-K @ `pos=4096`: `1.84 -> 0.10 ms`; 2-bank deferred GDN commit `2.38 -> 0.00 ms`; `26/26` new kernels `0B/0B` spills; `B=1` 0-ULP bit-exact |
+| **`B=4` v6 Zero-Loss + Device-Accept** (`fp16` KV, `32K`, 40L warm, `temp=0.6`) | **`217.40 / 190.07 tok/s`** (`fast`: `207.35 / 184.61`) | **`46.46 / 62.21 ms/step`** | `4x4`: `-1.66 ms/step` vs host (`48.12 -> 46.46`, `ingest_ms: 0.06 -> 0.0`, `avg_acc=1.525` vs host `218.72 @ 1.631`); `4x8`: `-1.55 ms/step` (`63.76 -> 62.21`); `B=1 vs B=4` `nontie_min_cos = 0.999977`; `B=1` 0-ULP `130.38 tok/s`; `50k L1=0.0200`; `memcheck` `0 errors` |
+| **`B=4` v6 Opt-In NVFP4 KV** (`--kv-format nvfp4`, `32K`, 40L warm, `temp=0.6`) | **`223.85 / 207.79 tok/s`** | `49.14 / 64.37 ms/step` | **`3.56x` KV cache compression** (`167.8 -> 47.2 MB` @ `B=2, 4K`); `acc=1.750 / 2.344`; `B=1 vs B=4` parity `[0.999409, 0.999947, 0.989656, 0.999977]`; 4 real prompts `8/8` `top1`; 4-bit KV noise (`cos=0.9516, kl=0.193` on sensitive prompt) keeps lossless `fp16` as default |
 
 ---
 
@@ -152,6 +154,7 @@ Each slot pre-allocates full `256K` lossless FP16 KV (`B=8` allocates `2M` total
 | 40L Compact `B=2` Decode Graph (non-contiguous slots `[1,3]`, MTP fallback) | **`92.1 tok/s`** (`46.1/stream`) |
 | `PrefixCheckpointCache` (`32 MiB` pinned host staging, `pos=2290 mod4=2`, `113.9 MiB`) | `capture` median **`30.7 ms`** (warm **`9.5 ms`**, **`17.7x–57x`** faster than pageable `~542 ms`); `restore` median **`17.2 ms`**; GPU state **`max_abs = 0.0`**; Turn 2 prefill **`3.87x`** faster (`1.192s -> 0.308s`), 15/15 MTP tokens identical |
 | Deterministic QSA Radix Top-K (`pos=3322 > 2048`, repeated 2x) | `prefill_max_abs = 0.000e+00`, `decode_6steps_max_abs = 0.000e+00`, `7/7` tokens exact, `racecheck` **0 hazards**, `PLE mincore = 0` |
+| 256-Token Radix Prefix Cache + `O_DIRECT` SSD Tier (`prefix_radix.py`, 40L `fp16` & `nvfp4`) | 256-token chunk deduplication across multi-turn branches; CRC32 integrity; `O_DIRECT` SSD spill/restore `resident_page_count = 0` (`mincore=0`); post-restore decode `max_abs = 0.0` for both `fp16` and `nvfp4` KV |
 
 ---
 

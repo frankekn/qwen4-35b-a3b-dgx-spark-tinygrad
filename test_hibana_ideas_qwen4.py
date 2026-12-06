@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+import unittest
 
 import numpy as np
 
@@ -1053,6 +1054,39 @@ def test_gpu_40l_parity_and_speed(model_dir: Path, dflash2_dir: Path | None) -> 
     f"mem_delta fp16={mem_b0-mem_b1:.2f}G vs nvfp4={mem_n0-mem_n1:.2f}G, "
     f"decode_cos={cos_dec:.5f}, df2_step host={df2_host_ms:.2f}ms vs dev={df2_dev_ms:.2f}ms)"
   )
+
+
+def _has_cuda_device() -> bool:
+  if os.environ.get("DEV", "").upper() != "CUDA":
+    return False
+  try:
+    from tinygrad import Device
+    _ = Device["CUDA"]
+    return True
+  except Exception:
+    return False
+
+
+class TestHibanaIdeasQwen4(unittest.TestCase):
+  def test_01_nvfp4_kv_reference_math(self) -> None:
+    test_nvfp4_kv_reference_math()
+
+  def test_02_ptxas_sm121a_zero_spills(self) -> None:
+    test_ptxas_sm121a_zero_spills()
+
+  def test_03_radix_prefix_dedup_split_and_eviction(self) -> None:
+    test_radix_prefix_dedup_split_and_eviction()
+
+  def test_04_ssd_tier_odirect_crc_and_mincore(self) -> None:
+    test_ssd_tier_odirect_crc_and_mincore()
+
+  @unittest.skipUnless(_has_cuda_device(), "DEV=CUDA required for GPU kernel verification")
+  def test_05_gpu_nvfp4_kv_exact_roundtrip(self) -> None:
+    test_gpu_nvfp4_kv_exact_roundtrip()
+
+  @unittest.skipUnless(_has_cuda_device(), "DEV=CUDA required for GPU kernel verification")
+  def test_06_gpu_device_accept_exact_and_joint_law(self) -> None:
+    test_gpu_device_accept_exact_and_joint_law()
 
 
 def main() -> int:

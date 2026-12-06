@@ -18,12 +18,16 @@ DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
 DFLASH2_FMT="${DFLASH2_FMT:-mxfp8}"
 ADAPTIVE_TV="${ADAPTIVE_TV:-1}"
 DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
+KV_FORMAT="${KV_FORMAT:-fp16}"
+DEVICE_ACCEPT="${DEVICE_ACCEPT:-1}"
 PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
 MAX_CHECKPOINTS="${MAX_CHECKPOINTS:-16}"
 MAX_CHECKPOINT_GB="${MAX_CHECKPOINT_GB:-4.0}"
+PREFIX_SSD_DIR="${PREFIX_SSD_DIR:-}"
+PREFIX_SSD_GB="${PREFIX_SSD_GB:-0}"
 WARMUP="${WARMUP:-1}"
 TINYGRAD_DIR="${TINYGRAD_DIR:-}"
 if [[ -z "${PYTHON_BIN:-}" ]]; then
@@ -66,6 +70,7 @@ build_cmd() {
     --mtp-k "$MTP_K"
     "$mtp_flag"
     --draft-lm-head "$DRAFT_LM_HEAD"
+    --kv-format "$KV_FORMAT"
     --ple-cache-mb "$PLE_CACHE_MB"
     --default-reasoning-effort "$DEFAULT_REASONING_EFFORT"
     --default-max-tokens "$DEFAULT_MAX_TOKENS"
@@ -74,6 +79,12 @@ build_cmd() {
     --max-checkpoint-gb "$MAX_CHECKPOINT_GB"
     "$warmup_flag"
   )
+  if [[ "$DEVICE_ACCEPT" == "0" ]]; then
+    SERVER_CMD+=(--no-device-accept)
+  fi
+  if [[ -n "$PREFIX_SSD_DIR" ]]; then
+    SERVER_CMD+=(--prefix-ssd-dir "$PREFIX_SSD_DIR" --prefix-ssd-gb "$PREFIX_SSD_GB")
+  fi
   if [[ -n "$DFLASH2" ]]; then
     if [[ ! -d "$DFLASH2" ]]; then
       echo "error: DFlash2 dir not found: $DFLASH2 (set QWEN4_DFLASH2_DIR or DFLASH2 to your drafter directory)" >&2

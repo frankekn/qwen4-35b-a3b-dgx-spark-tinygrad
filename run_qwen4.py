@@ -44,6 +44,8 @@ def main() -> None:
   ap.add_argument("--dflash2-fmt", choices=("mxfp8", "bf16"), default="mxfp8", help="DFlash2 projection weight format")
   ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
   ap.add_argument("--draft-lm-head", choices=("nvfp4", "bf16x"), default="nvfp4")
+  ap.add_argument("--kv-format", choices=("fp16", "nvfp4"), default="fp16")
+  ap.add_argument("--no-device-accept", action="store_true", default=False, help="Disable GPU device-resident DFlash2 acceptance")
   ap.add_argument("--verify-moe", choices=("grouped", "ungrouped"), default="grouped")
   args = ap.parse_args()
 
@@ -65,6 +67,8 @@ def main() -> None:
     draft_lm_head_mode=args.draft_lm_head,
     verify_moe_grouped=(args.verify_moe == "grouped"),
     batch_size=args.batch_size,
+    kv_format=args.kv_format,
+    use_device_accept=(not args.no_device_accept),
     verbose=True,
   )
   try:

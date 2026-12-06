@@ -149,6 +149,7 @@ Instead, the engine runs a **2-phase verify/commit protocol**:
    - **`B=2` (`T_v=4, M=8`)**: Stays inside the `1 <= M <= 12` exact-FP32 MXFP8 regime, preserving **0-ULP bit-exact parity against `B=1`**.
    - **`B=4` (`T_v=4, M=16`)**: Target verify uses zero-smem `cuda_mxfp8_dense_gemm_smallm_bf16tc` (`M=16`) and compact NVFP4 MoE; the batched drafter projects all `4 x 7 = 28` draft positions (`M=28`) in a **single weight-read** NVFP4 draft LM head kernel (`_NVFP4_SMALLM_GEMM_SHX1R_TMPL`, `shx1r` shared-X single-read).
    - Warmup pre-captures graphs for `B=1` (`T_v=8` & `T_v=4`), `B=2` (`T_v=4`), and `B=max_batch` (`T_v=4`), plus compact decode fallback graphs for requests nearing `max_context`.
+5. **Device-Resident Acceptance + GPU-Driven Ingest Overlap (`cuda_dflash2_accept_block`, `step_device_accept`)**: For standard unpenalized sampling (`1 <= top_k <= top_k_out` or `temperature <= 0`), `_DFLASH2_ACCEPT_BLOCK_TMPL` evaluates greedy or lossless Sun et al. Block Verification on GPU (`Philox-4x32-10` PRNG, unified 0-temp & tie-safe `df2_filter_row` / `df2_sample_cat64`), writes accepted tokens and ingest metadata directly into device buffers, and overlaps GPU-driven DFlash2 tap ingest (`run_ingest_taps_batch_dev`) before syncing only the compact `(B, T_v + 1)` packed emission array (opt-out via `--no-device-accept`; penalized or wide `top_k > 64` traffic falls back seamlessly to host/certified paths).
 
 ## 8. Execution Contracts and Prefix Checkpoint Cache
 
@@ -166,15 +167,15 @@ The repository enforces two cleanly separated execution contracts so core model 
 - **Shared Contracts**:
   - **Stop tokens**: Default `stop_ids = {eos_token_id, eot_token_id} = {248044, 248046}` whenever unspecified.
   - **Prefill precision**: `prefill_w4a4_moe=False`, `prefill_chunk_size=1024` (W8A8 MXFP8 dense + lossless W4A16 BF16-TC MoE; bit-identical across `chunk=256/512/1024`). Experimental W4A4 FP4-TC MoE remains opt-in via `prefill_w4a4_moe=True`.
-  - **Context**: `256K` (`262,144`) lossless FP16 KV is the primary serving/tuning baseline; native `1M` (`1,048,576`, `u64` QSA index arithmetic) is verified end-to-end.
+  - **QSA KV Cache (`--kv-format {fp16,nvfp4}`)**: Defaults to lossless `fp16` (`256K` baseline; `1M` `u64` index verified). Opt-in `--kv-format nvfp4` stores block-16 E2M1 K/V payloads + unsigned E4M3 scales (`3.56x` smaller KV memory), fused directly into QSA prep and quantized/dequantized on GPU inside prefill TC, split-K decode, and fallback attention kernels.
 
-### `PrefixCheckpointCache` (`32 MiB` Pinned Host Staging)
+### Radix `PrefixCheckpointCache` (`32 MiB` Pinned Staging + Optional `O_DIRECT` SSD Tier)
 
-Multi-turn agent loops repeatedly re-send long conversation prefixes. `PrefixCheckpointCache` (`model_qwen4.py`) snapshots and restores all **11 GPU state families** bit-for-bit (`max_abs = 0.0`):
+Multi-turn agent loops repeatedly re-send long conversation prefixes. `PrefixCheckpointCache` (`model_qwen4.py`, backed by `RadixPrefixCache` in `prefix_radix.py`) splits and indexes shared prefixes in a compressed radix tree, deduplicates full `256`-token QSA KV blocks across diverging turns, and snapshots/restores all **11 GPU state families** bit-for-bit (`max_abs = 0.0`, supporting both `fp16` and `nvfp4` KV formats):
 
 - 30L GDN FP32 recurrence states + causal conv1d tail states
 - Layer 1 PLE dilated conv1d state (`D=3`, exact `mod 4` phase preservation)
-- 10L QSA FP16 K/V caches + compressed indexer `idx_k_blk` & `idx_k_ring` tails (supporting `pos > 2048` and arbitrary non-4-aligned split positions)
+- 10L QSA K/V caches (FP16 payloads or NVFP4 codes + E4M3 scales) + compressed indexer `idx_k_blk` & `idx_k_ring` tails (`pos > 2048` and arbitrary non-4-aligned split positions)
 - Optional 1L MTP QSA KV + indexer state, OR DFlash2 target-tap ring buffer (`dflash2_ring_u16`)
 
-Transfers stream through a reusable **`32 MiB` pinned host staging buffer** (`_alloc_pinned_np`), cutting capture latency on a `113.9 MiB` (`pos=2290`) state snapshot from `~542 ms` (pageable) to **`30.7 ms` median (`9.5 ms` warm)** and restore to **`17.2 ms` median** (`17.7x–57x` speedup), with `0.0` bit error against cold execution.
+Transfers stream through a reusable **`32 MiB` pinned host staging buffer** (`_alloc_pinned_np`), cutting capture latency on a `113.9 MiB` (`pos=2290`) state snapshot from `~542 ms` (pageable) to **`30.7 ms` median (`9.5 ms` warm)** and restore to **`17.2 ms` median** (`17.7x–57x` speedup), with `0.0` bit error against cold execution. When configured (`--prefix-ssd-dir`, `--prefix-ssd-gb`), RAM pressure asynchronously spills evicted blocks and recurrent snapshots to 4 KiB-aligned `os.O_DIRECT` SSD files with CRC32 headers (`mincore = 0`, bounded disk LRU eviction).

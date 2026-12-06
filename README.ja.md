@@ -18,7 +18,7 @@
 | **内蔵 1L Hybrid MTP（`K=2`）** | 32K / 256K | **68–96 tok/s** | 5 プロンプト CLI 平均 **`83.8 tok/s`**；`256K` `PY_code`：**`95.6 tok/s`**（`acc=1.75/2`） |
 | **Batched MTP（`K=2`）HTTP サーバー** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`、`B=2`: **`134.3 tok/s`**、`B=4`: **`144.6 tok/s`**（`avg_acc=1.28`） |
 | **純粋 TinyGrad DFlash2（`B=1`, 適応型 `T_v`）** | 4K / 32K | **最大 187.3 tok/s** | 4K CLI：`PY_code` **`187.3 tok/s`**（`AL=6.33`）、`EN_math` `110.1`、`ZHTW_dgx` `67.9`；0-ULP `B=1 == T_v=4 == T_v=8` |
-| **Batched DFlash2 HTTP サーバー（`--dflash2`）** | 256K（`fp16` / 任意 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**；`B=2`（`T_v=4`）：**`187.3`**（`B=1` 比 0-ULP）；`B=4` v6 `device_accept`：**`46.46 ms/step`**（ホスト経由比 `-1.66 ms/step`、`217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4`、KV メモリ `3.56x` 削減） |
+| **Batched DFlash2 HTTP サーバー（`--dflash2`）** | 32K（`B=4`、`fp16` / 任意 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**；`B=2`（`T_v=4`）：**`187.3`**（`B=1` 比 0-ULP）；`B=4` v6 `device_accept`：**`46.46 ms/step`**（ホスト経由比 `-1.66 ms/step`、`217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4`、KV メモリ `3.56x` 削減） |
 | **Prefill（`chunk=1024`, W8A8 + W4A16 BF16-TC）** | 32K | **2,422–2,476 tok/s**（1K） | 4K：**`2,189–2,298 tok/s`**；`chunk=256/512/1024` 間でビット完全一致（`cos=1.00000000`、`max_abs=0.0`） |
 | **マルチストリーム `B=1..8 × 256K` Decode** | 256K/スロット（計 2M KV） | **51.3 -> 192.1 tok/s** | `B=1: 51.3`、`B=2: 87.9`、`B=4: 131.8`、`B=8: 192.1 tok/s`（残り `16.24 GiB` MemAvail） |
 | **フル `256K` & ネイティブ `1M` コンテキスト** | 262K / 1,048,576 | **1,951.5 / 1,638.9 tok/s** prefill | `256K`（decode `45.1 tok/s`）・`1M`（`pos=1M` decode `38.1 tok/s`）双方で `3/3` NIAH リコール達成 |
@@ -84,6 +84,7 @@ python pack_qwen4.py --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/qwen4-35b-a
 
 ```bash
 export QWEN4_DFLASH2_DIR=/path/to/qwen4-35b-a3b-dflash2
+pip install huggingface_hub
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$QWEN4_DFLASH2_DIR"
 ```
 

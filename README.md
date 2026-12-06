@@ -18,7 +18,7 @@ All measurements run on a single NVIDIA DGX Spark (`sm_121a`, practical DRAM cei
 | **Built-in 1L Hybrid MTP (`K=2`)** | 32K / 256K | **68–96 tok/s** | 5-prompt CLI avg **`83.8 tok/s`**; `256K` `PY_code`: **`95.6 tok/s`** (`acc=1.75/2`) |
 | **Batched MTP (`K=2`) HTTP Server** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`, `B=2`: **`134.3 tok/s`**, `B=4`: **`144.6 tok/s`** (`avg_acc=1.28`) |
 | **Pure-TinyGrad DFlash2 (`B=1`, `adaptive T_v`)** | 4K / 32K | **up to 187.3 tok/s** | 4K CLI: `PY_code` **`187.3 tok/s`** (`AL=6.33`), `EN_math` `110.1`, `ZHTW_dgx` `67.9`; 0-ULP `B=1 == T_v=4 == T_v=8` |
-| **Batched DFlash2 HTTP Server (`--dflash2`)** | 256K (`fp16` / opt-in `nvfp4`) | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**; `B=2` (`T_v=4`): **`187.3`** (0-ULP vs `B=1`); `B=4` v6 `device_accept`: **`46.46 ms/step`** (`-1.66 ms/step` vs host, `217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4` with `3.56x` KV savings) |
+| **Batched DFlash2 HTTP Server (`--dflash2`)** | 32K at `B=4` (`fp16` / opt-in `nvfp4`) | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**; `B=2` (`T_v=4`): **`187.3`** (0-ULP vs `B=1`); `B=4` v6 `device_accept`: **`46.46 ms/step`** (`-1.66 ms/step` vs host, `217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4` with `3.56x` KV savings) |
 | **Prefill (`chunk=1024`, W8A8 + W4A16 BF16-TC)** | 32K | **2,422–2,476 tok/s** (1K) | 4K: **`2,189–2,298 tok/s`**; bit-identical across `chunk=256/512/1024` (`cos=1.00000000`, `max_abs=0.0`) |
 | **Multi-Way `B=1..8 x 256K` Decode** | 256K/slot (2M total) | **51.3 -> 192.1 tok/s** | `B=1: 51.3`, `B=2: 87.9`, `B=4: 131.8`, `B=8: 192.1 tok/s` (`16.24 GiB` MemAvail) |
 | **Full `256K` & Native `1M` Context** | 262K / 1,048,576 | **1,951.5 / 1,638.9 tok/s** prefill | `3/3` NIAH recall at both `256K` (`45.1 tok/s` decode) and `1M` (`38.1 tok/s` decode at `pos=1M`) |
@@ -28,6 +28,25 @@ All measurements run on a single NVIDIA DGX Spark (`sm_121a`, practical DRAM cei
 | **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` DFlash2 v5) | **92.90% Balanced / 0.00% FP** | Recall `85.79%` (`T1 90.48% / T2 88.89% / T3 77.78%`), `100.3s` mean / `73.7s` median, **`1h49m26s`** (`-25m29s` vs MTP), `1,803/1,803` reqs (`37.69 tok/s`, `avg_acc=1.770`, `81.3%` prefix hit) |
 
 Full breakdowns, roofline tables, parity gates, and sweep measurements are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Showcase
+
+Qwen4 generated six self-contained HTML animations. The model output HTML code for each scene, and a browser ran that code to render the visuals.
+
+![Koi pond animation rendered from Qwen4-generated HTML](assets/showcase/koi-pond.gif)
+
+In a single run on December 6, 2026, one NVIDIA DGX Spark completed all six requests in **490.3 seconds** using MTP `K=2`, four concurrent requests, high reasoning, temperature `1`, top-p `0.95`, and top-k `20`.
+
+[Watch all six animations (MP4)](assets/showcase/qwen4-japan-six.mp4) · [View the prompts (JSON)](assets/showcase/prompts.json)
+
+The Shinkansen segment in the video is cropped and enlarged for visibility; the generated HTML below is unedited.
+
+- [Koi pond](assets/showcase/koi-pond.html)
+- [Mount Fuji and torii gate](assets/showcase/fuji-torii.html)
+- [Fushimi Inari](assets/showcase/fushimi-inari.html)
+- [Kinkaku-ji in autumn](assets/showcase/kinkakuji-momiji.html)
+- [Osaka cherry blossoms](assets/showcase/osaka-sakura.html)
+- [Shinkansen and Mount Fuji](assets/showcase/shinkansen-fuji.html)
 
 ## Key Engineering Highlights
 
@@ -84,6 +103,7 @@ For block-diffusion speculative decoding (`180–187 tok/s`), download [`RadixAr
 
 ```bash
 export QWEN4_DFLASH2_DIR=/path/to/qwen4-35b-a3b-dflash2
+pip install huggingface_hub
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$QWEN4_DFLASH2_DIR"
 ```
 

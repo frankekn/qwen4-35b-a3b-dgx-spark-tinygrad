@@ -2,7 +2,7 @@
 
 All measurements were recorded on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** with 128 GiB unified LPDDR5X (`273 GB/s` theoretical peak; practical DRAM ceiling `~235–244 GB/s`), stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ), full 40-layer `Qwen/Qwen4-35B-A3B` packed weights (`21.347 GiB` GPU + `19.670 GiB` NVMe PLE), lossless FP16 QSA KV cache, full `248,320`-token vocabulary, and `PLE mincore_pages = 0`.
 
-Kernel hygiene audited across all **132/132 `sm_121a` CUDA/PTX kernels**: **`0B/0B` PTXAS register spills** and **`compute-sanitizer`** (`memcheck`, `racecheck`, `synccheck`) **0 errors / 0 hazards**.
+The `test_m0_qwen4.py` audit reports **`0B/0B` PTXAS register spills** across **141/141 core `sm_121a` CUDA/PTX kernels**. **`compute-sanitizer`** checks (`memcheck`, `racecheck`, `synccheck`) report **0 errors / 0 hazards**.
 
 ---
 

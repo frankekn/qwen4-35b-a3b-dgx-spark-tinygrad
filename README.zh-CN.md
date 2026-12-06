@@ -18,7 +18,7 @@
 | **内置 1L Hybrid MTP（`K=2`）** | 32K / 256K | **68–96 tok/s** | 5 题 CLI 平均 **`83.8 tok/s`**；`256K` `PY_code`：**`95.6 tok/s`**（`acc=1.75/2`） |
 | **Batched MTP（`K=2`）HTTP 服务器** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`，`B=2`: **`134.3 tok/s`**，`B=4`: **`144.6 tok/s`**（`avg_acc=1.28`） |
 | **纯 TinyGrad DFlash2（`B=1`, 自适应 `T_v`）** | 4K / 32K | **最高 187.3 tok/s** | 4K CLI：`PY_code` **`187.3 tok/s`**（`AL=6.33`）、`EN_math` `110.1`、`ZHTW_dgx` `67.9`；0-ULP `B=1 == T_v=4 == T_v=8` |
-| **Batched DFlash2 HTTP 服务器（`--dflash2`）** | 256K（`fp16` / 可选 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**；`B=2`（`T_v=4`）：**`187.3`**（相对 `B=1` 0-ULP）；`B=4` v6 `device_accept`：**`46.46 ms/step`**（较主机端快 `1.66 ms/step`，`217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4`，KV 显存节省 `3.56x`） |
+| **Batched DFlash2 HTTP 服务器（`--dflash2`）** | 32K（`B=4`，`fp16` / 可选 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**；`B=2`（`T_v=4`）：**`187.3`**（相对 `B=1` 0-ULP）；`B=4` v6 `device_accept`：**`46.46 ms/step`**（较主机端快 `1.66 ms/step`，`217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4`，KV 显存节省 `3.56x`） |
 | **Prefill（`chunk=1024`, W8A8 + W4A16 BF16-TC）** | 32K | **2,422–2,476 tok/s**（1K） | 4K：**`2,189–2,298 tok/s`**；跨 `chunk=256/512/1024` 比特级一致（`cos=1.00000000`、`max_abs=0.0`） |
 | **多路并发 `B=1..8 × 256K` Decode** | 每槽 256K（共 2M KV） | **51.3 -> 192.1 tok/s** | `B=1: 51.3`、`B=2: 87.9`、`B=4: 131.8`、`B=8: 192.1 tok/s`（剩余 `16.24 GiB` MemAvail） |
 | **完整 `256K` 与原生 `1M` 上下文** | 262K / 1,048,576 | **1,951.5 / 1,638.9 tok/s** prefill | `256K`（`45.1 tok/s` decode）与 `1M`（`pos=1M` `38.1 tok/s` decode）均实现 `3/3` NIAH 全部召回 |
@@ -84,6 +84,7 @@ python pack_qwen4.py --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/qwen4-35b-a
 
 ```bash
 export QWEN4_DFLASH2_DIR=/path/to/qwen4-35b-a3b-dflash2
+pip install huggingface_hub
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir "$QWEN4_DFLASH2_DIR"
 ```
 

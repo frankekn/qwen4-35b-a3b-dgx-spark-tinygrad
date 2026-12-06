@@ -29,6 +29,25 @@
 
 詳細な内訳、ルーフライン表、パリティゲート、およびスイープ実測値は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) に記載しています。
 
+## ショーケース
+
+Qwen4 が 6 つの自己完結型 HTML アニメーションを生成しました。モデルが各シーンの HTML コードを出力し、ブラウザ上でそのコードを実行してビジュアルをレンダリングしています。
+
+![Qwen4 が生成した HTML からレンダリングされた錦鯉の池アニメーション](assets/showcase/koi-pond.gif)
+
+2026 年 12 月 6 日の単一実行において、1 台の NVIDIA DGX Spark が MTP `K=2`、4 並列リクエスト、`high` reasoning、`temperature=1`、`top-p=0.95`、`top-k=20` の設定で、全 6 リクエストを **490.3 秒**で完了しました。
+
+[全 6 アニメーションを視聴（MP4）](assets/showcase/qwen4-japan-six.mp4) · [プロンプトを見る（JSON）](assets/showcase/prompts.json)
+
+動画内の新幹線パートは見やすさのためクロップおよび拡大しています。以下に収録した生成済み HTML は一切手を加えていません。
+
+- [錦鯉の池](assets/showcase/koi-pond.html)
+- [富士山と鳥居](assets/showcase/fuji-torii.html)
+- [伏見稲荷](assets/showcase/fushimi-inari.html)
+- [紅葉の金閣寺](assets/showcase/kinkakuji-momiji.html)
+- [大阪の桜](assets/showcase/osaka-sakura.html)
+- [新幹線と富士山](assets/showcase/shinkansen-fuji.html)
+
 ## 主なエンジニアリング上の特徴
 
 1. **ルーフライン級 `sm_121a` カーネルスイート（`0B/0B` PTXAS スピル）**：すべての dense 射影（MXFP8）、ルーテッド MoE エキスパートスタック（NVFP4）、Hyper-Connection 変換（`bf16x`）、GDN リカレンス / チャンク WY、QSA スパースアテンション + radix Top-K、ネイティブ NVFP4 QSA KV 量子化/逆量子化、および DFlash2 ブロック拡散ドラフター + デバイス側検証は、`cuGraphLaunch` グラフ内で起動されるカスタム `sm_121a` PTX/CUDA カーネルによりレジスタスピルゼロで実行されます（`141/141` `test_m0_qwen4.py`、`25/25` `eval_gb10.py --mode static`、`6/6` `test_hibana_ideas_qwen4.py`；ターゲットアーキテクチャは `QWEN4_NVCC_ARCH` で変更可能）。詳細は [docs/ARCHITECTURE.md#3-kernel-suite-map](docs/ARCHITECTURE.md#3-kernel-suite-map) を参照してください。

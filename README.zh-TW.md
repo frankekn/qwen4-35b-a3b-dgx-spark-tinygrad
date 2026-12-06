@@ -29,6 +29,25 @@
 
 完整拆解、屋頂線（Roofline）表格、等價性關卡與掃描實測詳見 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
+## 展示
+
+Qwen4 產生了六個獨立可執行的 HTML 動畫。模型為每個場景輸出 HTML 程式碼，再由瀏覽器執行該程式碼渲染出視覺畫面。
+
+![由 Qwen4 產生的 HTML 渲染而成的錦鯉池動畫](assets/showcase/koi-pond.gif)
+
+在 2026 年 12 月 6 日的單次實測中，單台 NVIDIA DGX Spark 以 MTP `K=2`、4 路併發、高強度推理（`high` reasoning）、`temperature=1`、`top-p=0.95`、`top-k=20` 設定，在 **490.3 秒**內完成全部六個請求。
+
+[觀看全部六段動畫（MP4）](assets/showcase/qwen4-japan-six.mp4) · [檢視提示詞（JSON）](assets/showcase/prompts.json)
+
+影片中的新幹線片段為了便於觀賞經過裁切與放大；以下產生的 HTML 檔案均未經人工修改。
+
+- [錦鯉池](assets/showcase/koi-pond.html)
+- [富士山與鳥居](assets/showcase/fuji-torii.html)
+- [伏見稻荷](assets/showcase/fushimi-inari.html)
+- [秋日金閣寺](assets/showcase/kinkakuji-momiji.html)
+- [大阪櫻花](assets/showcase/osaka-sakura.html)
+- [新幹線與富士山](assets/showcase/shinkansen-fuji.html)
+
 ## 關鍵工程亮點
 
 1. **Roofline 等級 `sm_121a` Kernel 套件（`0B/0B` PTXAS 溢出）**：所有稠密投影（MXFP8）、路由 MoE 專家堆疊（NVFP4）、Hyper-Connection 轉換（`bf16x`）、GDN 遞迴/分塊 WY、QSA 稀疏注意力 + 基數 Top-K、原生 NVFP4 QSA KV 量化/反量化，以及 DFlash2 區塊擴散草稿器與裝置端驗證，全部以客製 `sm_121a` PTX/CUDA kernel 在 `cuGraphLaunch` 圖內執行，零暫存器溢出（`141/141` `test_m0_qwen4.py`、`25/25` `eval_gb10.py --mode static`、`6/6` `test_hibana_ideas_qwen4.py`；架構可透過 `QWEN4_NVCC_ARCH` 覆寫）。詳見 [docs/ARCHITECTURE.md#3-kernel-suite-map](docs/ARCHITECTURE.md#3-kernel-suite-map)。

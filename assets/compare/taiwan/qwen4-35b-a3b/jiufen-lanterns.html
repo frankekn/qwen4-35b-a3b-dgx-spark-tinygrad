@@ -1,0 +1,88 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block}</style></head><body><canvas id="c" width="1280" height="720"></canvas><script>
+const c=document.getElementById('c'),g=c.getContext('2d'),W=1280,H=720;let T=0;
+const drops=[...Array(170)].map(()=>({x:Math.random()*W,y:Math.random()*H,s:500+Math.random()*450,l:10+Math.random()*12}));
+const ph=[...Array(40)].map(()=>Math.random()*6.28);
+function lant(x,y,r,p){
+ const a=0.14*Math.sin(T*1.4+p),len=r*1.8,cx=x+Math.sin(a)*len,cy=y+Math.cos(a)*len;
+ g.strokeStyle='rgba(30,20,15,.9)';g.lineWidth=1.5;g.beginPath();g.moveTo(x,y);g.lineTo(cx,cy-r);g.stroke();
+ let gr=g.createRadialGradient(cx,cy,0,cx,cy,r*4);
+ gr.addColorStop(0,'rgba(255,120,50,.38)');gr.addColorStop(1,'rgba(255,80,30,0)');
+ g.fillStyle=gr;g.fillRect(cx-r*4,cy-r*4,r*8,r*8);
+ g.save();g.translate(cx,cy);g.rotate(a*.6);
+ gr=g.createRadialGradient(-r*.25,-r*.3,r*.1,0,0,r*1.05);
+ gr.addColorStop(0,'#ffe0a8');gr.addColorStop(.35,'#ff8a3c');gr.addColorStop(.75,'#e02818');gr.addColorStop(1,'#8e1208');
+ g.fillStyle=gr;g.beginPath();g.ellipse(0,0,r,r*.85,0,0,7);g.fill();
+ g.strokeStyle='rgba(140,30,10,.55)';g.lineWidth=1;
+ for(let k=-1;k<=1;k++){g.beginPath();g.ellipse(0,r*.5*k,r*.97,r*.28,0,0,7);g.stroke();}
+ g.fillStyle='#2a1a10';g.fillRect(-r*.4,-r*.95,r*.8,r*.18);g.fillRect(-r*.35,r*.78,r*.7,r*.16);
+ g.strokeStyle='#d4a017';g.beginPath();g.moveTo(0,r*.94);g.lineTo(0,r*1.35);g.stroke();
+ g.fillStyle='#d4a017';g.fillRect(-1.5,r*1.3,3,5);g.restore();}
+function win(x,y,s){
+ const gr=g.createRadialGradient(x,y,0,x,y,s*3);gr.addColorStop(0,'rgba(255,170,80,.5)');gr.addColorStop(1,'rgba(255,150,60,0)');
+ g.fillStyle=gr;g.fillRect(x-s*3,y-s*3,s*6,s*6);
+ g.fillStyle='#ffca7a';g.fillRect(x-s,y-s*1.3,s*2,s*2.6);
+ g.strokeStyle='#3a2416';g.lineWidth=2;g.strokeRect(x-s,y-s*1.3,s*2,s*2.6);
+ g.beginPath();g.moveTo(x,y-s*1.3);g.lineTo(x,y+s*1.3);g.stroke();}
+function left(){
+ g.save();
+ g.beginPath();g.moveTo(-60,70);g.lineTo(588,282);g.lineTo(596,296);g.lineTo(380,724);g.lineTo(-60,724);g.closePath();
+ const wg=g.createLinearGradient(0,70,0,724);wg.addColorStop(0,'#2c1b11');wg.addColorStop(1,'#140b06');
+ g.fillStyle=wg;g.fill();g.clip();
+ g.strokeStyle='rgba(0,0,0,.35)';g.lineWidth=2;
+ for(let x=-40;x<600;x+=34){g.beginPath();g.moveTo(x,0);g.lineTo(x,724);g.stroke();}
+ for(const m of[95,190]){g.strokeStyle='#0d0805';g.lineWidth=7;
+  g.beginPath();g.moveTo(-60,70+m);g.lineTo(588,282+m);g.stroke();
+  g.strokeStyle='#241509';g.lineWidth=3;
+  for(let x=-50;x<590;x+=26){const ye=70+(x+60)/648*212+m;g.beginPath();g.moveTo(x,ye-26);g.lineTo(x,ye);g.stroke();}}
+ for(const u of[.16,.4,.62,.84]){win(-60+648*u,70+212*u+45,9);}
+ g.restore();
+ g.beginPath();g.moveTo(-70,56);g.lineTo(600,264);g.lineTo(588,282);g.lineTo(-60,70);g.closePath();
+ g.fillStyle='#17100d';g.fill();
+ for(let s=0;s<=1.001;s+=.022){const x=-60+648*s,y=70+212*s;
+  g.fillStyle='#26190f';g.beginPath();g.arc(x,y,6.5,0,7);g.fill();
+  g.strokeStyle='#0c0806';g.lineWidth=1;g.stroke();}
+ g.fillStyle='#3a1410';g.fillRect(298,318,34,120);g.strokeStyle='#c9a24a';g.lineWidth=2;g.strokeRect(298,318,34,120);
+ g.fillStyle='#ffd98a';g.font='22px serif';g.textAlign='center';g.fillText('茶',315,362);g.fillText('樓',315,412);
+ for(let i=0;i<7;i++){const u=.05+i*.145;lant(-60+648*u,70+212*u+6,26*(1-.68*u),ph[i]);}}
+function stairs(){
+ g.beginPath();g.moveTo(600,296);g.lineTo(684,296);g.lineTo(900,724);g.lineTo(380,724);g.closePath();
+ const sg=g.createLinearGradient(0,296,0,724);sg.addColorStop(0,'#33323c');sg.addColorStop(1,'#101218');
+ g.fillStyle=sg;g.fill();g.save();g.clip();
+ for(let i=1;i<=26;i++){const p=i/26,y=296+428*Math.pow(p,1.5),hw=42+220*p;
+  g.strokeStyle='rgba(0,0,0,.5)';g.lineWidth=1+2*p;g.beginPath();g.moveTo(640-hw,y);g.lineTo(640+hw,y);g.stroke();
+  g.strokeStyle='rgba(255,185,110,'+(0.05+0.04*Math.sin(T*2+i)).toFixed(3)+')';g.lineWidth=2;
+  g.beginPath();g.moveTo(640-hw,y+2);g.lineTo(640+hw,y+2);g.stroke();}
+ const xs=[500,555,600,640,680,725,780];
+ for(let k=0;k<xs.length;k++){const x=xs[k],a=.09+.05*Math.sin(T*3+k*1.7);
+  const rg=g.createLinearGradient(0,300,0,700);
+  rg.addColorStop(0,'rgba(255,130,50,'+a+')');rg.addColorStop(1,'rgba(255,110,40,0)');
+  g.fillStyle=rg;g.fillRect(x-9+(Math.sin(T*2+k)*3),300,18,400);}
+ const pg=g.createRadialGradient(640,315,0,640,315,150);
+ pg.addColorStop(0,'rgba(255,160,70,'+(0.3+0.06*Math.sin(T*2.3))+')');pg.addColorStop(1,'rgba(255,140,60,0)');
+ g.fillStyle=pg;g.fillRect(490,250,300,300);g.restore();
+ g.strokeStyle='#4a4650';g.lineWidth=5;g.beginPath();g.moveTo(600,296);g.lineTo(380,724);g.stroke();
+ g.beginPath();g.moveTo(684,296);g.lineTo(900,724);g.stroke();}
+function crossings(){
+ for(const[cfg,n,r0,sag,y0]of[[[250,182,1030,182],7,10,38,0],[[468,246,812,246],5,7,20,1]]){
+  g.strokeStyle='rgba(20,15,12,.9)';g.lineWidth=1.5;g.beginPath();g.moveTo(cfg[0],cfg[1]);
+  g.quadraticCurveTo((cfg[0]+cfg[2])/2,cfg[1]+sag,cfg[2],cfg[3]);g.stroke();
+  for(let i=0;i<n;i++){const u=.14+i*.72/(n-1),x=cfg[0]+(cfg[2]-cfg[0])*u,y=cfg[1]+Math.sin(Math.PI*u)*sag;
+   lant(x,y,r0,ph[i+10]);}}}
+function frame(ts){T=ts/1000;
+ const sk=g.createLinearGradient(0,0,0,H);sk.addColorStop(0,'#060915');sk.addColorStop(.55,'#151d36');sk.addColorStop(1,'#0a0d16');
+ g.fillStyle=sk;g.fillRect(0,0,W,H);
+ const mg=g.createRadialGradient(640,300,0,640,300,230);
+ mg.addColorStop(0,'rgba(255,150,70,'+(0.22+0.04*Math.sin(T*1.7))+')');mg.addColorStop(1,'rgba(255,140,60,0)');
+ g.fillStyle=mg;g.fillRect(410,70,460,460);
+ left();
+ g.save();g.translate(W,0);g.scale(-1,1);left();g.restore();
+ stairs();crossings();
+ g.strokeStyle='rgba(180,200,230,.28)';g.lineWidth=1;g.beginPath();
+ for(const d of drops){const y=(d.y+T*d.s)%H,x=((d.x+y*.15)%W+W)%W;
+  g.moveTo(x,y);g.lineTo(x-d.l*.18,y-d.l);}g.stroke();
+ const vg=g.createRadialGradient(640,340,220,640,340,760);
+ vg.addColorStop(0,'rgba(0,0,8,0)');vg.addColorStop(1,'rgba(0,0,8,.6)');
+ g.fillStyle=vg;g.fillRect(0,0,W,H);
+ requestAnimationFrame(frame);}
+requestAnimationFrame(frame);
+</script></body></html>

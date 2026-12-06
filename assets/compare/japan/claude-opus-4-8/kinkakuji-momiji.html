@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Kinkaku-ji</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#1a2230}
+canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720,WL=430; // water line y
+
+// maple leaves
+const leaves=[];
+for(let i=0;i<55;i++)leaves.push(newLeaf(true));
+function newLeaf(init){
+  return{x:Math.random()*W,y:init?Math.random()*WL:-20,
+    s:7+Math.random()*7,rot:Math.random()*6.28,
+    vr:(Math.random()-.5)*.05,
+    vy:.6+Math.random()*.9,sway:Math.random()*6.28,
+    swsp:.02+Math.random()*.03,amp:15+Math.random()*25,
+    col:['#d8431f','#e8711a','#c0392b','#e0932a'][Math.floor(Math.random()*4)],
+    settled:false,set:0};
+}
+
+// draw a maple leaf shape
+function maple(s){
+  x.beginPath();
+  for(let i=0;i<5;i++){
+    const a=i*1.2566-1.5708;
+    const r1=s,r2=s*.45;
+    x.lineTo(Math.cos(a)*r1,Math.sin(a)*r1);
+    const a2=a+.628;
+    x.lineTo(Math.cos(a2)*r2,Math.sin(a2)*r2);
+  }
+  x.closePath();
+}
+
+// tree foliage blobs
+function tree(cx,cy,sc){
+  const cols=['#b8341a','#d8601a','#e08b22','#a83015'];
+  for(let i=0;i<26;i++){
+    const a=Math.random()*6.28,r=Math.random()*55*sc;
+    x.fillStyle=cols[i%4];
+    x.globalAlpha=.85;
+    x.beginPath();
+    x.ellipse(cx+Math.cos(a)*r,cy+Math.sin(a)*r*.8,26*sc,20*sc,0,0,6.28);
+    x.fill();
+  }
+  x.globalAlpha=1;
+}
+
+// draw pavilion at origin top-left px,py scale
+function pavilion(px,py,flip){
+  x.save();x.translate(px,py);
+  // body gold gradient
+  const g=x.createLinearGradient(0,0,0,210);
+  g.addColorStop(0,'#fff4b0');g.addColorStop(.5,'#f4c518');g.addColorStop(1,'#c8920a');
+  // story widths/heights
+  const W0=170,W1=150,W2=100;
+  // ground floor (white-ish pillars)
+  x.fillStyle='#efe7d2';
+  x.fillRect(-W0/2,140,W0,70);
+  pillars(-W0/2,140,W0,70,6);
+  roof(0,140,W0+24,'#2d2d33',flip);
+  // 2nd floor gold
+  x.fillStyle=g;x.fillRect(-W1/2,70,W1,70);
+  pillars(-W1/2,70,W1,70,5);
+  roof(0,70,W1+22,'#232329',flip);
+  // 3rd floor gold
+  x.fillStyle=g;x.fillRect(-W2/2,10,W2,60);
+  pillars(-W2/2,10,W2,60,4);
+  roof(0,10,W2+20,'#232329',flip);
+  // phoenix
+  if(!flip){
+    x.fillStyle='#ffd94a';x.strokeStyle='#b8860b';x.lineWidth=1;
+    x.save();x.translate(0,-6);
+    x.beginPath();
+    x.moveTo(0,0);x.quadraticCurveTo(-14,-14,-6,-28);
+    x.quadraticCurveTo(0,-20,6,-30);
+    x.quadraticCurveTo(14,-14,0,0);
+    x.fill();x.stroke();x.restore();
+  }
+  x.restore();
+}
+function pillars(lx,ty,w,h,n){
+  x.strokeStyle='#8a4a12';x.lineWidth=3;
+  for(let i=0;i<=n;i++){const xx=lx+w*i/n;x.beginPath();x.moveTo(xx,ty);x.lineTo(xx,ty+h);x.stroke();}
+  x.beginPath();x.moveTo(lx,ty+h);x.lineTo(lx+w,ty+h);x.stroke();
+}
+function roof(cx,by,w,col,flip){
+  x.fillStyle=col;
+  x.beginPath();
+  x.moveTo(cx-w/2,by);
+  x.quadraticCurveTo(cx-w/2-14,by+6,cx-w/2-18,by+14);
+  x.lineTo(cx+w/2+18,by+14);
+  x.quadraticCurveTo(cx+w/2+14,by+6,cx+w/2,by);
+  x.quadraticCurveTo(cx,by-30,cx-w/2,by);
+  x.fill();
+  x.strokeStyle='#4a4a52';x.lineWidth=1.5;x.stroke();
+}
+
+let t=0;
+function draw(){
+  t++;
+  // sky
+  const sg=x.createLinearGradient(0,0,0,WL);
+  sg.addColorStop(0,'#7fa8c8');sg.addColorStop(1,'#cfe0e8');
+  x.fillStyle=sg;x.fillRect(0,0,W,WL);
+  // distant hills
+  x.fillStyle='#6f8a5a';x.beginPath();
+  x.moveTo(0,WL);for(let i=0;i<=W;i+=40)x.lineTo(i,330+Math.sin(i*.01)*30);x.lineTo(W,WL);x.fill();
+  x.fillStyle='#5a7347';x.beginPath();
+  x.moveTo(0,WL);for(let i=0;i<=W;i+=40)x.lineTo(i,360+Math.sin(i*.013+2)*25);x.lineTo(W,WL);x.fill();
+
+  // back trees
+  tree(120,300,1.3);tree(1150,290,1.4);tree(1050,330,1);
+  tree(230,340,.9);
+
+  // pond
+  const pg=x.createLinearGradient(0,WL,0,H);
+  pg.addColorStop(0,'#2a4a52');pg.addColorStop(1,'#16303a');
+  x.fillStyle=pg;x.fillRect(0,WL,W,H-WL);
+
+  // reflection (flipped pavilion, faded, wavy via clip rows)
+  x.save();
+  x.beginPath();x.rect(0,WL,W,H-WL);x.clip();
+  x.globalAlpha=.28;
+  x.save();
+  x.translate(0,WL*2+12);x.scale(1,-1);
+  // wavy reflection effect
+  pavilion(555,180,true);
+  x.restore();
+  x.restore();
+
+  // shimmer lines
+  x.strokeStyle='rgba(255,255,255,.08)';x.lineWidth=2;
+  for(let i=0;i<9;i++){
+    const yy=WL+20+i*30;
+    x.beginPath();
+    for(let xx=0;xx<W;xx+=20)x.lineTo(xx,yy+Math.sin(xx*.03+t*.03+i)*3);
+    x.stroke();
+  }
+
+  // foreground trees framing
+  tree(90,250,1.6);tree(1180,230,1.7);
+
+  // main pavilion
+  pavilion(555,180,false);
+  // small platform base at water
+  x.fillStyle='#b89a6a';x.fillRect(555-95,388,190,8);
+
+  // leaves
+  for(const l of leaves){
+    if(!l.settled){
+      l.y+=l.vy;l.sway+=l.swsp;l.rot+=l.vr;
+      const dx=Math.sin(l.sway)*l.amp*.06;
+      if(l.y>=WL){l.settled=true;l.y=WL+Math.random()*(H-WL-20);}
+      x.save();
+      x.translate(l.x+dx,l.y);x.rotate(l.rot);
+      x.fillStyle=l.col;maple(l.s);x.fill();
+      x.restore();
+    } else {
+      l.set++;
+      const fade=Math.max(0,1-l.set/260);
+      x.save();
+      x.globalAlpha=fade*.8;
+      x.translate(l.x,l.y+Math.sin(t*.04+l.sway)*1.5);
+      x.rotate(l.rot);
+      x.fillStyle=l.col;x.scale(1,.5);maple(l.s);x.fill();
+      x.restore();
+      if(l.set>270)Object.assign(l,newLeaf(false));
+    }
+  }
+
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

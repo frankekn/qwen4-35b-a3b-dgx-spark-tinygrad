@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Bubble Milk Tea</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#2a2320;}
+#c{display:block;width:1280px;height:720px;margin:0 auto;}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const CX=640,CY=360,R=300;
+
+// pearls
+const pearls=[];
+for(let i=0;i<30;i++){
+  pearls.push({
+    rad:40+Math.random()*(R-70),
+    ang:Math.random()*Math.PI*2,
+    sp:0.15+Math.random()*0.25,
+    sz:9+Math.random()*5,
+    wob:Math.random()*Math.PI*2
+  });
+}
+// milk streaks
+const streaks=[];
+for(let i=0;i<7;i++){
+  streaks.push({ang:Math.random()*Math.PI*2,rad:60+Math.random()*(R-120),ph:Math.random()*10});
+}
+// ice cubes
+const ice=[];
+for(let i=0;i<6;i++){
+  ice.push({rad:60+Math.random()*(R-110),ang:Math.random()*Math.PI*2,sp:0.05+Math.random()*0.07,sz:26+Math.random()*14,rot:Math.random()*Math.PI});
+}
+
+function roundRect(a,px,py,w,h,r){
+  a.beginPath();
+  a.moveTo(px+r,py);a.arcTo(px+w,py,px+w,py+h,r);
+  a.arcTo(px+w,py+h,px,py+h,r);a.arcTo(px,py+h,px,py,r);
+  a.arcTo(px,py,px+w,py,r);a.closePath();
+}
+
+let t=0;
+function draw(){
+  t+=0.016;
+  x.clearRect(0,0,1280,720);
+  // background
+  let bg=x.createLinearGradient(0,0,0,720);
+  bg.addColorStop(0,'#3a322c');bg.addColorStop(1,'#1d1813');
+  x.fillStyle=bg;x.fillRect(0,0,1280,720);
+
+  // outer cup shadow
+  x.save();
+  x.beginPath();x.arc(CX,CY,R+26,0,7);
+  x.fillStyle='rgba(0,0,0,0.45)';x.fill();
+  x.restore();
+
+  // clip to cup
+  x.save();
+  x.beginPath();x.arc(CX,CY,R,0,7);x.clip();
+
+  // milk tea base
+  let g=x.createRadialGradient(CX-70,CY-70,40,CX,CY,R);
+  g.addColorStop(0,'#e6c6a2');g.addColorStop(0.6,'#d3ab7c');g.addColorStop(1,'#b98a56');
+  x.fillStyle=g;x.fillRect(CX-R,CY-R,2*R,2*R);
+
+  // swirling milk streaks (spiral fade)
+  for(const s of streaks){
+    x.beginPath();
+    for(let k=0;k<70;k++){
+      let f=k/70;
+      let a=s.ang+t*0.3+f*3.2;
+      let rr=s.rad*(1-f*0.8)+Math.sin(t+s.ph)*10;
+      let fx=CX+Math.cos(a)*rr, fy=CY+Math.sin(a)*rr;
+      if(k==0)x.moveTo(fx,fy);else x.lineTo(fx,fy);
+    }
+    x.strokeStyle='rgba(255,252,245,0.33)';
+    x.lineWidth=14;x.lineCap='round';
+    x.shadowColor='rgba(255,255,255,0.4)';x.shadowBlur=12;
+    x.stroke();x.shadowBlur=0;
+  }
+
+  // subtle surface sheen
+  let sh=x.createRadialGradient(CX-100,CY-120,10,CX-100,CY-120,260);
+  sh.addColorStop(0,'rgba(255,255,255,0.18)');sh.addColorStop(1,'rgba(255,255,255,0)');
+  x.fillStyle=sh;x.fillRect(CX-R,CY-R,2*R,2*R);
+
+  // tapioca pearls
+  for(const p of pearls){
+    p.ang+=p.sp*0.016;
+    let rr=p.rad+Math.sin(t*0.8+p.wob)*14;
+    let pxp=CX+Math.cos(p.ang)*rr, pyp=CY+Math.sin(p.ang)*rr;
+    // shadow in liquid
+    x.beginPath();x.arc(pxp+3,pyp+4,p.sz,0,7);
+    x.fillStyle='rgba(40,20,10,0.35)';x.fill();
+    // pearl
+    let pg=x.createRadialGradient(pxp-p.sz*0.4,pyp-p.sz*0.4,1,pxp,pyp,p.sz);
+    pg.addColorStop(0,'#5a4b40');pg.addColorStop(0.5,'#241a12');pg.addColorStop(1,'#0c0805');
+    x.beginPath();x.arc(pxp,pyp,p.sz,0,7);x.fillStyle=pg;x.fill();
+    // highlight
+    x.beginPath();x.arc(pxp-p.sz*0.35,pyp-p.sz*0.35,p.sz*0.28,0,7);
+    x.fillStyle='rgba(255,255,255,0.5)';x.fill();
+  }
+
+  // ice cubes near surface
+  for(const c of ice){
+    c.ang+=c.sp*0.016;
+    let rr=c.rad+Math.sin(t*0.6+c.rad)*8;
+    let ix=CX+Math.cos(c.ang)*rr, iy=CY+Math.sin(c.ang)*rr;
+    x.save();x.translate(ix,iy);x.rotate(c.rot+t*0.1);
+    roundRect(x,-c.sz/2,-c.sz/2,c.sz,c.sz,5);
+    x.fillStyle='rgba(225,240,245,0.28)';x.fill();
+    x.strokeStyle='rgba(255,255,255,0.55)';x.lineWidth=2;x.stroke();
+    // inner facet
+    roundRect(x,-c.sz/2+5,-c.sz/2+5,c.sz*0.45,c.sz*0.45,3);
+    x.fillStyle='rgba(255,255,255,0.35)';x.fill();
+    x.restore();
+  }
+
+  // straw (wide) stirring at center
+  let stir=Math.sin(t*0.9)*26;
+  let sx=CX+stir, sy=CY+Math.cos(t*0.9)*26;
+  // straw swirl trail
+  x.beginPath();x.arc(sx,sy,46,0,7);
+  x.strokeStyle='rgba(255,255,255,0.12)';x.lineWidth=16;x.stroke();
+  // straw body
+  let sw=48;
+  x.save();x.translate(sx,sy);x.rotate(t*0.9);
+  let sg=x.createLinearGradient(-sw/2,0,sw/2,0);
+  sg.addColorStop(0,'#c5362f');sg.addColorStop(0.5,'#f26a5f');sg.addColorStop(1,'#a52820');
+  x.beginPath();x.ellipse(0,0,sw/2,sw/2.1,0,0,7);x.fillStyle=sg;x.fill();
+  // straw inner hole
+  x.beginPath();x.ellipse(0,0,sw/2-12,sw/2.1-11,0,0,7);
+  x.fillStyle='#7a1a15';x.fill();
+  x.beginPath();x.ellipse(-3,-3,sw/2-16,sw/2.1-15,0,0,7);
+  x.fillStyle='#5c120e';x.fill();
+  // highlight stripe
+  x.beginPath();x.ellipse(-10,0,5,sw/2.3,0,0,7);
+  x.fillStyle='rgba(255,255,255,0.4)';x.fill();
+  x.restore();
+
+  x.restore(); // end clip
+
+  // sealed plastic lid rim
+  x.beginPath();x.arc(CX,CY,R,0,7);
+  x.lineWidth=18;x.strokeStyle='#eef1ee';x.stroke();
+  x.beginPath();x.arc(CX,CY,R-9,0,7);
+  x.lineWidth=2;x.strokeStyle='rgba(120,130,120,0.6)';x.stroke();
+  // printed dashed pattern on lid edge
+  x.save();
+  x.beginPath();x.arc(CX,CY,R,0,7);
+  x.setLineDash([16,12]);x.lineWidth=6;
+  x.strokeStyle='#4aa3d6';x.stroke();
+  x.setLineDash([]);
+  // printed dots ring
+  for(let i=0;i<48;i++){
+    let a=i/48*Math.PI*2;
+    x.beginPath();
+    x.arc(CX+Math.cos(a)*(R+2),CY+Math.sin(a)*(R+2),2.2,0,7);
+    x.fillStyle=i%2?'#e0a93c':'#d14b3a';x.fill();
+  }
+  x.restore();
+  // glossy rim highlight
+  x.beginPath();x.arc(CX,CY,R,-2.4,-1.1);
+  x.lineWidth=5;x.strokeStyle='rgba(255,255,255,0.8)';x.stroke();
+
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

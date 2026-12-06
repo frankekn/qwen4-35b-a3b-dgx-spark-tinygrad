@@ -1,0 +1,41 @@
+{
+ "system": "You are a creative front-end coder. Reply with ONE complete self-contained HTML file and nothing else: no explanation, no markdown fences. Use only inline <canvas> or <svg> with plain JavaScript or CSS. No external libraries, no network requests, no images or fonts from URLs. The page fills a 1280x720 viewport with no scrollbars and starts animating immediately on load. Keep the file under about 8,000 characters.",
+ "suffix": "Make it beautiful and clearly recognizable at a glance, with continuous smooth animation that loops.",
+ "prompts": [
+  {
+   "id": "taipei101-fireworks",
+   "title": "Taipei 101 New Year fireworks",
+   "prompt": "Draw Taipei 101 at night on New Year's Eve: the tall green-glass tower made of eight stacked, outward-flaring segments like bamboo joints, with a pointed spire on top, against a dark city skyline. Fireworks burst in bright colors from the sides of the tower floor by floor, sparks fall and fade, and smoke drifts slowly across the sky."
+  },
+  {
+   "id": "sun-moon-lake",
+   "title": "Sun Moon Lake at dawn",
+   "prompt": "Draw Sun Moon Lake in Taiwan at dawn: calm water surrounded by layered green mountains, small Lalu Island with trees in the middle, and a tall Chinese pagoda on a hilltop. The sky slowly shifts from deep blue to pink and gold, thin mist drifts over the water, everything reflects in the lake with gentle moving ripples, and a small boat crosses slowly."
+  },
+  {
+   "id": "bubble-tea",
+   "title": "Bubble tea from above",
+   "prompt": "Draw a top-down view of a clear cup of Taiwanese bubble milk tea: about thirty round black tapioca pearls swirl slowly in curving paths through light brown milk tea, a wide straw pokes in at the center and gently stirs, white milk streaks spiral and fade into the tea, and small ice cubes bob near the surface. The cup has a printed sealed plastic lid edge visible at the rim."
+  },
+  {
+   "id": "alishan-train",
+   "title": "Alishan forest train",
+   "prompt": "Draw the Alishan Forest Railway train: a small red locomotive with a cream stripe pulling three red-and-cream passenger cars, climbing from left to right along a narrow mountain track through tall cypress trees, with a sea of clouds and distant blue mountain ridges behind. The background scrolls with parallax (trees fast, clouds and ridges slow), and the train re-enters from the left to loop."
+  },
+  {
+   "id": "jiufen-lanterns",
+   "title": "Jiufen teahouse at night",
+   "prompt": "Draw Jiufen old street in Taiwan at night: a steep stone stairway climbing a hillside between old wooden teahouses several stories tall, with dark tiled roofs and wooden balconies, and many glowing round red lanterns hanging in rows along the eaves. Light rain falls, the lanterns sway gently in the wind, and their warm reflections shimmer on the wet stone steps."
+  },
+  {
+   "id": "night-market",
+   "title": "Night market walk",
+   "prompt": "Draw a walk through a busy Taiwanese night market lane at night: food stalls packed tightly on both sides with bright glowing signs in red, yellow and white, strings of light bulbs overhead, and white steam rising from cooking pots. The camera walks slowly forward down the lane so stalls pass by on both sides and new ones appear far ahead, with signs flickering, looping seamlessly."
+  },
+  {
+   "id": "bear-scooter",
+   "title": "Formosan black bear on a scooter",
+   "prompt": "Draw a Formosan black bear riding a scooter: a round black bear with a white V-shaped mark on its chest sits on a small red scooter, wearing a white helmet, both paws on the handlebars, with a cup of bubble tea in the front holder. The wheels spin, the bear's ears and a small flag on the back flutter, and the background (street, shop fronts, palm trees, clouds) scrolls by to show it is moving."
+  }
+ ]
+}

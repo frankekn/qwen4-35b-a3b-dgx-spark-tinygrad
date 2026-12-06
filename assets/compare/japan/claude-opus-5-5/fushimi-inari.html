@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Fushimi Inari Senbon Torii</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{display:block;width:100vw;height:100vh}</style>
+</head><body><canvas id="c"></canvas><script>
+const c=document.getElementById('c'),g=c.getContext('2d');let W,H,f;
+function rs(){W=c.width=innerWidth;H=c.height=innerHeight;f=H*0.82}rs();addEventListener('resize',rs);
+const SP=0.42,T=0.22,N=105,CU=0.005,F=[120,52,28];let cy=1.5,t=0,HZ=0.52;
+const h=n=>{const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+function P(X,Y,z){const s=f/z;return[W/2+(X-CU*z*z)*s,H*HZ+(cy-Y)*s]}
+function poly(p,col){g.fillStyle=col;g.beginPath();g.moveTo(p[0][0],p[0][1]);for(let i=1;i<p.length;i++)g.lineTo(p[i][0],p[i][1]);g.closePath();g.fill()}
+function C(r,gg,b,z,m=1){const k=1-Math.exp(-z/15),q=v=>Math.min(255,v*m);return`rgb(${q(r)*(1-k)+F[0]*k|0},${q(gg)*(1-k)+F[1]*k|0},${q(b)*(1-k)+F[2]*k|0})`}
+const rectZ=(x1,y1,x2,y2,z,col)=>poly([P(x1,y1,z),P(x2,y1,z),P(x2,y2,z),P(x1,y2,z)],col);
+const sideX=(X,y1,y2,z1,z2,col)=>poly([P(X,y1,z1),P(X,y2,z1),P(X,y2,z2),P(X,y1,z2)],col);
+const flatY=(x1,x2,Y,z1,z2,col)=>poly([P(x1,Y,z1),P(x2,Y,z1),P(x2,Y,z2),P(x1,Y,z2)],col);
+function L(n,s){const a=h(n*2+s*13.7),b=h(n*7+s+3.1),v=0.5+0.5*Math.sin(t*(0.5+b*1.6)+a*40);return a>0.5?Math.pow(v,4)*(s?0.65:1):Math.pow(v,10)*0.35}
+const KA=[[-1.78,3.36],[-1.2,3.21],[1.2,3.21],[1.78,3.36],[1.62,3.04],[-1.62,3.04]];
+function frame(now){
+t=now/1000;const cz=t*0.75,off=cz%SP,n0=Math.floor(cz/SP);
+cy=1.5+0.012*Math.sin(cz*Math.PI/SP);
+// background forest
+let gr=g.createLinearGradient(0,0,0,H*HZ);gr.addColorStop(0,'#04100a');gr.addColorStop(1,'#1d3a1f');
+g.fillStyle=gr;g.fillRect(0,0,W,H);
+const vp=P(0,1.5,48);
+let rg=g.createRadialGradient(vp[0],vp[1],0,vp[0],vp[1],H*0.55);
+rg.addColorStop(0,'rgba(255,240,200,1)');rg.addColorStop(0.08,'rgba(255,205,130,0.85)');rg.addColorStop(0.35,'rgba(160,110,50,0.3)');rg.addColorStop(1,'rgba(0,0,0,0)');
+g.fillStyle=rg;g.fillRect(0,0,W,H);
+// stone path
+const gy=P(0,0,46)[1];
+gr=g.createLinearGradient(0,gy,0,H);gr.addColorStop(0,'rgb(150,95,55)');gr.addColorStop(0.25,'rgb(85,62,48)');gr.addColorStop(1,'rgb(62,58,54)');
+g.fillStyle=gr;g.fillRect(0,gy,W,H-gy);
+const so=cz%0.8;g.lineWidth=1.5;
+for(let m=0;m<55;m++){const z=0.3+m*0.8-so;if(z<0.3)continue;const a=P(-1,0,z),b=P(1,0,z);
+g.strokeStyle=`rgba(20,15,12,${0.45*Math.exp(-z/18)})`;g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();
+const a2=P(-0.2+h(m+Math.floor(cz/0.8))*0.6,0,z),b2=P(-0.2+h(m+Math.floor(cz/0.8))*0.6,0,z+0.8);
+g.beginPath();g.moveTo(a2[0],a2[1]);g.lineTo(b2[0],b2[1]);g.stroke()}
+// sun stripes on ground
+g.globalCompositeOperation='lighter';
+for(let i=0;i<N;i++){const z=0.25+i*SP-off,n=n0+i;if(z<0.25)continue;const l=L(n,0);if(l<0.02)continue;
+poly([P(-0.99,0,z+T),P(-0.99,0,z+SP),P(0.99,0,z+SP+0.9),P(0.99,0,z+T+0.9)],`rgba(255,200,120,${l*0.4*Math.exp(-z/16)})`)}
+g.globalCompositeOperation='source-over';
+// gates far to near
+const zMax=0.25+(N-1)*SP;
+for(let i=N-1;i>=0;i--){const z=0.25+i*SP-off,n=n0+i;if(z<0.25)continue;
+g.globalAlpha=Math.max(0,Math.min(1,(zMax-z)/4));
+for(let s=0;s<2;s++){const X=s?0.99:-0.99,l=L(n,s);
+sideX(X,0,2.95,z+T,z+SP,C(14+221*l,38+202*l,20+150*l,z))}
+for(let s=0;s<2;s++){const sg=s?1:-1,m=0.72+0.45*L(n,1-s)+0.25*L(n-1,s);
+sideX(0.99*sg,0.32,2.95,z,z+T,C(200,48,18,z,m));sideX(0.99*sg,0,0.32,z,z+T,C(26,20,18,z))}
+flatY(-1.42,1.42,2.45,z+0.05,z+0.17,C(150,34,14,z));
+rectZ(-1.42,2.62,1.42,2.45,z+0.05,C(228,68,28,z));
+rectZ(-0.07,2.83,0.07,2.62,z+0.06,C(225,66,27,z));
+for(let s=0;s<2;s++){const sg=s?1:-1;
+rectZ(0.99*sg,2.95,1.21*sg,0.32,z,C(238,74,30,z));rectZ(0.99*sg,0.32,1.21*sg,0,z,C(32,25,22,z))}
+rectZ(-1.45,2.96,1.45,2.82,z,C(232,70,28,z));
+flatY(-1.62,1.62,3.04,z-0.03,z+0.25,C(10,8,8,z));
+poly(KA.map(p=>P(p[0],p[1],z-0.03)),C(20,15,13,z));
+}
+g.globalAlpha=1;
+// god rays
+g.globalCompositeOperation='lighter';
+for(let k=0;k<4;k++){const x0=W*(0.05+k*0.13)+Math.sin(t*0.3+k)*20,a=0.035+0.025*Math.sin(t*0.9+k*2);
+gr=g.createLinearGradient(x0,0,x0+W*0.35,H);gr.addColorStop(0,`rgba(255,220,150,${a})`);gr.addColorStop(1,'rgba(255,220,150,0)');
+g.fillStyle=gr;g.beginPath();g.moveTo(x0,0);g.lineTo(x0+18+k*6,0);g.lineTo(x0+W*0.38,H);g.lineTo(x0+W*0.3,H);g.closePath();g.fill()}
+g.globalCompositeOperation='source-over';
+// vignette
+rg=g.createRadialGradient(W/2,H/2,H*0.35,W/2,H/2,H*0.95);
+rg.addColorStop(0,'rgba(0,0,0,0)');rg.addColorStop(1,'rgba(0,0,0,0.6)');
+g.fillStyle=rg;g.fillRect(0,0,W,H);
+requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Alishan Forest Railway</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#0d1a24}canvas{display:block;width:100vw;height:100vh;object-fit:contain}</style></head><body><canvas id="c" width="1280" height="720"></canvas><script>
+const c=document.getElementById('c'),g=c.getContext('2d'),W=1280,H=720;
+let s=7;const R=()=>(s=(s*16807)%2147483647)/2147483647;
+const ty=x=>600-x*.16-18*Math.sin(x/260),td=x=>-.16-18/260*Math.cos(x/260);
+const mid=[];for(let i=0;i<22;i++)mid.push({x:R()*1700,h:170+R()*210,k:R()});
+const fg=[];for(let i=0;i<4;i++)fg.push({x:i*700+R()*300,h:640+R()*160});
+const puffs=[];let lastP=0;
+const red='#c41e2a',cr='#f3e7c8';
+const md=(a,b)=>((a%b)+b)%b;
+function ridge(base,amp,f,off,col){g.fillStyle=col;g.beginPath();g.moveTo(0,H);for(let x=0;x<=W;x+=8){const u=(x+off)*f;g.lineTo(x,base-amp*(Math.sin(u)*.5+Math.abs(Math.sin(u*2.3+1))*.45+Math.sin(u*5.1+2)*.12))}g.lineTo(W,H);g.fill()}
+function clouds(base,amp,off,a){const gr=g.createLinearGradient(0,base-amp*1.5,0,base+140);gr.addColorStop(0,`rgba(255,248,240,${a})`);gr.addColorStop(1,`rgba(214,224,238,${a})`);g.fillStyle=gr;g.beginPath();g.moveTo(0,H);for(let x=0;x<=W;x+=6){const u=x+off;g.lineTo(x,base-amp*(Math.abs(Math.sin(u/70))*.6+Math.abs(Math.sin(u/31+1))*.3+Math.sin(u/200)*.5))}g.lineTo(W,H);g.fill()}
+function forest(base,off,col){g.fillStyle=col;g.beginPath();g.moveTo(0,H);for(let u=Math.floor(off/16)*16-16;u<off+W+32;u+=8){const y=base-30*Math.sin(u/300)-15*Math.sin(u/97);g.lineTo(u-off,y-((u/8)%2?14+6*Math.sin(u*1.7):0))}g.lineTo(W,H);g.fill()}
+function tree(x,b,h,c1,c2){g.fillStyle='#2a1a10';g.fillRect(x-h*.015,b-h*.35,h*.03,h*.35);const n=8,st=h*.85/n;for(let i=0;i<n;i++){const y=b-h*.12-i*st,w=h*(.15*(1-i/n)+.035);g.fillStyle=c1;g.beginPath();g.moveTo(x-w,y+st*.3);g.quadraticCurveTo(x-w*.4,y-st*.2,x,y-st*1.9);g.quadraticCurveTo(x+w*.4,y-st*.2,x+w,y+st*.3);g.quadraticCurveTo(x,y-st*.1,x-w,y+st*.3);g.fill();g.fillStyle=c2;g.beginPath();g.moveTo(x,y-st*1.9);g.quadraticCurveTo(x+w*.4,y-st*.2,x+w,y+st*.3);g.quadraticCurveTo(x+w*.4,y,x,y-st*.05);g.fill()}}
+function wheels(xs,d){for(const bx of xs){g.fillStyle='#2b2b2e';g.fillRect(bx-20,-15,40,6);for(const o of[-11,11]){g.fillStyle='#141414';g.beginPath();g.arc(bx+o,-7,7,0,7);g.fill();g.strokeStyle='#888';g.lineWidth=1.5;const a=d/7;g.beginPath();g.moveTo(bx+o-Math.cos(a)*5,-7-Math.sin(a)*5);g.lineTo(bx+o+Math.cos(a)*5,-7+Math.sin(a)*5);g.stroke()}}}
+function loco(d){wheels([-36,36],d);g.fillStyle=red;g.beginPath();g.moveTo(-12,-54);g.lineTo(54,-54);g.quadraticCurveTo(65,-54,65,-43);g.lineTo(65,-20);g.lineTo(-12,-20);g.fill();g.fillRect(-64,-76,54,56);g.fillStyle='#3a3a3e';g.fillRect(-67,-81,60,6);g.fillRect(-12,-57,64,3);g.fillStyle=cr;g.fillRect(-64,-34,129,7);g.fillRect(-64,-40,129,2);g.fillRect(-58,-71,42,19);g.fillStyle='#2c3e52';g.fillRect(-56,-69,17,15);g.fillRect(-35,-69,17,15);g.fillStyle='rgba(255,255,255,.3)';g.fillRect(-55,-68,5,13);g.fillRect(-34,-68,5,13);g.fillStyle='#8f1520';for(let x=4;x<44;x+=6)g.fillRect(x,-51,3,10);g.fillStyle='#333';g.fillRect(18,-63,7,8);g.fillStyle='#232326';g.fillRect(-64,-22,129,8);g.fillStyle=cr;g.font='bold 8px sans-serif';g.fillText('DL-35',-56,-43);const hg=g.createRadialGradient(62,-46,1,62,-46,22);hg.addColorStop(0,'rgba(255,240,170,.9)');hg.addColorStop(1,'rgba(255,240,170,0)');g.fillStyle=hg;g.fillRect(40,-68,44,44);g.fillStyle='#fffbe0';g.beginPath();g.arc(62,-46,3.5,0,7);g.fill()}
+function car(d){wheels([-34,34],d);g.fillStyle=red;g.fillRect(-56,-70,112,50);g.fillStyle=cr;g.fillRect(-56,-63,112,21);g.fillRect(-56,-31,112,3);for(let x=-49;x<45;x+=16){g.fillStyle='#34485c';g.fillRect(x,-60,12,15);g.fillStyle='rgba(255,220,150,.35)';g.fillRect(x,-52,12,7);g.fillStyle='rgba(255,255,255,.3)';g.fillRect(x+1,-59,3,13)}g.fillStyle='#45464a';g.beginPath();g.moveTo(-58,-69);g.quadraticCurveTo(0,-86,58,-69);g.fill();g.fillStyle='#232326';g.fillRect(-54,-22,108,7);g.fillRect(-63,-20,9,3);g.fillRect(54,-20,9,3)}
+function place(cx,fn,d,b){const a=Math.atan(td(cx)),y=ty(cx)-3+b;g.save();g.translate(cx,y);g.rotate(a);fn(d);g.restore()}
+function frame(ms){const t=ms/1000;
+let gr=g.createLinearGradient(0,0,0,H);gr.addColorStop(0,'#3a6aa3');gr.addColorStop(.35,'#93b8d8');gr.addColorStop(.6,'#f7d9b4');gr.addColorStop(1,'#f2c79a');g.fillStyle=gr;g.fillRect(0,0,W,H);
+const sg=g.createRadialGradient(990,240,5,990,240,260);sg.addColorStop(0,'rgba(255,250,220,1)');sg.addColorStop(.08,'rgba(255,235,180,.9)');sg.addColorStop(1,'rgba(255,220,160,0)');g.fillStyle=sg;g.fillRect(0,0,W,H);
+ridge(330,70,.006,t*6,'#8aa6cb');clouds(370,30,t*12,.85);ridge(410,80,.008,t*10+400,'#5a7ca9');clouds(440,26,t*20+300,.92);forest(490,t*35,'#2c4f55');
+const so=t*120;
+for(const m of mid){const x=md(m.x-so,1700)-200;tree(x,ty(x)+40,m.h,`hsl(${150+m.k*20},32%,${14+m.k*8}%)`,`hsl(${120+m.k*20},30%,${24+m.k*8}%)`)}
+g.fillStyle='rgba(240,225,210,.12)';g.fillRect(0,0,W,H);
+gr=g.createLinearGradient(0,400,0,H);gr.addColorStop(0,'#35532c');gr.addColorStop(1,'#122414');g.fillStyle=gr;g.beginPath();g.moveTo(0,H);for(let x=0;x<=W;x+=6)g.lineTo(x,ty(x)+6+3*Math.sin((x+so)/9));g.lineTo(W,H);g.fill();
+g.strokeStyle='#6d5e4e';g.lineWidth=8;g.beginPath();for(let x=0;x<=W;x+=10)g.lineTo(x,ty(x)+3);g.stroke();
+g.fillStyle='#3b2a1c';for(let u=Math.floor(so/14)*14;u<so+W+14;u+=14){const x=u-so;g.fillRect(x-3,ty(x)-1,6,5)}
+g.strokeStyle='#a4a6ad';g.lineWidth=2.5;g.beginPath();for(let x=0;x<=W;x+=10)g.lineTo(x,ty(x)-2);g.stroke();
+const hx=md(t*85,1810)-20,d=t*205;
+for(let i=2;i>=0;i--)place(hx-194-120*i,car,d,Math.sin(t*19+i*2)*.6);
+place(hx-65,loco,d,Math.sin(t*19+7)*.5);
+const lc=hx-65,a=Math.atan(td(lc));
+if(t-lastP>.09){lastP=t;puffs.push({x:lc+21*Math.cos(a)+63*Math.sin(a),y:ty(lc)-3+21*Math.sin(a)-63*Math.cos(a),b:t})}
+for(let i=puffs.length-1;i>=0;i--){const p=puffs[i],k=t-p.b;if(k>2.6||k<0){puffs.splice(i,1);continue}g.fillStyle=`rgba(90,90,95,${.35*(1-k/2.6)})`;g.beginPath();g.arc(p.x-k*70,p.y-k*28-k*k*4,4+k*9,0,7);g.fill()}
+for(const f of fg){const x=md(f.x-t*300,2800)-200;tree(x,H+60,f.h,'#0a1d15','#143222')}
+const vg=g.createRadialGradient(W/2,H/2,300,W/2,H/2,820);vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(10,15,30,.45)');g.fillStyle=vg;g.fillRect(0,0,W,H);
+g.fillStyle='rgba(255,248,235,.85)';g.font='600 22px sans-serif';g.fillText('阿里山森林鐵路',36,52);g.font='14px sans-serif';g.fillStyle='rgba(255,248,235,.7)';g.fillText('ALISHAN FOREST RAILWAY',38,74);
+requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>

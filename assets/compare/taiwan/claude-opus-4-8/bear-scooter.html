@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Formosan Bear Scooter</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87CEEB}
+  canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720;
+let t=0;
+
+function clouds(off){
+  x.fillStyle='rgba(255,255,255,0.9)';
+  for(let i=0;i<5;i++){
+    let cx=((i*340-off*0.3)%1500+1500)%1500-110;
+    let cy=70+40*Math.sin(i*2);
+    x.beginPath();
+    x.arc(cx,cy,34,0,7);x.arc(cx+40,cy+8,42,0,7);
+    x.arc(cx+85,cy,32,0,7);x.arc(cx+40,cy-18,38,0,7);
+    x.fill();
+  }
+}
+function palm(px,py){
+  x.fillStyle='#8B5A2B';
+  x.fillRect(px-7,py-90,14,90);
+  x.fillStyle='#1e7d32';
+  for(let a=0;a<7;a++){
+    let ang=-Math.PI/2+(a-3)*0.55;
+    x.save();x.translate(px,py-90);x.rotate(ang);
+    x.beginPath();x.moveTo(0,0);
+    x.quadraticCurveTo(50,-12,100,6);
+    x.quadraticCurveTo(50,8,0,0);x.fill();
+    x.restore();
+  }
+}
+function shop(sx,c){
+  x.fillStyle=c;x.fillRect(sx,360,200,200);
+  x.fillStyle='#fff';x.fillRect(sx+20,400,60,80);
+  x.fillStyle='#8ecae6';x.fillRect(sx+110,400,70,60);
+  x.fillStyle='#d62828';x.fillRect(sx,345,200,24);
+  // awning stripes
+  for(let i=0;i<10;i++){x.fillStyle=i%2?'#fff':'#d62828';x.fillRect(sx+i*20,345,20,24);}
+}
+
+function bg(){
+  // sky gradient
+  let g=x.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#8ed0f0');g.addColorStop(1,'#d8f0ff');
+  x.fillStyle=g;x.fillRect(0,0,W,H);
+  clouds(t*2);
+  // shops scroll
+  let off=(t*5)%400;
+  let cols=['#f4a261','#2a9d8f','#e9c46a','#e76f51','#457b9d'];
+  for(let i=-1;i<5;i++){
+    let sx=i*400-off;
+    shop(sx,cols[(i+5)%5]);
+    palm(sx+300,560);
+  }
+  // road
+  x.fillStyle='#555';x.fillRect(0,560,W,160);
+  x.fillStyle='#777';x.fillRect(0,560,W,8);
+  // lane dashes
+  x.fillStyle='#ffe08a';
+  let doff=(t*12)%120;
+  for(let i=-1;i<13;i++){x.fillRect(i*120-doff,635,70,12);}
+}
+
+function bear(){
+  let cx=640,cy=470;
+  let bob=Math.sin(t*0.3)*4;
+  x.save();
+  x.translate(cx,cy+bob);
+  let wr=t*8; // wheel rotation
+
+  // --- scooter back + flag ---
+  x.save();x.translate(150,-40);
+  let fl=Math.sin(t*0.6)*10;
+  x.strokeStyle='#888';x.lineWidth=5;
+  x.beginPath();x.moveTo(0,20);x.lineTo(0,-60);x.stroke();
+  x.fillStyle='#ffcc00';
+  x.beginPath();x.moveTo(0,-60);
+  x.quadraticCurveTo(40,-58+fl,70,-50);
+  x.quadraticCurveTo(45,-42,0,-40);x.fill();
+  x.restore();
+
+  // wheels
+  function wheel(wx){
+    x.save();x.translate(wx,120);
+    x.fillStyle='#222';x.beginPath();x.arc(0,0,42,0,7);x.fill();
+    x.fillStyle='#bbb';x.beginPath();x.arc(0,0,16,0,7);x.fill();
+    x.strokeStyle='#eee';x.lineWidth=4;
+    x.rotate(wr);
+    for(let i=0;i<5;i++){x.rotate(Math.PI*2/5);x.beginPath();x.moveTo(0,0);x.lineTo(0,38);x.stroke();}
+    x.restore();
+  }
+  wheel(-110);wheel(140);
+
+  // scooter body
+  x.fillStyle='#d62828';
+  x.beginPath();
+  x.moveTo(-130,120);x.lineTo(160,120);
+  x.quadraticCurveTo(190,120,180,70);
+  x.lineTo(150,40);x.lineTo(60,40);
+  x.quadraticCurveTo(-30,45,-80,90);
+  x.quadraticCurveTo(-120,95,-130,120);x.fill();
+  // footboard
+  x.fillStyle='#a51d1d';x.fillRect(-90,100,170,16);
+  // handlebar stem
+  x.strokeStyle='#c0c0c0';x.lineWidth=12;
+  x.beginPath();x.moveTo(150,45);x.lineTo(185,-55);x.stroke();
+  x.fillStyle='#333';
+  x.save();x.translate(185,-60);x.rotate(-0.3);
+  x.fillRect(-10,-8,70,16);x.restore();
+
+  // front holder + bubble tea
+  x.fillStyle='#8a2a2a';x.fillRect(140,0,42,46);
+  x.fillStyle='#f3e0c7';x.fillRect(146,-26,30,36);
+  x.fillStyle='#5a3a2a';x.fillRect(146,-10,30,20);
+  // pearls
+  x.fillStyle='#2a1a12';
+  for(let i=0;i<5;i++)x.fillRect(148+i*5,4,4,4);
+  x.strokeStyle='#e86';x.lineWidth=4;
+  x.beginPath();x.moveTo(170,-26);x.lineTo(182,-54);x.stroke();
+
+  // --- BEAR ---
+  // ears flutter
+  let ef=Math.sin(t*0.8)*3;
+  x.fillStyle='#111';
+  x.beginPath();x.arc(-40,-120+ef,26,0,7);x.fill();
+  x.beginPath();x.arc(40,-120-ef,26,0,7);x.fill();
+  x.fillStyle='#444';
+  x.beginPath();x.arc(-40,-118+ef,13,0,7);x.fill();
+  x.beginPath();x.arc(40,-118-ef,13,0,7);x.fill();
+
+  // body
+  x.fillStyle='#161616';
+  x.beginPath();x.ellipse(0,20,95,100,0,0,7);x.fill();
+
+  // white V chest
+  x.fillStyle='#fff';
+  x.beginPath();
+  x.moveTo(-42,-30);x.lineTo(0,55);x.lineTo(42,-30);
+  x.lineTo(24,-34);x.lineTo(0,25);x.lineTo(-24,-34);x.fill();
+
+  // arms to handlebar
+  x.strokeStyle='#161616';x.lineWidth=34;x.lineCap='round';
+  x.beginPath();x.moveTo(-10,0);x.lineTo(150,-30);x.stroke();
+  x.beginPath();x.moveTo(-10,0);x.lineTo(185,-55);x.stroke();
+  // paws
+  x.fillStyle='#161616';
+  x.beginPath();x.arc(185,-55,20,0,7);x.fill();
+  x.beginPath();x.arc(150,-30,20,0,7);x.fill();
+
+  // head
+  x.fillStyle='#161616';
+  x.beginPath();x.arc(0,-95,62,0,7);x.fill();
+  // snout
+  x.fillStyle='#3a2a20';
+  x.beginPath();x.ellipse(0,-72,30,24,0,0,7);x.fill();
+  x.fillStyle='#000';
+  x.beginPath();x.ellipse(0,-82,11,8,0,0,7);x.fill();
+  // eyes
+  x.fillStyle='#fff';
+  x.beginPath();x.arc(-22,-108,8,0,7);x.arc(22,-108,8,0,7);x.fill();
+  x.fillStyle='#000';
+  x.beginPath();x.arc(-21,-107,4,0,7);x.arc(23,-107,4,0,7);x.fill();
+  // smile
+  x.strokeStyle='#000';x.lineWidth=3;
+  x.beginPath();x.arc(0,-70,14,0.2,Math.PI-0.2);x.stroke();
+
+  // helmet
+  x.fillStyle='#f5f5f5';
+  x.beginPath();x.arc(0,-108,66,Math.PI,0);x.fill();
+  x.fillStyle='#d0d0d0';
+  x.beginPath();x.arc(0,-108,66,Math.PI*1.1,Math.PI*1.15);
+  x.lineTo(0,-108);x.fill();
+  x.fillStyle='#d62828';x.fillRect(-66,-116,132,12);
+  // visor shine
+  x.fillStyle='rgba(255,255,255,0.6)';
+  x.beginPath();x.ellipse(-24,-135,16,8,-0.5,0,7);x.fill();
+
+  x.restore();
+}
+
+function loop(){
+  t+=0.5;
+  bg();
+  bear();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>

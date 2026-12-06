@@ -1,0 +1,41 @@
+{
+ "system": "You are a creative front-end coder. Reply with ONE complete self-contained HTML file and nothing else: no explanation, no markdown fences. Use only inline <canvas> or <svg> with plain JavaScript or CSS. No external libraries, no network requests, no images or fonts from URLs. The page fills a 1280x720 viewport with no scrollbars and starts animating immediately on load. Keep the file under about 8,000 characters.",
+ "suffix": "Make it beautiful and clearly recognizable at a glance, with continuous smooth animation that loops.",
+ "prompts": [
+  {
+   "id": "osaka-sakura",
+   "title": "Osaka Castle in spring",
+   "prompt": "Draw Osaka Castle (a white Japanese castle with stacked green-tiled roofs and gold trim) on a tall stone base, seen from across a moat, at sunset. Cherry blossom trees frame both sides, and pink petals drift down and swirl in the wind, some landing on the moat water with small ripples."
+  },
+  {
+   "id": "fuji-torii",
+   "title": "Mt. Fuji and a torii at dusk",
+   "prompt": "Draw snow-capped Mt. Fuji at dusk with a red torii gate standing in a calm lake in the foreground. The sky slowly shifts from orange to deep blue, the first stars twinkle, and the torii and mountain reflect in the water with gentle moving ripples. A few paper lanterns float slowly across the lake."
+  },
+  {
+   "id": "koi-pond",
+   "title": "Koi pond from above",
+   "prompt": "Draw a top-down view of a Japanese koi pond: six large orange, white and black koi (each about one eighth of the screen long) swim in smooth curving paths, round lily pads with a pink lotus flower float on dark green water, and expanding ripple rings appear where fish touch the surface. A few maple leaves drift across the water."
+  },
+  {
+   "id": "shinkansen-fuji",
+   "title": "Shinkansen passing Fuji",
+   "prompt": "Draw a white Japanese bullet train with a very long, flat duck-bill nose like the N700 series and a blue stripe speeding from left to right across a viaduct, with Mt. Fuji in the background and rice fields in the foreground. The background scrolls with parallax (fields fast, mountain slow), and the train re-enters from the left to loop."
+  },
+  {
+   "id": "kinkakuji-momiji",
+   "title": "Kinkaku-ji in autumn",
+   "prompt": "Draw Kinkaku-ji, the Golden Pavilion in Kyoto: a three-story pavilion covered in shining gold leaf with dark roofs and a golden phoenix on top, standing at the edge of a still pond that mirrors it. Red and orange maple trees surround it, and maple leaves keep falling, spinning slowly, and landing on the water."
+  },
+  {
+   "id": "fushimi-inari",
+   "title": "Fushimi Inari torii tunnel",
+   "prompt": "Draw the Fushimi Inari Senbon Torii in Kyoto: a narrow, dense tunnel of hundreds of bright vermilion torii gates with black tops, packed tightly one after another so they form almost solid walls, on a stone path through a dark green forest. The camera walks slowly forward through the tunnel so gates pass by on both sides and new ones appear far ahead, with thin stripes of sunlight flickering through the gaps, looping seamlessly."
+  },
+  {
+   "id": "pelican-bicycle",
+   "title": "Pelican riding a bicycle",
+   "prompt": "Draw a pelican riding a bicycle: a white pelican with a long orange beak and throat pouch sits on the saddle, wings on the handlebars, feet on the pedals. The wheels spin with visible spokes, the pedals and legs turn in sync, and the background (road, grass, clouds) scrolls by to show it is moving."
+  }
+ ]
+}

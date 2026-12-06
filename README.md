@@ -19,7 +19,7 @@ All measurements run on a single NVIDIA DGX Spark (`sm_121a`, practical DRAM cei
 | **Peak Inside-Graph Kernel Bandwidth** | 40L CUDA Graph | **243.6 GB/s (89.2% peak)** | GDN `out_proj` `243.6`, `bf16x` LM head `230.3`, GDN `in_proj` `214.2`, MoE `compact_gu` `212.3 GB/s` |
 | **Kernel & Sanitizer Audit** | `sm_121a` | **158/158 `0B/0B` spills** | `132/132` core + `26/26` Batched DFlash2 zero-loss kernels; `compute-sanitizer` (`memcheck` / `racecheck` / `synccheck`): 0 errors, 0 hazards |
 | **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` MTP `K=2`) | **92.86% Balanced / 0.00% FP** | Recall `86.89%` (`T1 95.24% / T2 88.89% / T3 79.63%`), `121.6s` mean, `2h14m55s`, `1,385/1,385` reqs |
-| **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` DFlash2) | **92.62% Balanced / 0.00% FP** | Recall `85.25%` (`T1 90.48% / T2 89.81% / T3 74.07%`), `100.8s` mean, **`1h49m51s`** (`-25m04s` vs MTP), `1,389/1,389` reqs (`33.71 tok/s`) |
+| **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` DFlash2 v5) | **92.90% Balanced / 0.00% FP** | Recall `85.79%` (`T1 90.48% / T2 88.89% / T3 77.78%`), `100.3s` mean / `73.7s` median, **`1h49m26s`** (`-25m29s` vs MTP), `1,803/1,803` reqs (`37.69 tok/s`, `avg_acc=1.770`, `81.3%` prefix hit) |
 
 Full breakdowns, roofline tables, parity gates, and sweep measurements are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

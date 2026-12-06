@@ -36,6 +36,8 @@
 
 Qwen4 產生了六個獨立可執行的 HTML 動畫。模型為每個場景輸出 HTML 程式碼，再由瀏覽器執行該程式碼渲染出視覺畫面。
 
+[![單台 DGX Spark 上生成的六段 Qwen4 HTML 動畫截圖](assets/showcase/six-scenes.zh-TW.png)](assets/showcase/six-scenes.zh-TW.png)
+
 ![由 Qwen4 產生的 HTML 渲染而成的錦鯉池動畫](assets/showcase/koi-pond.gif)
 
 在 2026 年 12 月 6 日的單次實測中，單台 NVIDIA DGX Spark 以 MTP `K=2`、4 路併發、高強度推理（`high` reasoning）、`temperature=1`、`top-p=0.95`、`top-k=20` 設定，在 **490.3 秒**內完成全部六個請求。

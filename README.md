@@ -36,6 +36,8 @@ Full breakdowns, roofline tables, parity gates, and sweep measurements are docum
 
 Qwen4 generated six self-contained HTML animations. The model output HTML code for each scene, and a browser ran that code to render the visuals.
 
+[![Six Qwen4-generated HTML scenes from one DGX Spark](assets/showcase/six-scenes.png)](assets/showcase/six-scenes.png)
+
 ![Koi pond animation rendered from Qwen4-generated HTML](assets/showcase/koi-pond.gif)
 
 In a single run on December 6, 2026, one NVIDIA DGX Spark completed all six requests in **490.3 seconds** using MTP `K=2`, four concurrent requests, high reasoning, temperature `1`, top-p `0.95`, and top-k `20`.

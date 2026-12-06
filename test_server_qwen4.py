@@ -462,9 +462,12 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertTrue(df2_g["commit"].get("2"))
       self.assertTrue(df2_g["commit"].get("4"))
       self.assertTrue(df2_g["verify"].get("1x8"))
+      self.assertTrue(df2_g["verify"].get("1x6"))
       self.assertTrue(df2_g["verify"].get("1x4"))
       self.assertTrue(df2_g["verify"].get("2x4"))
+      self.assertTrue(df2_g["verify"].get("2x6"))
       self.assertTrue(df2_g["verify"].get("4x4"))
+      self.assertTrue(df2_g["verify"].get("4x6"))
 
       # 2. Single-request greedy non-stream & SSE stream -> exact parity against standalone B=1 greedy
       st, r1 = _http_json(port, "POST", "/v1/chat/completions", {
@@ -624,6 +627,27 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertEqual(st_post, 200)
       self.assertGreater(r_post["timings"]["dflash2_steps"], 0)
       self.assertEqual(r_post["choices"][0]["message"]["content"], b1_ref_texts["world test"])
+
+      # 6. Chunked prefill-decode interleaving (> prefill_chunk=64 tokens) with async PLEPrefetcher
+      long_prompt = "".join(chr(97 + (i % 26)) for i in range(72))
+      engine.prefix_cache.clear()
+      st_lp_cold, r_lp_cold = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-df2",
+        "messages": [{"role": "user", "content": long_prompt}],
+        "max_tokens": 12,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_lp_cold, 200)
+      engine.prefix_cache.clear()
+      with ThreadPoolExecutor(max_workers=2) as pool:
+        f_dec = pool.submit(_call_staggered, ("hello", 0.0))
+        f_pf = pool.submit(_call_staggered, (long_prompt, 0.002))
+        _, st_d, txt_d, _ = f_dec.result()
+        _, st_p, txt_p, _ = f_pf.result()
+      self.assertEqual(st_d, 200)
+      self.assertEqual(st_p, 200)
+      self.assertEqual(txt_d, b1_ref_texts["hello"])
+      self.assertEqual(txt_p, r_lp_cold["choices"][0]["message"]["content"])
 
       st_h2, health2 = _http_json(port, "GET", "/health")
       self.assertEqual(st_h2, 200)

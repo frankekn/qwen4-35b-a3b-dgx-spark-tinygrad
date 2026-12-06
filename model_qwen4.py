@@ -17,6 +17,7 @@ import ctypes
 from dataclasses import dataclass
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -44,6 +45,7 @@ from cuda_kernels_qwen4 import (
   cuda_argmax_f32,
   cuda_bf16_linear,
   cuda_bf16_ple_decode,
+  cuda_bf16_router_bm4,
   cuda_causal_conv1d_silu_inplace,
   cuda_causal_conv1d_silu_verify_batch,
   cuda_copy_slot_to_base,
@@ -63,6 +65,7 @@ from cuda_kernels_qwen4 import (
   cuda_moe_group_sort,
   cuda_moe_group_sort_compact,
   cuda_moe_group_sort_tiles,
+  cuda_moe_group_sort_tiles_xbf16,
   cuda_moe_init_shared_out,
   cuda_moe_weighted_sum_add,
   cuda_mtp_add_broadcast,
@@ -72,12 +75,14 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_draft_lm_head,
   cuda_nvfp4_moe_compact_down,
   cuda_nvfp4_moe_compact_gu_silu,
+  cuda_nvfp4_moe_down_bf16in,
   cuda_nvfp4_moe_down_wsum_t1,
   cuda_nvfp4_moe_gate_up_silu,
   cuda_nvfp4_moe_grouped_down,
   cuda_nvfp4_moe_grouped_fp4tc_down_add,
   cuda_nvfp4_moe_grouped_fp4tc_gu,
   cuda_nvfp4_moe_grouped_gate_up_silu,
+  cuda_nvfp4_moe_splitgu_bf16tc,
   cuda_nvfp4_moe_tiled_bf16tc_down,
   cuda_nvfp4_moe_tiled_bf16tc_gu,
   cuda_nvfp4_ple_decode,
@@ -289,35 +294,95 @@ def _filtered_distribution_from_topk(
   min_p: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
   """Exact filtered (idx, probs_f64) from sorted descending GPU top-K buffers (<0.02 ms)."""
-  valid_n = int(np.sum(top_idx >= 0))
-  k_use = min(valid_n, int(top_k)) if (top_k > 0) else valid_n
+  k_top = int(top_k)
+  n_arr = int(top_idx.shape[0])
+  if k_top > 0 and k_top <= n_arr and int(top_idx[k_top - 1]) >= 0:
+    k_use = k_top
+  else:
+    valid_n = int((top_idx >= 0).sum())
+    k_use = min(valid_n, k_top) if k_top > 0 else valid_n
   if k_use <= 0:
     return np.array([0], dtype=np.int64), np.array([1.0], dtype=np.float64)
   idx = top_idx[:k_use].astype(np.int64, copy=False)
   if temperature <= 0.0 or k_use == 1:
     return np.array([int(idx[0])], dtype=np.int64), np.array([1.0], dtype=np.float64)
-  sub = top_vals[:k_use].astype(np.float64) / float(temperature)
+  sub = top_vals[:k_use].astype(np.float64)
+  sub *= (1.0 / float(temperature))
   sub -= float(sub[0])
   probs = np.exp(sub)
-  s = float(np.sum(probs))
-  if not np.isfinite(s) or s <= 0.0:
+  s = float(probs.sum())
+  if not math.isfinite(s) or s <= 0.0:
     return np.array([int(idx[0])], dtype=np.int64), np.array([1.0], dtype=np.float64)
   probs /= s
   if 0.0 < min_p < 1.0:
-    p_max = float(probs[0])
-    mask = probs >= (float(min_p) * p_max)
-    if np.any(mask):
+    mask = probs >= (float(min_p) * float(probs[0]))
+    if mask.any():
       idx = idx[mask]
       probs = probs[mask]
-      probs /= float(np.sum(probs))
+      probs /= float(probs.sum())
   if 0.0 < top_p < 1.0 and probs.size > 1:
-    cs = np.cumsum(probs)
-    cut = int(np.searchsorted(cs, float(top_p))) + 1
+    cs = probs.cumsum()
+    cut = int(cs.searchsorted(float(top_p))) + 1
     k_keep = max(1, min(cut, probs.size))
     idx = idx[:k_keep]
     probs = probs[:k_keep]
-    probs /= float(np.sum(probs))
+    probs /= float(probs.sum())
   return idx, probs
+
+
+def _filtered_lists_from_topk(
+  top_vals: np.ndarray,
+  top_idx: np.ndarray,
+  temperature: float = 0.0,
+  top_p: float = 1.0,
+  top_k: int = 20,
+  min_p: float = 0.0,
+) -> tuple[list[int], list[float]]:
+  """Fast pure-Python filtered (ids, probs) from sorted descending GPU top-K row."""
+  k_top = int(top_k)
+  n_arr = int(top_idx.shape[0])
+  if k_top > 0 and k_top <= n_arr and int(top_idx[k_top - 1]) >= 0:
+    k_use = k_top
+  else:
+    valid_n = int((top_idx >= 0).sum())
+    k_use = min(valid_n, k_top) if k_top > 0 else valid_n
+  if k_use <= 0:
+    return [0], [1.0]
+  if temperature <= 0.0 or k_use == 1:
+    return [int(top_idx[0])], [1.0]
+  inv_t = 1.0 / float(temperature)
+  v_list = top_vals[:k_use].tolist()
+  i_list = top_idx[:k_use].tolist()
+  v0 = v_list[0] * inv_t
+  exps = [math.exp(v * inv_t - v0) for v in v_list]
+  s = math.fsum(exps)
+  if not math.isfinite(s) or s <= 0.0:
+    return [int(i_list[0])], [1.0]
+  inv_s = 1.0 / s
+  probs = [e * inv_s for e in exps]
+  if 0.0 < min_p < 1.0:
+    thresh = float(min_p) * probs[0]
+    filt = [(idx_v, p_v) for idx_v, p_v in zip(i_list, probs) if p_v >= thresh]
+    if filt:
+      i_list = [x[0] for x in filt]
+      probs = [x[1] for x in filt]
+      inv_s2 = 1.0 / math.fsum(probs)
+      probs = [p_v * inv_s2 for p_v in probs]
+  if 0.0 < top_p < 1.0 and len(probs) > 1:
+    tp = float(top_p)
+    cum = 0.0
+    k_keep = 0
+    for p_v in probs:
+      cum += p_v
+      k_keep += 1
+      if cum >= tp:
+        break
+    if k_keep < len(probs):
+      i_list = i_list[:k_keep]
+      probs = probs[:k_keep]
+      inv_s3 = 1.0 / math.fsum(probs)
+      probs = [p_v * inv_s3 for p_v in probs]
+  return i_list, probs
 
 
 def _verify_dflash2_topk_block(
@@ -326,35 +391,195 @@ def _verify_dflash2_topk_block(
   temperature: float, top_p: float, top_k: int, min_p: float, rng: np.random.Generator,
 ) -> tuple[list[int], int]:
   """Sun et al., Block Verification (Algorithm 2), over the target and proposal supports."""
-  rows = [_filtered_distribution_from_topk(v, i, temperature, top_p, top_k, min_p) for v, i in zip(topv, topi)]
-  if q_ids is None or q_probs is None:
-    # A greedy proposal has unit probability at the selected token.
-    q_ids = drafts[:, None]
-    q_probs = np.ones_like(q_ids, dtype=np.float64)
-
+  d_list = drafts.tolist()
+  depth = len(d_list)
+  rows: list[tuple[list[int], list[float], dict[int, int]] | None] = [None] * depth
   weights = [1.0]
-  for token, (ids, p), qi, q in zip(drafts, rows, q_ids, q_probs):
-    px = float(p[ids == token].sum())
-    qx = float(q[qi == token].sum())
-    weights.append(min(1.0, weights[-1] * px / qx) if qx > 0 else 0.0)
+  w_cur = 1.0
 
-  depth = len(drafts)
+  if q_ids is None or q_probs is None:
+    q_ids_l = [[tok] for tok in d_list]
+    q_probs_l = [[1.0] for _ in range(depth)]
+  else:
+    q_ids_l = q_ids.tolist()
+    q_probs_l = q_probs.tolist()
+
+  for k in range(depth):
+    if w_cur <= 0.0:
+      weights.append(0.0)
+      continue
+    ids_k, p_k = _filtered_lists_from_topk(topv[k], topi[k], temperature, top_p, top_k, min_p)
+    rows[k] = (ids_k, p_k, None)
+    tok = d_list[k]
+    try:
+      j_hit = ids_k.index(tok)
+      px = p_k[j_hit]
+    except ValueError:
+      px = 0.0
+    qx = 0.0
+    for qid_v, qp_v in zip(q_ids_l[k], q_probs_l[k]):
+      if qid_v == tok:
+        qx += qp_v
+    w_cur = min(1.0, w_cur * px / qx) if qx > 0.0 else 0.0
+    weights.append(w_cur)
+
   if rng.binomial(1, weights[-1]):
-    ids, probs = rows[depth]
+    ids_out, probs_out = _filtered_lists_from_topk(topv[depth], topi[depth], temperature, top_p, top_k, min_p)
     keep = depth
   else:
-    # A later likely token can redeem a weak earlier proposal. Sample the longest
-    # accepted prefix and its correction from the same block-verification law.
+    ids_out = [0]
+    probs_out = [1.0]
     for keep in range(depth - 1, -1, -1):
-      ids, p = rows[keep]
-      q = (ids[:, None] == q_ids[keep]) @ q_probs[keep].astype(np.float64)
-      residual = np.maximum(weights[keep] * p - q, 0.0)
-      mass = float(residual.sum())
-      if keep == 0 or (mass > 0 and rng.binomial(1, min(1.0, mass / (mass + (1.0 - weights[keep]))))):
-        probs = residual / mass if mass > 0 else p
+      wk = weights[keep]
+      if keep > 0 and wk <= 0.0:
+        continue
+      row_k = rows[keep]
+      if row_k is None:
+        ids_k, p_k = _filtered_lists_from_topk(topv[keep], topi[keep], temperature, top_p, top_k, min_p)
+        pos_map = {tid: j for j, tid in enumerate(ids_k)}
+      else:
+        ids_k, p_k, pos_map = row_k
+        if pos_map is None:
+          pos_map = {tid: j for j, tid in enumerate(ids_k)}
+      res = [wk * pv for pv in p_k]
+      for qid_v, qp_v in zip(q_ids_l[keep], q_probs_l[keep]):
+        if qp_v > 0.0:
+          jm = pos_map.get(qid_v)
+          if jm is not None:
+            nv = res[jm] - qp_v
+            res[jm] = nv if nv > 0.0 else 0.0
+      mass = math.fsum(res)
+      if keep == 0 or (mass > 0.0 and rng.binomial(1, min(1.0, mass / (mass + (1.0 - wk))))):
+        ids_out = ids_k
+        if mass > 0.0:
+          inv_m = 1.0 / mass
+          probs_out = [rv * inv_m for rv in res]
+        else:
+          probs_out = p_k
         break
-  next_token = int(rng.choice(ids, p=probs))
-  return [*drafts[:keep].tolist(), next_token], keep
+
+  next_token = int(rng.choice(ids_out, p=probs_out))
+  return [*d_list[:keep], next_token], keep
+
+
+def _certify_penalized_topk(
+  top_vals: np.ndarray,
+  top_idx: np.ndarray,
+  *,
+  top_k: int,
+  repetition_penalty: float = 1.0,
+  presence_penalty: float = 0.0,
+  seen_tokens: set[int] | frozenset[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+  """Certify exact global top-K penalized logits using only GPU Top-K_out candidates.
+
+  For repetition_penalty >= 1.0 and presence_penalty >= 0.0, penalization is monotonically
+  non-increasing across the entire vocabulary. If the k-th penalized score among the
+  top-K_out candidates strictly exceeds the K_out-th unpenalized score, no excluded token
+  can enter or tie the true global top-K.
+  """
+  if repetition_penalty < 1.0 or presence_penalty < 0.0 or top_k <= 0:
+    return None
+  valid_n = int(np.sum(top_idx >= 0))
+  if valid_n < top_k:
+    return None
+  vals_sub = top_vals[:valid_n]
+  idx_sub = top_idx[:valid_n]
+  if not np.all(np.isfinite(vals_sub)):
+    return None
+  floor_val = float(vals_sub[valid_n - 1])
+  if not seen_tokens or (repetition_penalty == 1.0 and presence_penalty == 0.0):
+    if valid_n == top_k or float(vals_sub[top_k - 1]) > floor_val:
+      return vals_sub[:top_k], idx_sub[:top_k]
+    return None
+
+  pen_vals = np.array(vals_sub, dtype=np.float32, copy=True)
+  pen_idx = np.asarray(idx_sub, dtype=np.int32)
+  rep = float(repetition_penalty)
+  pres = float(presence_penalty)
+  for pos_i in range(valid_n):
+    if int(pen_idx[pos_i]) in seen_tokens:
+      val = float(pen_vals[pos_i])
+      if rep != 1.0:
+        val = (val * rep) if val < 0.0 else (val / rep)
+      if pres != 0.0:
+        val -= pres
+      pen_vals[pos_i] = np.float32(val)
+  order = np.lexsort((pen_idx, -pen_vals))
+  pen_vals = pen_vals[order]
+  pen_idx = pen_idx[order]
+  if float(pen_vals[top_k - 1]) > floor_val:
+    return pen_vals[:top_k], pen_idx[:top_k]
+  return None
+
+
+def _try_verify_dflash2_penalized_cert(
+  drafts: np.ndarray, topv: np.ndarray, topi: np.ndarray,
+  q_ids: np.ndarray | None, q_probs: np.ndarray | None,
+  temperature: float, top_p: float, top_k: int, min_p: float,
+  rep_pen: float, pres_pen: float, seen_tokens: set[int] | frozenset[int] | None,
+  top_k_out: int, rng: np.random.Generator | None,
+) -> tuple[list[int], int] | None:
+  """Certified exact penalized Top-K + Block Verification without full-vocab read_vlogits()."""
+  if rep_pen < 1.0 or pres_pen < 0.0 or top_k_out < 1:
+    return None
+  v_depth = int(drafts.size)
+  if temperature <= 0.0:
+    if seen_tokens is None:
+      n_acc = 0
+      emitted: list[int] = []
+      for k in range(v_depth):
+        t_pred = int(topi[k, 0])
+        emitted.append(t_pred)
+        if t_pred == int(drafts[k]):
+          n_acc += 1
+        else:
+          return emitted, n_acc
+      emitted.append(int(topi[v_depth, 0]))
+      return emitted, n_acc
+    cur_seen = set(seen_tokens)
+    n_acc = 0
+    emitted = []
+    for k in range(v_depth):
+      res = _certify_penalized_topk(
+        topv[k], topi[k], top_k=1, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=cur_seen,
+      )
+      if res is None:
+        return None
+      t_pred = int(res[1][0])
+      emitted.append(t_pred)
+      if t_pred == int(drafts[k]):
+        n_acc += 1
+        cur_seen.add(t_pred)
+      else:
+        return emitted, n_acc
+    res_b = _certify_penalized_topk(
+      topv[v_depth], topi[v_depth], top_k=1, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=cur_seen,
+    )
+    if res_b is None:
+      return None
+    emitted.append(int(res_b[1][0]))
+    return emitted, n_acc
+
+  if not (1 <= top_k <= top_k_out) or rng is None:
+    return None
+  if seen_tokens is None:
+    return _verify_dflash2_topk_block(drafts, topv, topi, q_ids, q_probs, temperature, top_p, top_k, min_p, rng)
+
+  cur_seen = set(seen_tokens)
+  cert_tv = np.empty((v_depth + 1, top_k), dtype=np.float32)
+  cert_ti = np.empty((v_depth + 1, top_k), dtype=np.int32)
+  for j in range(v_depth + 1):
+    res = _certify_penalized_topk(
+      topv[j], topi[j], top_k=top_k, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=cur_seen,
+    )
+    if res is None:
+      return None
+    cert_tv[j] = res[0]
+    cert_ti[j] = res[1]
+    if j < v_depth:
+      cur_seen.add(int(drafts[j]))
+  return _verify_dflash2_topk_block(drafts, cert_tv, cert_ti, q_ids, q_probs, temperature, top_p, top_k, min_p, rng)
 
 
 def sample_from_topk(
@@ -1255,6 +1480,86 @@ class Qwen4TinygradModel:
     )
     return self.ple_storage.lookup_rows_raw(rids)
 
+  def _get_ple_prev_arr(self, slot_ids: list[int]) -> np.ndarray | None:
+    if self.ple_meta is None:
+      return None
+    n_prev = len(self.ple_meta["multipliers"]) - 1
+    if n_prev <= 0 or n_prev > 16:
+      return None
+    B = len(slot_ids)
+    buf = getattr(self, "_ple_prev_buf", None)
+    if buf is None or buf.shape != (B, n_prev):
+      buf = np.empty((B, n_prev), dtype=np.int64)
+      self._ple_prev_buf = buf
+    eos = int(self.ple_meta["eos"])
+    if n_prev == 2:
+      n_hist = len(self.token_histories)
+      for b, sid in enumerate(slot_ids):
+        si = int(sid)
+        if 0 <= si < n_hist:
+          hist = self.token_histories[si]
+          hlen = len(hist)
+          if hlen >= 2:
+            t0 = int(hist[-1])
+            if t0 == eos:
+              buf[b, 0] = eos
+              buf[b, 1] = eos
+            else:
+              t1 = int(hist[-2])
+              buf[b, 0] = t0
+              buf[b, 1] = eos if t1 == eos else t1
+          elif hlen == 1:
+            t0 = int(hist[0])
+            buf[b, 0] = eos if t0 == eos else t0
+            buf[b, 1] = eos
+          else:
+            buf[b, 0] = eos
+            buf[b, 1] = eos
+        else:
+          buf[b, 0] = eos
+          buf[b, 1] = eos
+    else:
+      buf.fill(eos)
+      for b, sid in enumerate(slot_ids):
+        if 0 <= int(sid) < len(self.token_histories):
+          hist = self.token_histories[int(sid)]
+          for tok in hist[-n_prev:]:
+            t_i = int(tok)
+            if t_i == eos:
+              buf[b, :] = eos
+            else:
+              if n_prev > 1:
+                buf[b, 1:] = buf[b, :-1]
+              buf[b, 0] = t_i
+    return buf
+
+  def _lookup_ple_into(
+    self,
+    tokens_arr: np.ndarray,
+    out_arr: np.ndarray,
+    slot: int | None = None,
+    slot_ids: list[int] | None = None,
+    col0_buf: np.ndarray | None = None,
+    prev_arr: np.ndarray | None = None,
+  ) -> bool:
+    if self.ple_storage is None or self.ple_meta is None:
+      return False
+    if prev_arr is None:
+      if slot_ids is not None:
+        histories = [self.token_histories[int(s)] if 0 <= int(s) < len(self.token_histories) else [] for s in slot_ids]
+      elif slot is not None:
+        histories = [self.token_histories[slot]]
+      else:
+        histories = self.token_histories
+    else:
+      histories = ()
+    self.ple_storage.lookup_tokens_into(
+      tokens_arr, histories,
+      self.ple_meta["eos"], self.ple_meta["multipliers"], self.ple_meta["sizes"], self.ple_meta["offsets"],
+      out_arr, col0_buf=col0_buf, prev_arr=prev_arr,
+    )
+    return True
+
   def _gated_residual_pre(self, hyper_x: Tensor, hc: GatedResidualWeights,
                           pos_buf: Tensor | None = None,
                           pre_normed_xn: Tensor | None = None,
@@ -1684,22 +1989,37 @@ class Qwen4TinygradModel:
 
     sh_mid = cuda_mxfp8_gate_up_silu(w.sh_gu_fused.w, w.sh_gu_fused.s, x2, pos_buf=None)
     sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=None)
-    router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
+    if 13 <= M <= 16 and D % 256 == 0:
+      router_sh_logits = cuda_bf16_router_bm4(w.router_sh_w, x2)
+    else:
+      router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
     sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
 
     if M >= 13 and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
       pb_sort = None if batch_meta else pos_buf
       tile_m = 16 if M <= 16 else (32 if M <= 32 else 64)
-      sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
-      mid = cuda_nvfp4_moe_tiled_bf16tc_gu(
-        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
-        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
-        x2, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
-      )
-      d = cuda_nvfp4_moe_tiled_bf16tc_down(
-        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
-        mid, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
-      )
+      if pb_sort is None and tile_m in (16, 32) and E == 256 and D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
+        sp_t, tm_t, tc_t, x_bf16 = cuda_moe_group_sort_tiles_xbf16(sel_t, x2, E=E, K=K, M=M, tile_m=tile_m)
+        mid = cuda_nvfp4_moe_splitgu_bf16tc(
+          w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+          w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+          x_bf16, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
+        d = cuda_nvfp4_moe_down_bf16in(
+          w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+          mid, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
+      else:
+        sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
+        mid = cuda_nvfp4_moe_tiled_bf16tc_gu(
+          w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+          w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+          x2, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
+        d = cuda_nvfp4_moe_tiled_bf16tc_down(
+          w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+          mid, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
     elif self.verify_moe_grouped:
       pb_sort = None if batch_meta else pos_buf
       act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, pb_sort, E=E, K=K, M=M)
@@ -2430,13 +2750,28 @@ class Qwen4TinygradModel:
     cur_bank = self._gdn_cache_bank
     if any(v[3] == cur_bank for v in self._gdn_pending.values()):
       self.flush_pending_gdn_commit(sync=False)
-    gpmeta = np.zeros((len(padded_sids), 4), dtype=np.int32)
+    n_p = len(padded_sids)
+    gpmeta_cache = getattr(self, "_df2_gpmeta_bufs", None)
+    if gpmeta_cache is None:
+      gpmeta_cache = {}
+      self._df2_gpmeta_bufs = gpmeta_cache
+    gpmeta = gpmeta_cache.get(n_p)
+    if gpmeta is None:
+      gpmeta = np.empty((n_p, 4), dtype=np.int32)
+      gpmeta_cache[n_p] = gpmeta
+    bk_shift = (cur_bank & 1) << 1
     for r, (sid, anc) in enumerate(zip(padded_sids, padded_anchors)):
       if anc >= 0 and sid in self._gdn_pending:
         p_anc, p_nk, p_r, p_bk = self._gdn_pending[sid]
-        gpmeta[r, :] = (p_anc, p_nk, p_r, (p_bk & 1) | ((cur_bank & 1) << 1))
+        gpmeta[r, 0] = p_anc
+        gpmeta[r, 1] = p_nk
+        gpmeta[r, 2] = p_r
+        gpmeta[r, 3] = (p_bk & 1) | bk_shift
       else:
-        gpmeta[r, :] = (-1, 0, 0, (cur_bank & 1) << 1)
+        gpmeta[r, 0] = -1
+        gpmeta[r, 1] = 0
+        gpmeta[r, 2] = 0
+        gpmeta[r, 3] = bk_shift
     return gpmeta, cur_bank
 
   def decode_slot_step(
@@ -2481,6 +2816,8 @@ class Qwen4TinygradModel:
         self._last_ple_wall_s = t1 - t0
         self._last_post_ple_s = t2 - t1
       self._last_slot_topk = runner.read_topk()
+      self._last_decode_runner = runner
+      self._last_decode_logits_eager = None
     else:
       pos_arr = np.array([pos_i, 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
@@ -2498,6 +2835,8 @@ class Qwen4TinygradModel:
       order = np.argsort(-logits_arr[top_i], kind="stable")
       top_i = top_i[order].astype(np.int32)
       self._last_slot_topk = (logits_arr[top_i].astype(np.float32), top_i)
+      self._last_decode_runner = None
+      self._last_decode_logits_eager = logits_arr.reshape(1, -1)
       if return_logits:
         logits_np = logits_arr.copy()
 
@@ -2565,6 +2904,8 @@ class Qwen4TinygradModel:
       next_toks = next_toks_all[:n_act]
       topk_pair = (tv_all[:n_act].copy(), ti_all[:n_act].copy())
       logits_out = logits_all[:n_act].copy() if logits_all is not None else None
+      self._last_decode_runner = runner
+      self._last_decode_logits_eager = None
     else:
       meta_arr = np.zeros((b_eff, 4), dtype=np.int32)
       for r in range(b_eff):
@@ -2598,6 +2939,8 @@ class Qwen4TinygradModel:
         ti_rows[r] = top_i
         next_toks.append(int(top_i[0]))
       topk_pair = (tv_rows, ti_rows)
+      self._last_decode_runner = None
+      self._last_decode_logits_eager = logits_np_all[:n_act]
       logits_out = logits_np_all[:n_act].copy() if return_logits else None
 
     for sid, tok in zip(slot_ids, token_ids):
@@ -2606,6 +2949,15 @@ class Qwen4TinygradModel:
       self._slot_mtp_synced_pos[sid] = -1
     self.seq_pos = self.seq_positions[0]
     return next_toks, topk_pair, logits_out
+
+  def read_last_decode_logits(self, n_act: int) -> np.ndarray:
+    """Lazily return full [n_act, vocab_size] logits from the most recent decode_slot(s)_step."""
+    runner = getattr(self, "_last_decode_runner", None)
+    if runner is not None:
+      return runner.read_logits()[:n_act]
+    eager = getattr(self, "_last_decode_logits_eager", None)
+    assert eager is not None, "No decode logits available"
+    return eager[:n_act]
 
   def decode_token_greedy(self, token_id: int) -> int:
     assert self.batch_size == 1
@@ -2800,6 +3152,7 @@ class Qwen4TinygradModel:
     reset_slot: bool = False,
     sync_mtp: bool = False,
     sync_dflash2: bool = False,
+    preloaded_ple_raw: np.ndarray | None = None,
   ) -> tuple[int, Tensor | None]:
     """Run one prefill chunk (<= prefill_chunk_size tokens) on `slot` for decode-interleaved chunked prefill."""
     T = len(tokens)
@@ -2839,7 +3192,7 @@ class Qwen4TinygradModel:
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
       emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
-      ple_raw_np = self._lookup_ple_raw([sub_toks], slot=slot)
+      ple_raw_np = preloaded_ple_raw if preloaded_ple_raw is not None else self._lookup_ple_raw([sub_toks], slot=slot)
       pf_runner.stage_slot(0, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
       pf_runner.launch_slot(pf_jit, 0)
       last_hx = pf_runner.sync()
@@ -4086,7 +4439,7 @@ class Qwen4TinygradModel:
     """Run one lossless DFlash2 draft + verify + commit step on `slot` (supports greedy, Top-64, and full-logits sampling)."""
     assert self.dflash2 is not None and 0 <= slot < self.batch_size
     df = self.dflash2
-    assert cur_tv in (4, df.block_size) and cur_tv <= self.t_v
+    assert cur_tv in (4, 6, df.block_size) and cur_tv <= self.t_v
     anchor = int(self.seq_positions[slot])
     assert anchor + cur_tv <= self.cfg.max_context, (
       f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={anchor}, cur_tv={cur_tv})"
@@ -4110,28 +4463,59 @@ class Qwen4TinygradModel:
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
     is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
-    prefetch_fn = (lambda: self._lookup_ple_raw([[int(pending_tok)]], slot_ids=[slot])) if self.ple_storage is not None else None
-    draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
+    gdn_prep: list[tuple[np.ndarray, int]] = []
+    pend_arr = np.array([[int(pending_tok)]], dtype=np.int32)
+    pend_need = max(1, self.num_ple_heads) * self.ple_row_bytes
+    pend_buf = getattr(self, "_ple_pend_b1_scratch", None)
+    if pend_buf is None or pend_buf.size < pend_need:
+      pend_buf = np.empty(pend_need, dtype=np.uint8)
+      self._ple_pend_b1_scratch = pend_buf
+    pend_ok = False
+    ple_b1_prev = self._get_ple_prev_arr([slot]) if self.ple_storage is not None else None
+
+    def _on_draft_launched() -> None:
+      nonlocal pend_ok
+      if self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
+        pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=[slot], prev_arr=ple_b1_prev)
+      if not gdn_prep:
+        gdn_prep.append(self._prepare_gdn_verify_meta([slot], [slot], [anchor]))
+
+    draft_kw: dict[str, Any] = (
+      {"max_tv": cur_tv, "on_gpu_launched": _on_draft_launched, "copy_outputs": False}
+      if is_native_draft else {}
+    )
     if temperature > 0.0:
       assert rng is not None
       draft_seed = int(rng.integers(1, (1 << 63) - 1))
+      if is_native_draft:
+        draft_kw["top_ps"] = [top_p]
+        draft_kw["min_ps"] = [min_p]
+        draft_kw["top_ks"] = [top_k]
       walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
         [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True, **draft_kw,
       )
     else:
       walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0], **draft_kw)
-    cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+    if cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
+      cand_arr = walks
+    else:
+      cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     ts1 = time.perf_counter()
 
     v_runner = None
     lg_eager: np.ndarray | None = None
-    gpmeta, cur_bank = self._prepare_gdn_verify_meta([slot], [slot], [anchor])
+    gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta([slot], [slot], [anchor])
     if self.use_cuda_graph:
       v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
       topv, topi, v_taps_buf, v_timing = v_runner.step(
         vpre_jit, vpost_jit, [slot], cand_arr, [anchor], [prev_slot],
         lambda h_cand: self._lookup_ple_raw([[int(t) for t in h_cand[0]]], slot_ids=[slot]),
         gdn_prev_meta=gpmeta,
+        ple_lookup_into_fn=lambda h_cand, out_ple: self._lookup_ple_into(
+          h_cand, out_ple, slot_ids=[slot], col0_buf=(pend_buf if pend_ok else None), prev_arr=ple_b1_prev,
+        ),
+        copy_outputs=False,
       )
       ple_s = v_timing["ple_overlap_s"]
       vpost_s = v_timing["verify_post_s"]
@@ -4189,41 +4573,50 @@ class Qwen4TinygradModel:
         cprobs_np[0] if cprobs_np is not None else None, temperature, top_p, top_k, min_p, rng,
       )
     else:
-      v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
-      assert v_logits_full is not None
-      if rng is None:
-        rng = np.random.default_rng()
-      local_seen = set(seen_tokens) if seen_tokens is not None else None
-      n_acc = 0
-      emitted = []
-      rejected = False
-      for k in range(v_depth):
-        d_id = int(cand_arr[0, k + 1])
-        idx_k, probs_k = _filtered_distribution(
-          v_logits_full[0, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-          repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
-        )
-        accepted, tok_out = _leviathan_accept_or_resample(
-          idx_k, probs_k, d_id,
-          float(chances_np[0, k + 1]) if (temperature > 0.0 and chances_np is not None) else 0.0,
-          cids_np[0, k] if (temperature > 0.0 and cids_np is not None) else None,
-          cprobs_np[0, k] if (temperature > 0.0 and cprobs_np is not None) else None,
-          rng,
-        )
-        emitted.append(tok_out)
-        if accepted:
-          n_acc += 1
-          if local_seen is not None:
-            local_seen.add(tok_out)
-        else:
-          rejected = True
-          break
-      if not rejected:
-        bonus = sample_logits(
-          v_logits_full[0, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-          repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
-        )
-        emitted.append(bonus)
+      cert_res = _try_verify_dflash2_penalized_cert(
+        cand_arr[0, 1:], topv[0], topi[0],
+        cids_np[0] if (temperature > 0.0 and cids_np is not None) else None,
+        cprobs_np[0] if (temperature > 0.0 and cprobs_np is not None) else None,
+        temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
+      )
+      if cert_res is not None:
+        emitted, n_acc = cert_res
+      else:
+        v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
+        assert v_logits_full is not None
+        if rng is None:
+          rng = np.random.default_rng()
+        local_seen = set(seen_tokens) if seen_tokens is not None else None
+        n_acc = 0
+        emitted = []
+        rejected = False
+        for k in range(v_depth):
+          d_id = int(cand_arr[0, k + 1])
+          idx_k, probs_k = _filtered_distribution(
+            v_logits_full[0, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
+          )
+          accepted, tok_out = _leviathan_accept_or_resample(
+            idx_k, probs_k, d_id,
+            float(chances_np[0, k + 1]) if (temperature > 0.0 and chances_np is not None) else 0.0,
+            cids_np[0, k] if (temperature > 0.0 and cids_np is not None) else None,
+            cprobs_np[0, k] if (temperature > 0.0 and cprobs_np is not None) else None,
+            rng,
+          )
+          emitted.append(tok_out)
+          if accepted:
+            n_acc += 1
+            if local_seen is not None:
+              local_seen.add(tok_out)
+          else:
+            rejected = True
+            break
+        if not rejected:
+          bonus = sample_logits(
+            v_logits_full[0, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
+          )
+          emitted.append(bonus)
 
     n_keep = n_acc + 1
     self.token_histories[slot].extend(int(cand_arr[0, j]) for j in range(n_keep))
@@ -4268,7 +4661,7 @@ class Qwen4TinygradModel:
     df = self.dflash2
     n_act = len(slot_ids)
     assert 1 <= n_act <= self.batch_size and len(pending_toks) == n_act
-    assert cur_tv in (4, df.block_size) and cur_tv <= self.t_v
+    assert cur_tv in (4, 6, df.block_size) and cur_tv <= self.t_v
     for sid in slot_ids:
       assert 0 <= sid < self.batch_size
       assert int(self.seq_positions[sid]) + cur_tv <= self.cfg.max_context, (
@@ -4290,12 +4683,15 @@ class Qwen4TinygradModel:
       (int(self._mtp_slots[s]) if self._mtp_active_slots[s] else 0) for s in slot_ids
     ] + [0] * n_pad
     params_map = params_by_slot or {}
+    slot_params = [params_map.get(sid) or {} for sid in slot_ids]
     padded_temps = [0.0] * b_eff
     padded_seeds = [0] * b_eff
+    padded_top_ps = [1.0] * b_eff
+    padded_min_ps = [0.0] * b_eff
+    padded_top_ks = [0] * b_eff
     slot_rngs: list[np.random.Generator | None] = [None] * n_act
     any_sampled = False
-    for r, sid in enumerate(slot_ids):
-      p_r = params_map.get(sid) or {}
+    for r, p_r in enumerate(slot_params):
       t_r = float(p_r.get("temperature", 0.0))
       rng_r = p_r.get("rng")
       if t_r > 0.0:
@@ -4303,38 +4699,121 @@ class Qwen4TinygradModel:
           rng_r = np.random.default_rng()
         padded_temps[r] = t_r
         padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
+        padded_top_ps[r] = float(p_r.get("top_p", 1.0))
+        padded_min_ps[r] = float(p_r.get("min_p", 0.0))
+        padded_top_ks[r] = int(p_r.get("top_k", 0))
         any_sampled = True
       slot_rngs[r] = rng_r
+
+    v_runner = None
+    vpre_jit = None
+    vpost_jit = None
+    if self.use_cuda_graph:
+      v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(b_eff, t_v=cur_tv)
 
     ts0 = time.perf_counter()
     chances_np: np.ndarray | None = None
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
     is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
-    active_pends = [[int(t)] for t in pending_toks]
-    prefetch_fn = (lambda: self._lookup_ple_raw(active_pends, slot_ids=slot_ids)) if self.ple_storage is not None else None
-    draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
+    gdn_prep: list[tuple[np.ndarray, int]] = []
+    meta_preloaded = False
+    pend_arr = getattr(self, "_pend_i32_scratch", None)
+    if pend_arr is None or pend_arr.shape != (b_eff, 1):
+      pend_arr = np.empty((b_eff, 1), dtype=np.int32)
+      self._pend_i32_scratch = pend_arr
+    for r in range(b_eff):
+      pend_arr[r, 0] = padded_pends[r]
+    pend_need = b_eff * max(1, self.num_ple_heads) * self.ple_row_bytes
+    pend_buf = getattr(self, "_ple_pend_scratch", None)
+    if pend_buf is None or pend_buf.size < pend_need:
+      pend_buf = np.empty(pend_need, dtype=np.uint8)
+      self._ple_pend_scratch = pend_buf
+    pend_ok = False
+    ple_prev_arr = self._get_ple_prev_arr(padded_sids) if self.ple_storage is not None else None
+
+    def _on_draft_launched() -> None:
+      nonlocal pend_ok, meta_preloaded
+      if not gdn_prep:
+        gp_m, cb_i = self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
+        gdn_prep.append((gp_m, cb_i))
+        if v_runner is not None:
+          v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
+          meta_preloaded = True
+      if self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
+        pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
+
+    draft_kw: dict[str, Any] = (
+      {"max_tv": cur_tv, "on_gpu_launched": _on_draft_launched, "copy_outputs": False}
+      if is_native_draft else {}
+    )
     if any_sampled:
+      if is_native_draft:
+        draft_kw["top_ps"] = padded_top_ps
+        draft_kw["min_ps"] = padded_min_ps
+        draft_kw["top_ks"] = padded_top_ks
+        top_k_lim = int(v_runner.top_k_out) if v_runner is not None else (64 if self.use_cuda_graph else 0)
+        draft_kw["need_chances"] = any(
+          float(p_r.get("repetition_penalty", 1.0)) != 1.0
+          or float(p_r.get("presence_penalty", 0.0)) != 0.0
+          or not (1 <= int(p_r.get("top_k", 0)) <= top_k_lim)
+          for p_r in slot_params
+        )
       walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
         padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True, **draft_kw,
       )
     else:
       walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, **draft_kw)
-    cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+    if cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
+      cand_arr = walks
+    else:
+      cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
     if n_pad > 0:
       cand_arr[n_act:, :] = 0
     ts1 = time.perf_counter()
 
-    v_runner = None
     lg_eager: np.ndarray | None = None
-    gpmeta, cur_bank = self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
+    gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
     if self.use_cuda_graph:
-      v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(b_eff, t_v=cur_tv)
+      assert v_runner is not None and vpre_jit is not None and vpost_jit is not None
+      use_col0 = pend_buf if pend_ok else None
+      spec_cb = None
+      if (
+        self.ple_storage is not None
+        and self.ple_meta is not None
+        and ple_prev_arr is not None
+        and b_eff >= 2
+        and any_sampled
+        and cids_np is not None
+        and cprobs_np is not None
+      ):
+        spec_budget = (1024 if cur_tv >= 6 else 768) if b_eff >= 4 else 384
+        ple_st = self.ple_storage
+        ple_m = self.ple_meta
+
+        def _on_vpost_launched() -> None:
+          ple_st.submit_spec_prefetch(
+            cand_arr, cids_np, cprobs_np, ple_prev_arr,
+            ple_m["eos"], ple_m["multipliers"], ple_m["sizes"], ple_m["offsets"],
+            budget=spec_budget,
+          )
+
+        spec_cb = _on_vpost_launched
+
       topv, topi, v_taps_buf, v_timing = v_runner.step(
         vpre_jit, vpost_jit, padded_sids, cand_arr, padded_anchors, padded_prev_slots,
         lambda h_cand: self._lookup_ple_raw(h_cand.tolist(), slot_ids=padded_sids),
         gdn_prev_meta=gpmeta,
+        ple_lookup_into_fn=lambda h_cand, out_ple: self._lookup_ple_into(
+          h_cand, out_ple, slot_ids=padded_sids, col0_buf=use_col0, prev_arr=ple_prev_arr,
+        ),
+        copy_outputs=False,
+        meta_preloaded=meta_preloaded,
+        on_vpost_launched=spec_cb,
       )
+      if spec_cb is not None and self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
       ple_s = v_timing["ple_overlap_s"]
       vpost_s = v_timing["verify_post_s"]
       top_k_out = int(v_runner.top_k_out)
@@ -4383,7 +4862,7 @@ class Qwen4TinygradModel:
     v_depth = cur_tv - 1
 
     for r, sid in enumerate(slot_ids):
-      p = params_map.get(sid) or {}
+      p = slot_params[r]
       temperature = float(p.get("temperature", 0.0))
       top_p = float(p.get("top_p", 1.0))
       top_k = int(p.get("top_k", 0))
@@ -4415,47 +4894,56 @@ class Qwen4TinygradModel:
           cprobs_np[r] if use_q else None, temperature, top_p, top_k, min_p, rng,
         )
       else:
-        if v_logits_full is None:
-          v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
-          assert v_logits_full is not None
-        if rng is None:
-          rng = np.random.default_rng()
-        local_seen = set(seen_tokens) if seen_tokens is not None else None
-        n_acc = 0
-        emitted = []
-        rejected = False
-        for k in range(v_depth):
-          d_id = int(cand_arr[r, k + 1])
-          idx_k, probs_k = _filtered_distribution(
-            v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
-          )
-          accepted, tok_out = _leviathan_accept_or_resample(
-            idx_k, probs_k, d_id,
-            float(chances_np[r, k + 1]) if use_q else 0.0,
-            cids_np[r, k] if use_q else None,
-            cprobs_np[r, k] if use_q else None,
-            rng,
-          )
-          emitted.append(tok_out)
-          if accepted:
-            n_acc += 1
-            if local_seen is not None:
-              local_seen.add(tok_out)
-          else:
-            rejected = True
-            break
-        if not rejected:
-          bonus = sample_logits(
-            v_logits_full[r, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
-          )
-          emitted.append(bonus)
+        cert_res = _try_verify_dflash2_penalized_cert(
+          cand_arr[r, 1:], topv[r], topi[r],
+          cids_np[r] if use_q else None,
+          cprobs_np[r] if use_q else None,
+          temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
+        )
+        if cert_res is not None:
+          emitted, n_acc = cert_res
+        else:
+          if v_logits_full is None:
+            v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
+            assert v_logits_full is not None
+          if rng is None:
+            rng = np.random.default_rng()
+          local_seen = set(seen_tokens) if seen_tokens is not None else None
+          n_acc = 0
+          emitted = []
+          rejected = False
+          for k in range(v_depth):
+            d_id = int(cand_arr[r, k + 1])
+            idx_k, probs_k = _filtered_distribution(
+              v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+              repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
+            )
+            accepted, tok_out = _leviathan_accept_or_resample(
+              idx_k, probs_k, d_id,
+              float(chances_np[r, k + 1]) if use_q else 0.0,
+              cids_np[r, k] if use_q else None,
+              cprobs_np[r, k] if use_q else None,
+              rng,
+            )
+            emitted.append(tok_out)
+            if accepted:
+              n_acc += 1
+              if local_seen is not None:
+                local_seen.add(tok_out)
+            else:
+              rejected = True
+              break
+          if not rejected:
+            bonus = sample_logits(
+              v_logits_full[r, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+              repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
+            )
+            emitted.append(bonus)
 
       anchor = padded_anchors[r]
       n_keep = n_acc + 1
       padded_nkeeps[r] = n_keep
-      self.token_histories[sid].extend(int(cand_arr[r, j]) for j in range(n_keep))
+      self.token_histories[sid].extend(cand_arr[r, :n_keep].tolist())
       self.seq_positions[sid] = anchor + n_keep
       if sid == 0:
         self.seq_pos = self.seq_positions[0]

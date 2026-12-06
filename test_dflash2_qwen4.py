@@ -394,6 +394,42 @@ class TestDFlash2Qwen4(unittest.TestCase):
       self.assertIn(int(ws[d + 1]), set(int(x) for x in cis[d]))
       self.assertAlmostEqual(float(np.sum(cps[d])), 1.0, places=4)
 
+    # Verify keys_stride=7 draft-side top_p=0.80 nucleus alignment matches exact renormalized reference
+    top_p_bits = int(np.array([0.80], dtype=np.float32).view(np.int32)[0])
+    min_p_bits = int(np.array([0.0], dtype=np.float32).view(np.int32)[0])
+    keys_filt = Tensor(np.array([[12345, 67890, inv_t_bits, 10, top_p_bits, min_p_bits, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    wf_t, chf_t, cif_t, cpf_t = cuda_dflash2_top16_select(
+      Tensor(logits_np, device="CUDA").realize(), Tensor(g_np, device="CUDA").realize(), anc_t, pred_t, succ_t, keys_filt,
+      vocab_size=vocab, cap=30.0,
+    )
+    Tensor.realize(wf_t, chf_t, cif_t, cpf_t)
+    wf_np = wf_t.numpy()[0]
+    chf_np = chf_t.numpy()[0]
+    cif_np = cif_t.numpy()[0]
+    cpf_np = cpf_t.numpy()[0]
+    prev_f = 42
+    for d in range(7):
+      top_idx = cif_np[d]
+      pg = pred_f64[prev_f] * g_np[d].astype(np.float64)
+      sc_d = logits_np[d, top_idx].astype(np.float64) + succ_f64[top_idx] @ pg
+      scaled_d = 30.0 * np.tanh(sc_d / 30.0) * 1.25
+      scaled_d -= np.max(scaled_d)
+      pr_d = np.exp(scaled_d)
+      pr_d /= np.sum(pr_d)
+      ord_d = np.lexsort((top_idx, -scaled_d))
+      cs_d = np.cumsum(pr_d[ord_d])
+      cut_d = int(np.searchsorted(cs_d, 0.80)) + 1
+      keep_d = ord_d[: max(1, min(cut_d, 16))]
+      ref_q = np.zeros((16,), dtype=np.float64)
+      ref_q[keep_d] = pr_d[keep_d]
+      ref_q /= np.sum(ref_q)
+      np.testing.assert_allclose(cpf_np[d], ref_q, rtol=1e-4, atol=1e-4)
+      pos_w = np.flatnonzero(top_idx == int(wf_np[d + 1]))
+      self.assertEqual(pos_w.size, 1)
+      self.assertGreater(float(cpf_np[d, pos_w[0]]), 0.0)
+      self.assertAlmostEqual(float(chf_np[d + 1]), float(cpf_np[d, pos_w[0]]), places=5)
+      prev_f = int(wf_np[d + 1])
+
     # 7. cuda_write_tap_slice_bf16 (with and without pos_buf)
     taps = Tensor.zeros((1, 8, 5, 2048), dtype=dtypes.bfloat16, device="CUDA").realize()
     src_tap = (rng.standard_normal((1, 8, 2048)) * 0.5).astype(np.float32)
@@ -1267,6 +1303,62 @@ class TestDFlash2Qwen4(unittest.TestCase):
     acc_eq, tok_eq = _leviathan_accept_or_resample(idx_k, probs_k, 30, 0.15, idx_k, probs_k, rng)
     self.assertTrue(acc_eq)
     self.assertEqual(tok_eq, 30)
+
+  def test_05b_certified_penalty_topk_and_block_verify(self):
+    from model_qwen4 import (
+      _certify_penalized_topk,
+      _filtered_distribution,
+      _filtered_distribution_from_topk,
+      _try_verify_dflash2_penalized_cert,
+    )
+
+    rng = np.random.default_rng(202612058)
+    for trial in range(16):
+      logits = rng.normal(0.0, 2.0, size=(4096,)).astype(np.float32)
+      if trial % 2 == 1:
+        logits -= 3.0  # exercise negative-logit repetition_penalty multiplication
+      topi = np.argpartition(logits, -64)[-64:]
+      topi = topi[np.lexsort((topi, -logits[topi]))].astype(np.int32)
+      topv = logits[topi].astype(np.float32)
+      seen = set(topi[:32].tolist()) | set(rng.integers(0, 4096, size=40).tolist())
+
+      for rp, pp, k in ((1.15, 0.2, 20), (1.25, 0.0, 10), (1.0, 0.5, 16), (1.1, 0.1, 1)):
+        cert = _certify_penalized_topk(topv, topi, top_k=k, repetition_penalty=rp, presence_penalty=pp, seen_tokens=seen)
+        if cert is not None:
+          pv, pi = cert
+          idx_c, probs_c = _filtered_distribution_from_topk(pv, pi, temperature=0.7, top_p=0.95, top_k=k, min_p=0.05)
+          idx_r, probs_r = _filtered_distribution(
+            logits, temperature=0.7, top_p=0.95, top_k=k, min_p=0.05,
+            repetition_penalty=rp, presence_penalty=pp, seen_tokens=seen,
+          )
+          np.testing.assert_array_equal(idx_c, idx_r)
+          np.testing.assert_allclose(probs_c, probs_r, rtol=1e-12, atol=1e-12)
+
+    # Penalty > 0 dropping k-th score below floor must abstain (return None)
+    flat_topv = np.linspace(10.0, 1.0, 64, dtype=np.float32)
+    flat_topi = np.arange(64, dtype=np.int32)
+    self.assertIsNone(
+      _certify_penalized_topk(flat_topv, flat_topi, top_k=20, repetition_penalty=1.0, presence_penalty=10.0, seen_tokens=set(range(64))),
+    )
+    # Invalid penalty direction (<1.0 rep or <0.0 pres) must abstain
+    self.assertIsNone(
+      _certify_penalized_topk(flat_topv, flat_topi, top_k=20, repetition_penalty=0.9, presence_penalty=0.0, seen_tokens={0}),
+    )
+
+    # Joint block verification with penalties updates seen_tokens incrementally across draft positions
+    drafts = np.array([0, 1, 2], dtype=np.int32)
+    tv_b = np.tile(np.linspace(10.0, 1.0, 64, dtype=np.float32), (4, 1))
+    ti_b = np.tile(np.arange(64, dtype=np.int32), (4, 1))
+    res_b = _try_verify_dflash2_penalized_cert(
+      drafts, tv_b, ti_b, None, None, 0.6, 0.95, 20, 0.0, 1.15, 0.2, {5, 6}, 64, rng,
+    )
+    self.assertIsNotNone(res_b)
+    em_g, acc_g = _try_verify_dflash2_penalized_cert(
+      drafts, tv_b, ti_b, None, None, 0.0, 1.0, 0, 0.0, 1.0, 5.0, {0}, 64, None,
+    )
+    # Token 0 was penalized by 5.0 (10.0 -> 5.0 < token 1's 9.857), so greedy must pick token 1
+    self.assertEqual(acc_g, 0)
+    self.assertEqual(em_g, [1])
 
   def test_06_b4_acceleration_kernels_parity(self):
     rng = np.random.default_rng(202612056)

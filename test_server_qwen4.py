@@ -242,6 +242,34 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertEqual(st, 400)
       self.assertIn("error", err_resp)
 
+      # 4b. ignore_eos=True & top_k=1 greedy canonicalization (temperature>=0 -> 0.0)
+      ie_cancel = threading.Event()
+      ie_req = engine.submit(
+        [11, 22, 33, 44, 55], max_tokens=6, temperature=0.6, top_p=0.95, top_k=1, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=7,
+        cancel_ev=ie_cancel, req_id="ie-greedy-check", expect_think=False, ignore_eos=True,
+      )
+      self.assertEqual(ie_req.temperature, 0.0)
+      self.assertEqual(ie_req.stop_ids, set())
+      ie_toks = []
+      for _ in range(32):
+        et, ev = ie_req.out_q.get(timeout=10.0)
+        if et == "token":
+          ie_toks.append(ev)
+        elif et == "done":
+          break
+      st_ie, cmpl_ie = _http_json(port, "POST", "/v1/completions", {
+        "model": "qwen4-synth-test",
+        "prompt": [11, 22, 33, 44, 55],
+        "max_tokens": 6,
+        "temperature": 0.6,
+        "top_k": 1,
+        "ignore_eos": True,
+      })
+      self.assertEqual(st_ie, 200)
+      self.assertEqual(cmpl_ie["usage"]["completion_tokens"], 6)
+      self.assertEqual(cmpl_ie["choices"][0]["text"], cmpl["choices"][0]["text"])
+
       # 5. Concurrent 4-request HTTP batch -> exact parity against single-request reference!
       prompts = ["hello", "world test", "alpha beta gamma", "12345 67890"]
       single_refs = {}

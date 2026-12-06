@@ -26,6 +26,9 @@
 | **カーネル & Sanitizer 監査** | `sm_121a` | **0B/0B スピル（`141` + `26` + `6`）** | `141/141` `test_m0_qwen4.py` + `26/26` Batched DFlash2 + `6/6` NVFP4 KV / Device-Accept カーネルが `0B/0B` スピル；`compute-sanitizer`（`memcheck` / `racecheck` / `synccheck`）：エラー 0、ハザード 0 |
 | **Needlefish `public87`（`high-x3`, 261 ドロー）** | 256K（`B=4` MTP `K=2`） | **92.86% バランス / 0.00% FP** | リコール `86.89%`（`T1 95.24% / T2 88.89% / T3 79.63%`）、平均 `121.6s`、計 `2h14m55s`、`1,385/1,385` リクエスト |
 | **Needlefish `public87`（`high-x3`, 261 ドロー）** | 256K（`B=4` DFlash2 v5） | **92.90% バランス / 0.00% FP** | リコール `85.79%`（`T1 90.48% / T2 88.89% / T3 77.78%`）、平均 `100.3s` / 中央値 `73.7s`、**`1h49m26s`**（MTP 比 `-25m29s`）、`1,803/1,803` リクエスト（`37.69 tok/s`、`avg_acc=1.770`、`81.3%` プレフィックスヒット） |
+| **AIME 2025（`30/30` 全問、`B=4` DFlash2 `bf16+bf16x`）** | 256K（`fp16` KV） | **28/30 (93.33%) / 225.65 tok/s** | 誤答 `0`（`32K` 上限打ち切り `2`）、出力 `296,041` トークン、`avg_acc=2.96`、`PLE mincore=0` |
+| **MATH-500（層化 `100` 問、`B=4` `bf16+bf16x`）** | 256K（`fp16` KV） | **92% 厳格 (99% 等価) / 220.93 tok/s** | 誤答 `0`（`16K` 上限打ち切り `1`）、出力 `103,758` トークン、`avg_acc=3.081`、`PLE mincore=0` |
+| **公開 `sparkDash` / `ab_bench` / `sxuff` スイート** | 256K（`fp16` KV） | **196.2 / 164.1 / 92.2 tok/s** | `MXFP8+nvfp4`；整合 `BF16+bf16x`：`172.3` / `145.7` / `89.6 tok/s`、`5/5` QA、ビット一致 greedy `sha256`；詳細は [docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy](docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy) |
 
 詳細な内訳、ルーフライン表、パリティゲート、およびスイープ実測値は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) に記載しています。
 
@@ -194,7 +197,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 15,987 | `sm_121a` CUDA/PTX カーネル：MXFP8/NVFP4 GEMM/GEMV、MoE、GDN、QSA（FP16 & NVFP4 KV）、Top-K、DFlash2 + デバイス検証 |
 | [model_qwen4.py](model_qwen4.py) | 5,864 | 40 層 `Qwen4TinygradModel`、重みローダー、Prefill/Decode/MTP/DFlash2 ランナー、`PrefixCheckpointCache` |
 | [ple_nvme.py](ple_nvme.py) | 2,974 | NVMe `O_DIRECT` + `io_uring` ソート済みバッチリーダー + S3-FIFO ホットキャッシュ（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,111 | OpenAI 互換 HTTP/SSE サーバー、チャンク化 Prefill インターリーブ、Radix/SSD プレフィックスキャッシュ、`--kv-format` |
+| [server_qwen4.py](server_qwen4.py) | 2,117 | OpenAI 互換 HTTP/SSE サーバー、チャンク化 Prefill インターリーブ、Radix/SSD プレフィックスキャッシュ、`--kv-format` |
 | [cuda_runtime.py](cuda_runtime.py) | 1,815 | CUDA コンパイル（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` キャプチャ/ストリップ & デバイス検証ランナー |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 1,724 | ロスレス 12-bit `bf16x` パッカー + Blackwell BF16 Tensor Core GEMM & HC カーネル |
 | [prefix_radix.py](prefix_radix.py) | 1,265 | 256-token 重複排除 Radix プレフィックスキャッシュ + 任意 CRC32 `O_DIRECT` NVMe SSD 階層 |
@@ -210,7 +213,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [safetensors_io.py](safetensors_io.py) | 221 | 最小限・依存ゼロの safetensors リーダー & ライター |
 | [serve.sh](serve.sh) | 184 | プロセスグループ管理型サーバー起動スクリプト（`run` / `start` / `stop` / `status`） |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face チェックポイントマニフェスト & 認証付き HTTP Range シャードクライアント |
-| `test_*.py`（8 スイート、`test_hibana_ideas_qwen4.py` を含む） | 6,904 | 単体テスト、`sm_121a` ゼロスピル監査、`compute-sanitizer` 検証、合成 4L & 実 40L パリティゲート |
+| `test_*.py`（8 スイート、`test_hibana_ideas_qwen4.py` を含む） | 6,932 | 単体テスト、`sm_121a` ゼロスピル監査、`compute-sanitizer` 検証、合成 4L & 実 40L パリティゲート |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | モデルアーキテクチャ詳細、カーネルスイート対応表、`bf16x`、PLE `io_uring`、2 フェーズ GDN、DFlash2 & サーバー内部設計 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 ルーフライン計測、Prefill / MTP / DFlash2 / 256K / 1M / バッチベンチマーク、パリティゲート & Needlefish 評価 |
 

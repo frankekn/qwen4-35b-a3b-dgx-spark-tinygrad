@@ -26,6 +26,9 @@ All measurements run on a single NVIDIA DGX Spark (`sm_121a`, practical DRAM cei
 | **Kernel & Sanitizer Audit** | `sm_121a` | **0B/0B spills (`141` + `26` + `6`)** | `141/141` `test_m0_qwen4.py` + `26/26` Batched DFlash2 + `6/6` NVFP4 KV / Device-Accept kernels at `0B/0B` spills; `compute-sanitizer` (`memcheck` / `racecheck` / `synccheck`): 0 errors, 0 hazards |
 | **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` MTP `K=2`) | **92.86% Balanced / 0.00% FP** | Recall `86.89%` (`T1 95.24% / T2 88.89% / T3 79.63%`), `121.6s` mean, `2h14m55s`, `1,385/1,385` reqs |
 | **Needlefish `public87` (`high-x3`, 261 draws)** | 256K (`B=4` DFlash2 v5) | **92.90% Balanced / 0.00% FP** | Recall `85.79%` (`T1 90.48% / T2 88.89% / T3 77.78%`), `100.3s` mean / `73.7s` median, **`1h49m26s`** (`-25m29s` vs MTP), `1,803/1,803` reqs (`37.69 tok/s`, `avg_acc=1.770`, `81.3%` prefix hit) |
+| **AIME 2025 (`30/30`, `B=4` DFlash2 `bf16+bf16x`)** | 256K (`fp16` KV) | **28/30 (93.33%) / 225.65 tok/s** | `0` wrong finished (`2` truncations @ `32K`), `296,041` comp toks, `avg_acc=2.96`, `PLE mincore=0` |
+| **MATH-500 (`100` stratified, `B=4` `bf16+bf16x`)** | 256K (`fp16` KV) | **92% strict (99% equiv) / 220.93 tok/s** | `0` wrong finished (`1` truncation @ `16K`), `103,758` comp toks, `avg_acc=3.081`, `PLE mincore=0` |
+| **Public `sparkDash` / `ab_bench` / `sxuff` Suites** | 256K (`fp16` KV) | **196.2 / 164.1 / 92.2 tok/s** | `MXFP8+nvfp4` drafter; matched `BF16+bf16x`: `172.3` / `145.7` / `89.6 tok/s`, `5/5` QA, bit-identical greedy `sha256`; see [docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy](docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy) |
 
 Full breakdowns, roofline tables, parity gates, and sweep measurements are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -194,7 +197,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 15,987 | `sm_121a` CUDA/PTX kernels: MXFP8/NVFP4 GEMM/GEMV, MoE, GDN, QSA (FP16 & NVFP4 KV), Top-K, DFlash2 + Device Accept |
 | [model_qwen4.py](model_qwen4.py) | 5,864 | 40L `Qwen4TinygradModel`, weight loader, prefill/decode/MTP/DFlash2 runners, `PrefixCheckpointCache` |
 | [ple_nvme.py](ple_nvme.py) | 2,974 | NVMe `O_DIRECT` + `io_uring` sorted batch reader + S3-FIFO hot cache (`mincore=0`) |
-| [server_qwen4.py](server_qwen4.py) | 2,111 | OpenAI-compatible HTTP/SSE server, chunked prefill interleaving, Radix/SSD prefix cache, `--kv-format` |
+| [server_qwen4.py](server_qwen4.py) | 2,117 | OpenAI-compatible HTTP/SSE server, chunked prefill interleaving, Radix/SSD prefix cache, `--kv-format` |
 | [cuda_runtime.py](cuda_runtime.py) | 1,815 | CUDA compilation (`sm_121a` / `QWEN4_NVCC_ARCH`), `cuGraphLaunch` capture/strip + device-accept runners |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 1,724 | Lossless 12-bit `bf16x` packer + Blackwell BF16 Tensor Core GEMM & HC kernels |
 | [prefix_radix.py](prefix_radix.py) | 1,265 | 256-token deduplicated Radix prefix cache + optional CRC32 `O_DIRECT` NVMe SSD tier |
@@ -210,7 +213,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [safetensors_io.py](safetensors_io.py) | 221 | Minimal zero-dependency safetensors reader & writer |
 | [serve.sh](serve.sh) | 184 | Process-group-managed server launcher (`run` / `start` / `stop` / `status`) |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face checkpoint manifest & authenticated HTTP Range shard client |
-| `test_*.py` (8 suites, incl. `test_hibana_ideas_qwen4.py`) | 6,904 | Unit tests, `sm_121a` 0-spill audits, `compute-sanitizer` checks, synthetic 4L & real 40L parity gates |
+| `test_*.py` (8 suites, incl. `test_hibana_ideas_qwen4.py`) | 6,932 | Unit tests, `sm_121a` 0-spill audits, `compute-sanitizer` checks, synthetic 4L & real 40L parity gates |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | Full model architecture, kernel suite map, `bf16x`, PLE `io_uring`, 2-phase GDN, DFlash2 & server internals |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline profiles, prefill/MTP/DFlash2/256K/1M/batch benchmarks, parity gates, Needlefish eval |
 

@@ -26,6 +26,9 @@
 | **Kernel 與 Sanitizer 審計** | `sm_121a` | **0B/0B 溢出（`141` + `26` + `6`）** | `141/141` `test_m0_qwen4.py` + `26/26` Batched DFlash2 + `6/6` NVFP4 KV / Device-Accept kernels 均 `0B/0B` 溢出；`compute-sanitizer`（`memcheck` / `racecheck` / `synccheck`）：0 錯誤、0 競爭風險 |
 | **Needlefish `public87`（`high-x3`, 261 次評測）** | 256K（`B=4` MTP `K=2`） | **92.86% 平衡分數 / 0.00% 誤報** | 召回率 `86.89%`（`T1 95.24% / T2 88.89% / T3 79.63%`），平均 `121.6s`，總耗時 `2h14m55s`，`1,385/1,385` 請求 |
 | **Needlefish `public87`（`high-x3`, 261 次評測）** | 256K（`B=4` DFlash2 v5） | **92.90% 平衡分數 / 0.00% 誤報** | 召回率 `85.79%`（`T1 90.48% / T2 88.89% / T3 77.78%`），平均 `100.3s` / 中位數 `73.7s`，**`1h49m26s`**（較 MTP 快 `25m29s`），`1,803/1,803` 請求（`37.69 tok/s`、`avg_acc=1.770`、`81.3%` 前綴命中） |
+| **AIME 2025（`30/30` 全量，`B=4` DFlash2 `bf16+bf16x`）** | 256K（`fp16` KV） | **28/30 (93.33%) / 225.65 tok/s** | `0` 題錯誤（`2` 題於 `32K` 截斷），`296,041` 輸出 token，`avg_acc=2.96`，`PLE mincore=0` |
+| **MATH-500（分層 `100` 題，`B=4` `bf16+bf16x`）** | 256K（`fp16` KV） | **92% 嚴格 (99% 等價) / 220.93 tok/s** | `0` 題錯誤（`1` 題於 `16K` 截斷），`103,758` 輸出 token，`avg_acc=3.081`，`PLE mincore=0` |
+| **公開 `sparkDash` / `ab_bench` / `sxuff` 題庫** | 256K（`fp16` KV） | **196.2 / 164.1 / 92.2 tok/s** | `MXFP8+nvfp4`；對齊 `BF16+bf16x`：`172.3` / `145.7` / `89.6 tok/s`，`5/5` QA，位元級一致 greedy `sha256`；詳見 [docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy](docs/BENCHMARKS.md#8-public-third-party-benchmarks--standard-math-accuracy) |
 
 完整拆解、屋頂線（Roofline）表格、等價性關卡與掃描實測詳見 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
@@ -194,7 +197,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 15,987 | `sm_121a` CUDA/PTX kernels：MXFP8/NVFP4 GEMM/GEMV、MoE、GDN、QSA（FP16 與 NVFP4 KV）、Top-K、DFlash2 + 裝置端驗證 |
 | [model_qwen4.py](model_qwen4.py) | 5,864 | 40 層 `Qwen4TinygradModel`、權重載入器、Prefill/Decode/MTP/DFlash2 執行器、`PrefixCheckpointCache` |
 | [ple_nvme.py](ple_nvme.py) | 2,974 | NVMe `O_DIRECT` + `io_uring` 排序批次讀取器 + S3-FIFO 熱快取（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,111 | OpenAI 相容 HTTP/SSE 伺服器、分塊 Prefill 穿插排程、Radix/SSD 前綴快取、`--kv-format` |
+| [server_qwen4.py](server_qwen4.py) | 2,117 | OpenAI 相容 HTTP/SSE 伺服器、分塊 Prefill 穿插排程、Radix/SSD 前綴快取、`--kv-format` |
 | [cuda_runtime.py](cuda_runtime.py) | 1,815 | CUDA 編譯（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` 擷取/剝離與裝置端驗證執行器 |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 1,724 | 無損 12-bit `bf16x` 封裝器 + Blackwell BF16 Tensor Core GEMM 與 HC kernels |
 | [prefix_radix.py](prefix_radix.py) | 1,265 | 256-token 去重 Radix 前綴快取 + 選用 CRC32 `O_DIRECT` NVMe SSD 分層 |
@@ -210,7 +213,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [safetensors_io.py](safetensors_io.py) | 221 | 極簡零相依 safetensors 讀寫模組 |
 | [serve.sh](serve.sh) | 184 | 行程組管理的伺服器啟動腳本（`run` / `start` / `stop` / `status`） |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face 檢查點清單與認證 HTTP Range 分片用戶端 |
-| `test_*.py`（8 套測試，含 `test_hibana_ideas_qwen4.py`） | 6,904 | 單元測試、`sm_121a` 零溢出審計、`compute-sanitizer` 檢查、合成 4L 與真實 40L 等價關卡 |
+| `test_*.py`（8 套測試，含 `test_hibana_ideas_qwen4.py`） | 6,932 | 單元測試、`sm_121a` 零溢出審計、`compute-sanitizer` 檢查、合成 4L 與真實 40L 等價關卡 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | 完整模型架構、kernel 套件對照表、`bf16x`、PLE `io_uring`、雙階段 GDN、DFlash2 與伺服器內部實作 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline 分析、Prefill / MTP / DFlash2 / 256K / 1M / 批次基準測試、等價關卡與 Needlefish 評測 |
 

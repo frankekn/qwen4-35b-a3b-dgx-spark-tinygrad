@@ -211,3 +211,59 @@ Evaluated end-to-end against the OpenAI HTTP server (`server_qwen4.py`, 4-way co
 | **Batched DFlash2 (`--dflash2`, v5 zero-loss)** (`public87`, 261 draws) | **`85.79%`** (`T1 90.48% / T2 88.89% / T3 77.78%`) | **`0.00%`** (`0/72`) | **`92.90%`** (`CI 89.4%–96.4%`) | **`100.3s` / `73.7s`** | **`1h49m26s`** uninterrupted (`-25m29s` / `1.23x` vs MTP `K=2`); `1,803/1,803` reqs (`37.69 tok/s` weighted decode, `+11.8%` vs v4), `81.3%` prefix cache hit (`15.07M / 18.54M` prompt toks, `1,261` hits), `862.4K` completion toks, `dflash2_avg_accepted = 1.770` (`tv4 228,275 / tv6 69,781 / tv8 14,028`), `length_truncations = 0`, `PLE mincore = 0`, `MemAvail = 51.78 GiB` |
 
 > Extended 93-task reference sweep (`93 x 3 = 279` draws, different prompt hash, Batched MTP `K=2`): Recall `86.77%` (`95.24% / 90.35% / 75.93%`), FP `0.00%` (`0/84`), Balanced `93.39%`, Mean/Median `160.7s / 107.8s`, Wall `3h07m04s` (`1,824/1,824` reqs, `66.1%` prefix cache hit, `length_truncations = 0`, `PLE mincore = 0`).
+
+---
+
+## 8. Public Third-Party Benchmarks & Standard Math Accuracy
+
+All evaluations below were measured on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** using `server_qwen4.py` (`max_context=262144`, `max_batch=4`, `ple_cache_mb=2048`, lossless **`--kv-format fp16`** QSA KV, lossless `bf16x` LM head + HC, MXFP8 NVMe PLE at **`PLE mincore_pages = 0`**).
+
+Two DFlash2 drafter precision profiles were tested against the same packed target model (`$QWEN4_MODEL_DIR`):
+- **Matched high-precision drafter (`--dflash2-fmt bf16 --draft-lm-head bf16x`)**: full BF16 5-layer DFlash2 body + 12-bit lossless `bf16x` draft LM head.
+- **Default fast drafter (`--dflash2-fmt mxfp8 --draft-lm-head nvfp4`)**: MXFP8 5-layer DFlash2 body + NVFP4 draft LM head (identical target logits and lossless verification).
+
+### 8A. Standard Math Accuracy & Sustained 4-Way Throughput
+
+Measured under official Qwen4 reasoning defaults (`reasoning_effort=high`, `temperature=1.0`, `top_p=0.95`, `top_k=20`, `B=4` concurrent HTTP requests) using the matched **`BF16 + bf16x`** drafter:
+
+| Benchmark | Problems | Score | Truncations (`length`) | Aggregate Output | Mean Stream Decode | `dflash2_avg_accepted` | Wall Time |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **AIME 2025** (`MathArena/aime_2025`, full) | `30 / 30` | **`28 / 30` (`93.33%`)** strict `\boxed{}` | `2` (at `32,768` limit; `0` wrong finished) | **`225.65 tok/s`** (`296,041` toks) | `66.69 tok/s` | `2.96` (`+72,271` steps) | `1312.0 s` |
+| **MATH-500** (stratified Lv1–5 × 20, `seed=42`) | `100 / 500` | **`92 / 100` (`92.0%`)** strict / **`99 / 100` (`99.0%`)** math-equiv* | `1` (at `16,384` limit; `0` wrong finished) | **`220.93 tok/s`** (`103,758` toks) | `76.84 tok/s` | `3.081` (`+23,113` steps) | `469.6 s` |
+| **5-Problem QA Gate** (`top_k=1`) | `5 / 5` | **`5 / 5` (`100%`)** (`18`, `2`, `165`, `48`, `8`) | `0` | — | **`123.7–165.3`** (`bf16`) / **`130.0–175.0 tok/s`** (`nvfp4`) | — | — |
+
+*\*Audit of all 8 strict MATH-500 misses: 6 formatting/ordering variations match identically (`137 1/2 miles`, `2.87%` extra note, `11+11*sqrt(5)`, `-2, 1`, `3+-2*sqrt(2)`, `\begin{pmatrix}` spacing), 1 includes `(remainder -2)` inside `\boxed{}` after the exact quotient `x^5-x^4+x^3-x^2+x-1`, and 1 reached the `16,384`-token limit (`test/geometry/826.json`).*
+
+### 8B. Unmodified `sparkDash` (`DecodeBench.js`, `c=1,2,4`, `maxTokens=500`, `enable_thinking=true`, `ignore_eos=true`, `fp16` KV)
+
+| TinyGrad Profile | `c=1` Mean / Agg | `c=2` Per-Stream / Agg | `c=4` Mean / Median / Agg | `PLE mincore` |
+|---|---:|---:|---:|---:|
+| **`BF16` DFlash2 + `bf16x` Head** (`fp16` KV) | **`114.58 tok/s`** | `67.29` / **`123.67 tok/s`** | `48.93` / `50.17` / **`172.32 tok/s`** | `0` |
+| **`MXFP8` DFlash2 + `nvfp4` Head** (`fp16` KV) | `95.22 tok/s` | `62.02` / `120.34 tok/s` | **`55.11` / `55.07` / `196.19 tok/s`** | `0` |
+
+### 8C. Unmodified `tonyd2wild/ab_bench.py` (`512` tok, `thinking=off`, `dropped_caches=true`) & Published Single-Spark References
+
+| Engine / Profile | Target & KV Precision | Drafter | `presence_penalty` | `B=1` Decode | `B=4` Agg Decode | `9K` Cold TTFT |
+|---|---|---|---|---:|---:|---:|
+| **SGLang NVFP4 + DFlash2** *(published reference)* | RadixArk NVFP4 + BF16 KV | BF16 DFlash2 | `1.5` | `49.1 tok/s` | `115.6 tok/s` | `2.15 s` |
+| **vLLM NVFP4 + MTP=1** *(published reference)* | RadixArk NVFP4 + FP8 KV | MTP-1 | `1.5` | `48.1 tok/s` | `140.9 tok/s` | `1.79 s` |
+| **TinyGrad `BF16+bf16x` (matched drafter)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `1.5` | **`60.17 tok/s`** | **`131.05 tok/s`** | `5.20 s` |
+| **TinyGrad `MXFP8+nvfp4` (default fast)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `1.5` | **`65.14 tok/s`** | **`142.57 tok/s`** | `5.21 s` |
+| **TinyGrad `BF16+bf16x` (matched drafter)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `none` | **`63.75 tok/s`** | **`145.67 tok/s`** | `5.20 s` |
+| **TinyGrad `MXFP8+nvfp4` (default fast)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `none` | **`65.96 tok/s`** | **`164.13 tok/s`** | `5.05 s` |
+| **TensorFold Lossless** *(published reference)* | RadixArk NVFP4 | BF16 DFlash2 | `none` (400 if set) | `59.7 tok/s` | `146.6 tok/s` | — |
+| **TensorFold `fast` / `fast-plus`** *(published reference)* | MXFP8 dense / head | BF16 DFlash2 | `none` (400 if set) | `71.6 / 78.2 tok/s` | `151.2 / 166.4 tok/s` | — |
+
+*Precision & capability differences: this engine self-packs from official `Qwen/Qwen4-35B-A3B` BF16 weights (`NVFP4` experts, `MXFP8` dense/PLE with `PLE mincore_pages = 0`, lossless 12-bit `bf16x` LM head + HC, and `FP16` QSA KV) and supports `presence_penalty` (`1.5`). Published SGLang/vLLM/TensorFold rows run RadixArk NVFP4 weights (where SGLang uses BF16 KV and TensorFold `fast-plus` quantizes LM head/HC to MXFP8). This engine currently supports text-only inputs and leaves `~5.0–5.2 s` cold `9K` prefill latency headroom vs `1.79–2.15 s` on vLLM/SGLang.*
+
+### 8D. Verbatim `sxuff` 4-Prompt Greedy Decode (`top_k=1`, `max_tokens=400`, 3-run median)
+
+Both TinyGrad profiles produced **bit-identical greedy `sha256` output hashes across all 3 runs and both drafter precisions** (`066aa66a5e`, `f6ee55fece`, `b3bff5aabc`, `79ce4ee279`), confirming zero-loss target verification:
+
+| Engine / Profile | `code` | `math` | `prose` | `structured` | 4-Prompt Mean |
+|---|---:|---:|---:|---:|---:|
+| **HyperFlare Stock `dflash2`** *(published reference)* | `55.00` | `79.99` | `48.61` | `59.07` | `60.67 tok/s` |
+| **HyperFlare `v1` Opt** *(published reference)* | `69.58` | `97.51` | `59.28` | `69.64` | `74.00 tok/s` |
+| **TinyGrad `BF16+bf16x`** (`fp16` KV, `mincore=0`) | **`71.70`** | **`120.79`** | **`67.93`** | **`98.09`** | **`89.63 tok/s`** |
+| **TinyGrad `MXFP8+nvfp4`** (`fp16` KV, `mincore=0`) | **`74.52`** | **`123.47`** | **`65.93`** | **`105.05`** | **`92.24 tok/s`** |
+| **HyperFlare `v2` Opt** *(published reference; NVFP4 PLE + FP8 KV)* | `83.80` | `132.97` | `75.08` | `106.55` | `99.64 tok/s` |

@@ -658,6 +658,7 @@ class Qwen4ServerEngine:
     cancel_ev: threading.Event,
     req_id: str,
     expect_think: bool = False,
+    ignore_eos: bool = False,
   ) -> _GenRequest:
     if not prompt_ids:
       raise ValueError("Prompt must contain at least 1 token")
@@ -671,19 +672,20 @@ class Qwen4ServerEngine:
       raise ValueError(f"temperature must be >= 0, got {temperature}")
     if not (0.0 < top_p <= 1.0):
       raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    eff_temp = 0.0 if int(top_k) == 1 else float(temperature)
     rng = np.random.default_rng(int(seed) if seed is not None else None)
     req = _GenRequest(
       req_id=req_id,
       prompt_ids=list(prompt_ids),
       max_tokens=int(max_tokens),
-      temperature=float(temperature),
+      temperature=eff_temp,
       top_p=float(top_p),
       top_k=int(top_k),
       min_p=float(min_p),
       repetition_penalty=float(repetition_penalty),
       presence_penalty=float(presence_penalty),
       rng=rng,
-      stop_ids={self.tok.eos_id, self.tok.eot_id},
+      stop_ids=set() if ignore_eos else {self.tok.eos_id, self.tok.eot_id},
       cancel_ev=cancel_ev,
       expect_think=bool(expect_think),
       in_thinking=bool(expect_think),
@@ -1594,6 +1596,9 @@ def _make_handler(engine: Qwen4ServerEngine):
       temperature = float(engine.default_temperature if body.get("temperature") is None else body["temperature"])
       top_p = float(engine.default_top_p if body.get("top_p") is None else body["top_p"])
       top_k = int(engine.default_top_k if body.get("top_k") is None else body["top_k"])
+      if temperature >= 0.0 and top_k == 1:
+        temperature = 0.0
+      ignore_eos = bool(body.get("ignore_eos", False))
       min_p = float(0.0 if body.get("min_p") is None else body["min_p"])
       repetition_penalty = float(1.0 if body.get("repetition_penalty") is None else body["repetition_penalty"])
       presence_penalty = float(0.0 if body.get("presence_penalty") is None else body["presence_penalty"])
@@ -1659,6 +1664,7 @@ def _make_handler(engine: Qwen4ServerEngine):
           cancel_ev=cancel_ev,
           req_id=req_id,
           expect_think=expect_think,
+          ignore_eos=ignore_eos,
         )
       except ValueError as e:
         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})

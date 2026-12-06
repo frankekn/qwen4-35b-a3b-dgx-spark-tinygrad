@@ -17,6 +17,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,7 @@ import time
 import numpy as np
 from tinygrad import Device, Tensor
 
-from checkpoint import QWEN4_35B_A3B, fetch_json, read_file_bytes
+from checkpoint import QWEN4_35B_A3B, Shard, fetch_json, read_file_bytes, read_range
 from ple_nvme import ALIGN_BYTES, PLE_ROW_BYTES_BY_FMT, PLE_ROW_DIM
 from quant_sm121 import (
   dequant_mxfp8,
@@ -36,6 +37,7 @@ from quant_sm121 import (
   quantize_nvfp4_cuda,
 )
 from safetensors_io import (
+  DTYPE_BYTES,
   SafetensorsReader,
   bf16_bytes_to_f32,
   drop_file_cache,
@@ -50,6 +52,11 @@ META_FILES = (
   "tiktoken.model",
   "tokenizer_config.json",
   "encoding_qwen4.py",
+)
+VISION_META_FILES = (
+  "config.json",
+  "preprocessor_config.json",
+  "processor_config.json",
 )
 
 MXFP8_SUFFIXES = (
@@ -274,6 +281,122 @@ def _pack_dense_mxfp8(
   out_tensors[stem + ".weight_scale"] = np_array_to_st_dtype_and_bytes(s8_np)
 
 
+def _read_range_retry(
+  rel_path: str,
+  start: int,
+  size: int,
+  *,
+  max_attempts: int = 5,
+) -> bytes:
+  last_err: Exception | None = None
+  for attempt in range(max_attempts):
+    try:
+      return read_range(rel_path, start, size, checkpoint=QWEN4_35B_A3B)
+    except Exception as e:
+      last_err = e
+      if attempt + 1 < max_attempts:
+        time.sleep(min(8.0, float(1 << attempt)))
+  assert last_err is not None
+  raise last_err
+
+
+def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, object]:
+  """Stream-pack only `model.visual.*` tensors via HTTP Range into `<out_dir>/visual.safetensors`."""
+  t0 = time.perf_counter()
+  out_dir.mkdir(parents=True, exist_ok=True)
+  for fn in VISION_META_FILES:
+    dst = out_dir / fn
+    if not dst.is_file():
+      dst.write_bytes(read_file_bytes(fn, checkpoint=QWEN4_35B_A3B))
+      print(f"[vision-meta] downloaded {fn} ({dst.stat().st_size:,} B)", flush=True)
+
+  src_idx_path = (raw_dir / "source_index.json") if raw_dir is not None else None
+  if src_idx_path is not None and src_idx_path.is_file():
+    src_idx_data = json.loads(src_idx_path.read_text(encoding="utf-8"))
+  else:
+    src_idx_data = fetch_json("model.safetensors.index.json", checkpoint=QWEN4_35B_A3B)
+
+  weight_map: dict[str, str] = src_idx_data.get("weight_map", {})
+  vis_by_shard: dict[str, list[str]] = {}
+  for tname, sh_name in weight_map.items():
+    if tname.startswith("model.visual."):
+      vis_by_shard.setdefault(sh_name, []).append(tname)
+  if not vis_by_shard:
+    raise RuntimeError("No model.visual.* tensors found in checkpoint index")
+
+  vis_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+  max_chunk_bytes = 64 * 1024 * 1024
+  total_raw_bytes = 0
+  range_requests = 0
+
+  for sh_name in sorted(vis_by_shard.keys()):
+    sh = Shard(sh_name, checkpoint=QWEN4_35B_A3B)
+    spans: list[tuple[int, int, str, str, list[int]]] = []
+    for tname in vis_by_shard[sh_name]:
+      meta = sh.tensor_meta(tname)
+      s_off, e_off = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+      dt = str(meta["dtype"])
+      shape = [int(x) for x in meta["shape"]]
+      expected_len = math.prod(shape) * DTYPE_BYTES[dt]
+      if e_off - s_off != expected_len:
+        raise ValueError(f"{tname} byte size mismatch: {e_off - s_off} != {expected_len}")
+      spans.append((s_off, e_off, tname, dt, shape))
+    spans.sort(key=lambda it: it[0])
+
+    # Coalesce contiguous tensor ranges into <= 64 MiB HTTP Range spans.
+    groups: list[tuple[int, int, list[tuple[int, int, str, str, list[int]]]]] = []
+    for item in spans:
+      s_off, e_off, _, _, _ = item
+      if (
+        groups
+        and s_off == groups[-1][1]
+        and (e_off - groups[-1][0]) <= max_chunk_bytes
+      ):
+        g_start, _, g_items = groups[-1]
+        g_items.append(item)
+        groups[-1] = (g_start, e_off, g_items)
+      else:
+        groups.append((s_off, e_off, [item]))
+
+    shard_bytes = 0
+    for g_start, g_end, g_items in groups:
+      buf = _read_range_retry(sh_name, sh.data_start + g_start, g_end - g_start)
+      range_requests += 1
+      shard_bytes += len(buf)
+      for s_off, e_off, tname, dt, shape in g_items:
+        vis_tensors[tname] = (dt, shape, buf[s_off - g_start:e_off - g_start])
+    total_raw_bytes += shard_bytes
+    print(
+      f"  [vision-dl] {sh_name}: {len(spans)} tensors, {shard_bytes / 1024**2:.2f} MiB "
+      f"({len(groups)} Range reqs)",
+      flush=True,
+    )
+
+  out_path = out_dir / "visual.safetensors"
+  written_bytes = write_safetensors(
+    out_path,
+    vis_tensors,
+    metadata={"format": "qwen4_35b_a3b_vision_v1", "source_model": QWEN4_35B_A3B.model},
+  )
+  del vis_tensors
+  gc.collect()
+
+  report = {
+    "source_model": QWEN4_35B_A3B.model,
+    "out_path": str(out_path),
+    "visual_tensors": sum(len(v) for v in vis_by_shard.values()),
+    "shards": sorted(vis_by_shard.keys()),
+    "range_requests": range_requests,
+    "raw_bytes": total_raw_bytes,
+    "file_bytes": written_bytes,
+    "file_mib": round(written_bytes / 1024**2, 2),
+    "elapsed_s": round(time.perf_counter() - t0, 2),
+  }
+  print("\n=== PACK VISION COMPLETE ===", flush=True)
+  print(json.dumps(report, indent=2), flush=True)
+  return report
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--out-dir", type=Path, default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")))
@@ -281,10 +404,14 @@ def main() -> None:
   ap.add_argument("--ple-fmt", choices=("mxfp8", "bf16"), default="mxfp8")
   ap.add_argument("--keep-raw", action="store_true", default=False, help="Keep raw BF16 shards instead of deleting after packing")
   ap.add_argument("--include-vision", action="store_true", default=False)
+  ap.add_argument("--pack-vision", action="store_true", default=False, help="Stream-pack ONLY model.visual.* tensors via HTTP Range into <out-dir>/visual.safetensors")
   args = ap.parse_args()
 
   out_dir: Path = args.out_dir
   raw_dir: Path = args.raw_dir
+  if args.pack_vision:
+    pack_vision_only(out_dir, raw_dir=raw_dir)
+    return
   out_dir.mkdir(parents=True, exist_ok=True)
   raw_dir.mkdir(parents=True, exist_ok=True)
   stream_delete_raw = not args.keep_raw

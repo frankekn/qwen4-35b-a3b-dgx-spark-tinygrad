@@ -57,6 +57,21 @@ Measured directly inside the captured 40-layer CUDA Graph on GB10 (`273 GB/s` th
 | Hyper-Connections (`down_inj 19.8 + up_mix 26.5 + inj_norm_bf16 31.4`) | `80x` | `77.7 ms` | `19.5%` |
 | Qwen Sparse Attention (`MXFP8` + GQA TC + Indexer) | `10x` | `31.4 ms` | `7.9%` |
 
+### C. `v0.2.0` Prefill Optimization (`1.52x–1.59x` Speedup, `chunk=1024`, Pure TinyGrad + `sm_121a`)
+
+Measured apples-to-apples on the full 40-layer model (`max_context=32768`, `prefill_chunk=1024`, lossless `fp16` QSA KV, `PLE mincore_pages = 0`) against the `v0.1.0` baseline:
+
+| Benchmark Stage | `v0.1.0` Baseline | `v0.2.0` Integrated | Speedup |
+|---|---:|---:|---:|
+| **`pf_jit` `T=1024` Pure GPU Median** | `521.31 ms` (`1,964.3 tok/s`) | **`344.05 ms` (`2,976.3 tok/s`)** | **`1.52x`** |
+| **`prefill_slot` `T=1024` (`mtp+df2`)** | `563.92 ms` (`1,815.9 tok/s`) | **`354.23 ms` (`2,890.8 tok/s`)** | **`1.59x`** |
+| **`prefill_slot` `T=1024` (`no_sync`)** | `533.09 ms` (`1,920.9 tok/s`) | **`352.32 ms` (`2,906.4 tok/s`)** | **`1.51x`** |
+| **`prefill_slot` `T=2048` (`mtp+df2` / `no_sync`)** | — | **`739.21 ms` (`2,770.5 tok/s`)** / `732.77 ms` | — |
+| **`prefill_slot` `T=9150` (`mtp+df2`)** | `5,505.40 ms` (`1,662.0 tok/s`) | **`3,591.41 ms` (`2,547.7 tok/s`)** | **`1.53x`** |
+| **`prefill_slot_one_chunk` `T=9150` (`mtp+df2`)** | `5,493.63 ms` (`1,665.6 tok/s`) | **`3,581.38 ms` (`2,554.9 tok/s`)** | **`1.53x`** |
+
+End-to-end HTTP `9K` cold TTFT (`9,028` prompt tokens, `dropped_caches=true`, `PLE mincore=0`) improves from **`5.21 s`** (`v0.1.0`) to **`3.524 s`** (`-32.4%`; warm `9,023` tokens: `3.494 s`; short prompt TTFT: `0.087 s`). Enabled by SM121 BF16 Tensor Core GEMMs (`bf16_gemm_ex` / `bf16_gemm_tc`), vectorized `bf16x_hc_up_32x128`, optimized `q4_nvfp4_moe_t64_bf16tc_gu/dn`, `gdn_chunk_state_tf32o`, `conv1d_silu_par`, `moe_wsum_add_1c`, `quant_mxfp8_opt`, async ping-pong `prefill_slot_one_chunk`, DFlash2 sliding-window prefill gating with 4-slot `CUevent`-guarded pinned ring async `ingest_taps`, and double-buffered async `_MtpPrefillRunner` with MXFP8 `fc_embedding`/`fc_hidden` (7 newly audited kernels all at `0B/0B` PTXAS spills and `compute-sanitizer --tool memcheck` 0 errors).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -232,7 +247,15 @@ Measured under official Qwen4 reasoning defaults (`reasoning_effort=high`, `temp
 | **MATH-500** (stratified Lv1–5 × 20, `seed=42`) | `100 / 500` | **`92 / 100` (`92.0%`)** strict / **`99 / 100` (`99.0%`)** math-equiv* | `1` (at `16,384` limit; `0` wrong finished) | **`220.93 tok/s`** (`103,758` toks) | `76.84 tok/s` | `3.081` (`+23,113` steps) | `469.6 s` |
 | **5-Problem QA Gate** (`top_k=1`) | `5 / 5` | **`5 / 5` (`100%`)** (`18`, `2`, `165`, `48`, `8`) | `0` | — | **`123.7–165.3`** (`bf16`) / **`130.0–175.0 tok/s`** (`nvfp4`) | — | — |
 
-*\*Audit of all 8 strict MATH-500 misses: 6 formatting/ordering variations match identically (`137 1/2 miles`, `2.87%` extra note, `11+11*sqrt(5)`, `-2, 1`, `3+-2*sqrt(2)`, `\begin{pmatrix}` spacing), 1 includes `(remainder -2)` inside `\boxed{}` after the exact quotient `x^5-x^4+x^3-x^2+x-1`, and 1 reached the `16,384`-token limit (`test/geometry/826.json`).*
+*Missed 8 strict MATH-500 items audit: 6 formatting/ordering variations match identically (`137 1/2 miles`, `2.87%` extra note, `11+11*sqrt(5)`, `-2, 1`, `3+-2*sqrt(2)`, `\begin{pmatrix}` spacing), 1 includes `(remainder -2)` inside `\boxed{}` after the exact quotient `x^5-x^4+x^3-x^2+x-1`, and 1 reached the `16,384`-token limit (`test/geometry/826.json`).*
+
+**`v0.2.0` Split Thinking/Output Temperature Evaluation (`MXFP8 + nvfp4` drafter, `B=4`, `top_p=0.95`, `top_k=20`, `reasoning_effort=high`, `max_tokens=32768`, `fp16` KV, `PLE mincore=0`):**
+
+| Benchmark | Config | Problems | Score | Truncations (`length`) | Aggregate Output | Mean Stream Decode | Wall Time |
+|---|---|---:|---|---:|---:|---:|---:|
+| **AIME 2024** | Uniform `temp=0.6` | `30 / 30` | **`28 / 30` (`93.33%`)** strict `\boxed{}` | `2` (`0` wrong finished) | **`246.59 tok/s`** (`212,514` toks) | `76.45 tok/s` | `861.8 s` |
+| **AIME 2024** | Split `think=0.9 / out=0.6` | `30 / 30` | **`28 / 30` (`93.33%`)** strict `\boxed{}` | `2` (`0` wrong finished) | **`245.72 tok/s`** (`226,534` toks) | `76.06 tok/s` | `921.9 s` |
+| **AIME 2025** | Split `think=0.9 / out=0.6` | `30 / 30` | **`27 / 30` (`90.00%`)** strict `\boxed{}` | `3` (`0` wrong finished) | **`265.66 tok/s`** (`304,095` toks) | `75.44 tok/s` | `1,144.7 s` |
 
 ### 8B. Unmodified `sparkDash` (`DecodeBench.js`, `c=1,2,4`, `maxTokens=500`, `enable_thinking=true`, `ignore_eos=true`, `fp16` KV)
 
@@ -249,23 +272,39 @@ The TinyGrad rows are local measurements on one DGX Spark. The [SGLang run JSON]
 |---|---|---|---|---:|---:|---:|
 | **SGLang NVFP4 + DFlash2** *(published reference)* | RadixArk NVFP4 + BF16 KV | BF16 DFlash2 | `1.5` | `49.1 tok/s` | `115.6 tok/s` | `2.15 s` |
 | **vLLM NVFP4 + MTP=1** *(published reference)* | RadixArk NVFP4 + FP8 KV | MTP-1 | `1.5` | `48.1 tok/s` | `140.9 tok/s` | `1.79 s` |
-| **TinyGrad `BF16+bf16x` (matched drafter)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `1.5` | **`60.17 tok/s`** | **`131.05 tok/s`** | `5.20 s` |
-| **TinyGrad `MXFP8+nvfp4` (default fast)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `1.5` | **`65.14 tok/s`** | **`142.57 tok/s`** | `5.21 s` |
-| **TinyGrad `BF16+bf16x` (matched drafter)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `none` | **`63.75 tok/s`** | **`145.67 tok/s`** | `5.20 s` |
-| **TinyGrad `MXFP8+nvfp4` (default fast)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `none` | **`65.96 tok/s`** | **`164.13 tok/s`** | `5.05 s` |
+| **TinyGrad `BF16+bf16x` (matched drafter, `v0.1.0`)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `1.5` | **`60.17 tok/s`** | **`131.05 tok/s`** | `5.20 s` |
+| **TinyGrad `MXFP8+nvfp4` (default fast, `v0.1.0`)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `1.5` | **`65.14 tok/s`** | **`142.57 tok/s`** | `5.21 s` |
+| **TinyGrad `MXFP8+nvfp4` (`v0.2.0`, `64K` ctx)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `1.5` | **`65.72 tok/s`** | **`154.16 tok/s`** | **`3.52 s`** |
+| **TinyGrad `BF16+bf16x` (matched drafter, `v0.1.0`)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | **BF16 + `bf16x`** | `none` | **`63.75 tok/s`** | **`145.67 tok/s`** | `5.20 s` |
+| **TinyGrad `MXFP8+nvfp4` (default fast, `v0.1.0`)** | BF16->packed NVFP4/MXFP8 + **FP16 KV** | MXFP8 + `nvfp4` | `none` | **`65.96 tok/s`** | **`164.13 tok/s`** | `5.05 s` |
 | **TensorFold Lossless** *(published reference)* | RadixArk NVFP4 | BF16 DFlash2 | `none` (400 if set) | `59.7 tok/s` | `146.6 tok/s` | — |
 | **TensorFold `fast` / `fast-plus`** *(published reference)* | MXFP8 dense / head | BF16 DFlash2 | `none` (400 if set) | `71.6 / 78.2 tok/s` | `151.2 / 166.4 tok/s` | — |
 
-*Precision & capability differences: this engine self-packs from official `Qwen/Qwen4-35B-A3B` BF16 weights (`NVFP4` experts, `MXFP8` dense/PLE with `PLE mincore_pages = 0`, lossless 12-bit `bf16x` LM head + HC, and `FP16` QSA KV) and supports `presence_penalty` (`1.5`). Published SGLang/vLLM/TensorFold rows run RadixArk NVFP4 weights (where SGLang uses BF16 KV and TensorFold `fast-plus` quantizes LM head/HC to MXFP8). This engine currently supports text-only inputs and leaves `~5.0–5.2 s` cold `9K` prefill latency headroom vs `1.79–2.15 s` on vLLM/SGLang.*
+*Precision & capability differences: this engine self-packs from official `Qwen/Qwen4-35B-A3B` BF16 weights (`NVFP4` experts, `MXFP8` dense/PLE with `PLE mincore_pages = 0`, lossless 12-bit `bf16x` LM head + HC, and `FP16` QSA KV) and supports `presence_penalty` (`1.5`). Published SGLang/vLLM/TensorFold rows run RadixArk NVFP4 weights (where SGLang uses BF16 KV and TensorFold `fast-plus` quantizes LM head/HC to MXFP8). Starting in `v0.2.0`, the engine adds native multimodal vision (`--vision`, 27L BF16 ViT) and cuts `9K` cold TTFT from `5.21 s` to **`3.52 s`** (warm `9K` TTFT `3.49 s`, short TTFT `0.087 s`).*
 
 ### 8D. Verbatim `sxuff` 4-Prompt Greedy Decode (`top_k=1`, `max_tokens=400`, 3-run median)
 
-Both TinyGrad profiles produced **bit-identical greedy `sha256` output hashes across all 3 runs and both drafter precisions** (`066aa66a5e`, `f6ee55fece`, `b3bff5aabc`, `79ce4ee279`), confirming zero-loss target verification:
+TinyGrad `v0.1.0` and `v0.2.0` produced **bit-identical greedy `sha256` output hashes across all runs and both drafter precisions** (`066aa66a5e`, `f6ee55fece`, `b3bff5aabc`, `79ce4ee279`), confirming zero-loss target verification (`5/5` QA PASS in `v0.2.0` at `131.9–178.5 tok/s`):
 
 | Engine / Profile | `code` | `math` | `prose` | `structured` | 4-Prompt Mean |
 |---|---:|---:|---:|---:|---:|
 | **HyperFlare Stock `dflash2`** *(published reference)* | `55.00` | `79.99` | `48.61` | `59.07` | `60.67 tok/s` |
 | **HyperFlare `v1` Opt** *(published reference)* | `69.58` | `97.51` | `59.28` | `69.64` | `74.00 tok/s` |
-| **TinyGrad `BF16+bf16x`** (`fp16` KV, `mincore=0`) | **`71.70`** | **`120.79`** | **`67.93`** | **`98.09`** | **`89.63 tok/s`** |
-| **TinyGrad `MXFP8+nvfp4`** (`fp16` KV, `mincore=0`) | **`74.52`** | **`123.47`** | **`65.93`** | **`105.05`** | **`92.24 tok/s`** |
+| **TinyGrad `v0.1.0 BF16+bf16x`** (`fp16` KV, `mincore=0`) | **`71.70`** | **`120.79`** | **`67.93`** | **`98.09`** | **`89.63 tok/s`** |
+| **TinyGrad `v0.1.0 MXFP8+nvfp4`** (`fp16` KV, `mincore=0`) | **`74.52`** | **`123.47`** | **`65.93`** | **`105.05`** | **`92.24 tok/s`** |
+| **TinyGrad `v0.2.0 MXFP8+nvfp4`** (`fp16` KV, `mincore=0`) | **`80.84`** | **`134.26`** | **`71.90`** | **`107.49`** | **`98.62 tok/s`** |
 | **HyperFlare `v2` Opt** *(published reference; NVFP4 PLE + FP8 KV)* | `83.80` | `132.97` | `75.08` | `106.55` | `99.64 tok/s` |
+
+### 8E. Native Multimodal Vision E2E Verification (`v0.2.0`)
+
+Verified on full 40-layer weights plus `visual.safetensors` (`851.8 MiB`, 333 BF16 tensors) via `server_qwen4.py --vision` (`MXFP8+nvfp4` DFlash2, `PLE mincore_pages = 0` before and after):
+
+| E2E Check | Prompt Tokens | Prefill Latency | Decode Throughput | Notes |
+|---|---:|---:|---:|---|
+| Synthetic Red/Blue Split PNG | `111` | `287.5 ms` | `28.37 tok/s` (`3` toks) | Exact color identification |
+| High-Res Real Photo (JPEG) | `1,965` | `2,881.3 ms` | **`100.29 tok/s`** (`512` toks) | Detailed scene & gauge OCR |
+| Repository Banner (`assets/banner.png`) | `1,042` | `2,332.3 ms` | **`88.35 tok/s`** (`256` toks) | Text/chart layout readback |
+| Multi-Turn Interleaved MRoPE | `148` | `1,145.8 ms` | **`101.68 tok/s`** (`15` toks) | Exact follow-up `TOP=#FF0000, BOTTOM=#0000FF` |
+| Concurrent Mixed Image + Text Slots | Image + Text | `290.3 ms` / `79.8 ms` | `40.15` / `57.49 tok/s` | Zero cross-slot MRoPE interference |
+
+Offline/synthetic coverage: `test_vision_qwen4.py` (`9/9` PASS) verifies image decoding, Catmull-Rom bicubic preprocessing, ViT attention/RoPE (`0B/0B` PTXAS spills), 3D MRoPE index/cos/sin generation, multimodal prefix-cache isolation, and HTTP OpenAI `image_url` validation.

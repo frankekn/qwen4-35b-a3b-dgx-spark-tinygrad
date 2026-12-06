@@ -12,6 +12,7 @@ MODEL="${QWEN4_MODEL_DIR:-${MODEL:-./models/qwen4-35b-a3b/packed}}"
 MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
 MAX_CONTEXT="${MAX_CONTEXT:-262144}"
 MAX_BATCH="${MAX_BATCH:-4}"
+PREFILL_CHUNK="${PREFILL_CHUNK:-1024}"
 MTP="${MTP:-1}"
 MTP_K="${MTP_K:-2}"
 DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
@@ -24,6 +25,7 @@ PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
+DEFAULT_THINKING_TEMPERATURE="${DEFAULT_THINKING_TEMPERATURE-0.9}"
 MAX_CHECKPOINTS="${MAX_CHECKPOINTS:-16}"
 MAX_CHECKPOINT_GB="${MAX_CHECKPOINT_GB:-4.0}"
 PREFIX_SSD_DIR="${PREFIX_SSD_DIR:-}"
@@ -67,6 +69,7 @@ build_cmd() {
     --model-alias "$MODEL_ALIAS"
     --max-context "$MAX_CONTEXT"
     --max-batch "$MAX_BATCH"
+    --prefill-chunk "$PREFILL_CHUNK"
     --mtp-k "$MTP_K"
     "$mtp_flag"
     --draft-lm-head "$DRAFT_LM_HEAD"
@@ -79,6 +82,9 @@ build_cmd() {
     --max-checkpoint-gb "$MAX_CHECKPOINT_GB"
     "$warmup_flag"
   )
+  if [[ -n "$DEFAULT_THINKING_TEMPERATURE" && "$DEFAULT_THINKING_TEMPERATURE" != "none" && "$DEFAULT_THINKING_TEMPERATURE" != "off" ]]; then
+    SERVER_CMD+=(--default-thinking-temperature "$DEFAULT_THINKING_TEMPERATURE")
+  fi
   if [[ "$DEVICE_ACCEPT" == "0" ]]; then
     SERVER_CMD+=(--no-device-accept)
   fi

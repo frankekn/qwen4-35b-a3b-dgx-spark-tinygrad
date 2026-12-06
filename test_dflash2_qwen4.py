@@ -11,7 +11,7 @@ import tracemalloc
 import unittest
 
 import numpy as np
-from tinygrad import Tensor, dtypes
+from tinygrad import Device, Tensor, dtypes
 
 from bf16x_qwen4 import cuda_bf16x_hc_down_inj, pack_bf16_to_bf16x
 from cuda_kernels_qwen4 import (
@@ -576,6 +576,25 @@ class TestDFlash2Qwen4(unittest.TestCase):
           cur_pos += 5
         self.assertTrue(df_bf16._ingest_blk_graph.is_captured)
         self.assertTrue(df_bf16._draft_states[1][0].is_captured)
+
+        # Verify async ingest_taps(..., sync=False) for n_valid > block_size across 5 consecutive calls
+        df_bf16.reset_slot(0)
+        df_bf16.ingest_taps(0, taps_pf_t, 0, 12, src_batch_idx=0, sync=True)
+        df_bf16.ingest_taps(0, taps_pf_t, 12, 12, src_batch_idx=0, sync=True)
+        df_bf16.ingest_taps(0, taps_pf_t, 24, 12, src_batch_idx=0, sync=True)
+        df_bf16.ingest_taps(0, taps_pf_t, 36, 12, src_batch_idx=0, sync=True)
+        df_bf16.ingest_taps(0, taps_pf_t, 48, 10, src_batch_idx=0, sync=True)
+        ring_sync = df_bf16.ring_bf16.numpy()[0].copy()
+
+        df_bf16.reset_slot(0)
+        df_bf16.ingest_taps(0, taps_pf_t, 0, 12, src_batch_idx=0, sync=False)
+        df_bf16.ingest_taps(0, taps_pf_t, 12, 12, src_batch_idx=0, sync=False)
+        df_bf16.ingest_taps(0, taps_pf_t, 24, 12, src_batch_idx=0, sync=False)
+        df_bf16.ingest_taps(0, taps_pf_t, 36, 12, src_batch_idx=0, sync=False)
+        df_bf16.ingest_taps(0, taps_pf_t, 48, 10, src_batch_idx=0, sync=False)
+        Device["CUDA"].synchronize()
+        ring_async = df_bf16.ring_bf16.numpy()[0].copy()
+        np.testing.assert_array_equal(ring_async, ring_sync, err_msg="sync=False ingest_taps must match sync=True bit-for-bit")
       finally:
         df_bf16.close()
 
@@ -1001,6 +1020,41 @@ class TestDFlash2Qwen4(unittest.TestCase):
       res_b1_w = m_b1.generate_greedy(prompt_wrap, max_new_tokens=16, stop_ids={cfg.eos_token_id})
       res_df_w = m_df.generate_dflash2(prompt_wrap, max_new_tokens=16, stop_ids={cfg.eos_token_id})
       self.assertEqual(res_df_w["tokens"], res_b1_w["tokens"], "DFlash2 sliding-window wrap must match B=1")
+
+      # 5. Sliding-window gating test (win=16, chunk=8, prompt=40 -> chunks [0,8,16] skipped; only [24,32] ingested!)
+      prompt_gate = [(i * 29 + 7) % 900 for i in range(40)]
+      ref_gate = m_b1.generate_greedy(prompt_gate, max_new_tokens=16, stop_ids={cfg.eos_token_id})
+      orig_ingest = m_df.dflash2.ingest_taps
+      ingest_calls: list[tuple[int, int]] = []
+
+      def _spy_ingest(slot_id, taps_bf16, pos0, n_valid, src_batch_idx=0, sync=True):
+        ingest_calls.append((int(pos0), int(n_valid)))
+        return orig_ingest(slot_id, taps_bf16, pos0, n_valid, src_batch_idx=src_batch_idx, sync=sync)
+
+      m_df.dflash2.ingest_taps = _spy_ingest
+      try:
+        res_gate = m_df.generate_dflash2(prompt_gate, max_new_tokens=16, stop_ids={cfg.eos_token_id})
+        self.assertEqual(res_gate["tokens"], ref_gate["tokens"], "Window-gated DFlash2 prefill must match B=1")
+        pf_calls = [c for c in ingest_calls if c[0] < 40]
+        self.assertEqual(pf_calls, [(24, 8), (32, 8)], f"Expected early chunks [0,8,16] skipped, got {pf_calls}")
+
+        # Also verify sliding-window gating in prefill_slot_one_chunk across reset_slot=False continuation
+        ingest_calls.clear()
+        m_df.prefill_slot(0, prompt_gate[:16], reset_slot=True, sync_dflash2=True)
+        ingest_calls.clear()
+        off_g = 0
+        lg_g = None
+        while lg_g is None:
+          off_g, lg_g = m_df.prefill_slot_one_chunk(0, prompt_gate[16:], off_g, reset_slot=False, sync_dflash2=True)
+        self.assertEqual(ingest_calls, [(24, 8), (32, 8)], f"One-chunk continuation must skip early chunks, got {ingest_calls}")
+        self.assertEqual(m_df.dflash2.ring_from[0], 24)
+        self.assertEqual(m_df.dflash2.ring_end[0], 40)
+        tok_g0 = int(np.argmax(lg_g.numpy()[0]))
+        self.assertEqual(tok_g0, ref_gate["tokens"][0])
+        em_g, _, _ = m_df.dflash2_decode_step(0, tok_g0, cur_tv=8, sync_commit=True)
+        self.assertEqual(em_g, ref_gate["tokens"][1:1 + len(em_g)])
+      finally:
+        m_df.dflash2.ingest_taps = orig_ingest
 
       self.assertEqual(count_resident_pages(ple_bin), 0, "O_DIRECT PLE must leave 0 OS page-cache pages")
     finally:

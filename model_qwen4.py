@@ -119,8 +119,16 @@ from cuda_runtime import (
 from dflash2_qwen4 import DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids
 from prefix_radix import RadixPrefixCache
-from quant_sm121 import quantize_nvfp4_cuda
+from quant_sm121 import quantize_mxfp8_cuda, quantize_nvfp4_cuda
 from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32
+from vision_qwen4 import (
+  Qwen4VisionModel,
+  compute_interleaved_mrope_cos_sin,
+  compute_rope_index,
+  expand_image_pad_ids,
+  load_image_rgb,
+  preprocess_images,
+)
 
 
 def read_meminfo_gib() -> dict[str, float]:
@@ -742,6 +750,11 @@ class Qwen4Config:
   eos_token_id: int = 248044
   eot_token_id: int = 248046
   max_context: int = 32768
+  image_token_id: int = 248056
+  video_token_id: int = 248057
+  vision_start_token_id: int = 248053
+  vision_end_token_id: int = 248054
+  mrope_section: tuple[int, int, int] = (11, 11, 10)
 
   @property
   def rope_dim(self) -> int:
@@ -788,6 +801,11 @@ class Qwen4Config:
       vocab_size=int(tc["vocab_size"]),
       eos_token_id=int(eos),
       max_context=max_context,
+      image_token_id=int(cfg.get("image_token_id", 248056)),
+      video_token_id=int(cfg.get("video_token_id", 248057)),
+      vision_start_token_id=int(cfg.get("vision_start_token_id", 248053)),
+      vision_end_token_id=int(cfg.get("vision_end_token_id", 248054)),
+      mrope_section=tuple(int(x) for x in rp.get("mrope_section", (11, 11, 10))),  # type: ignore[arg-type]
     )
 
 
@@ -924,6 +942,8 @@ class MTPWeights:
   fc_hidden: Tensor              # [D, D] bf16 (shared across hc_count branches)
   layer: DecoderLayerWeights     # 1-layer full_attention (QSA) + 256E MoE, ple=None
   final_hc: GatedResidualWeights # has_inject=False
+  fc_embedding_mxfp8: MXFP8Weight | None = None
+  fc_hidden_mxfp8: MXFP8Weight | None = None
 
 
 def _pack_hc_weights(hc: GatedResidualWeights, hc_count: int, hidden_size: int, hc_lowrank: int) -> GatedResidualWeights:
@@ -949,6 +969,97 @@ def _pack_hc_weights(hc: GatedResidualWeights, hc_count: int, hidden_size: int, 
     down_inj_bf16x=down_inj_bf16x,
     up_bf16x=up_bf16x,
   )
+
+
+class _MtpPrefillRunner:
+  """Async CUDA Graph runner for 1L Hybrid MTP prefill KV + indexer update."""
+
+  def __init__(self, device: str, t_chunk: int, jit_fn, pb_buf: Tensor, nt_buf: Tensor):
+    assert _cuda is not None and _cuda_check is not None
+    self.device = device
+    self.t_chunk = int(t_chunk)
+    self.dev = Device[device]
+    self.stream = self.dev.streams[0]
+    self.pb_buf = pb_buf
+    self.nt_buf = nt_buf
+    self.d_pb = pb_buf.uop.buffer._buf
+    self.d_nt = nt_buf.uop.buffer._buf
+    self.h_pb: list[np.ndarray] = []
+    self.p_pb: list[ctypes.c_void_p] = []
+    self.h_nt: list[np.ndarray] = []
+    self.p_nt: list[ctypes.c_void_p] = []
+    self.events: list[object] = []
+    self.in_use: list[bool] = [False, False]
+    self.slot: int = 0
+    self.graph: SimpleCUDAGraph | None = None
+    try:
+      _cuda_check(_cuda.cuCtxSetCurrent(self.dev.context))
+      for _ in range(2):
+        hpb, ppb = _alloc_pinned_np(self.dev, (4,), np.int32)
+        self.h_pb.append(hpb)
+        self.p_pb.append(ppb)
+        hnt, pnt = _alloc_pinned_np(self.dev, (self.t_chunk,), np.int32)
+        self.h_nt.append(hnt)
+        self.p_nt.append(pnt)
+        ev = _cuda.CUevent()
+        _cuda_check(_cuda.cuEventCreate(ctypes.byref(ev), _cuda.CU_EVENT_DISABLE_TIMING))
+        self.events.append(ev)
+      self.graph = SimpleCUDAGraph(device, jit_fn)
+    except BaseException:
+      self.close()
+      raise
+
+  def run(self, next_toks_pad: np.ndarray, start_pos: int, mtp_valid: int, slot_id: int, sync: bool = True) -> None:
+    assert _cuda is not None and _cuda_check is not None and self.graph is not None
+    _cuda_check(_cuda.cuCtxSetCurrent(self.dev.context))
+    s = self.slot
+    if self.in_use[s]:
+      _cuda_check(_cuda.cuEventSynchronize(self.events[s]))
+      self.in_use[s] = False
+    n_copy = min(int(mtp_valid), self.t_chunk, int(len(next_toks_pad)))
+    self.h_pb[s][:] = (int(start_pos), int(mtp_valid), int(slot_id), 0)
+    if n_copy > 0:
+      self.h_nt[s][:n_copy] = np.asarray(next_toks_pad[:n_copy], dtype=np.int32)
+    _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(self.d_pb, self.h_pb[s].ctypes.data, 16, self.stream))
+    if n_copy > 0:
+      _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(self.d_nt, self.h_nt[s].ctypes.data, n_copy * 4, self.stream))
+    _cuda_check(_cuda.cuEventRecord(self.events[s], self.stream))
+    self.in_use[s] = True
+    self.slot ^= 1
+    self.graph.run()
+    if sync:
+      _cuda_check(_cuda.cuStreamSynchronize(self.stream))
+
+  def close(self) -> None:
+    if self.graph is not None:
+      try:
+        self.graph.close()
+      except Exception:
+        pass
+      self.graph = None
+    dev = getattr(self, "dev", None)
+    if _cuda is not None and dev is not None:
+      for ev in getattr(self, "events", ()):
+        try:
+          _cuda.cuCtxSetCurrent(dev.context)
+          _cuda.cuEventDestroy_v2(ev)
+        except Exception:
+          pass
+    if hasattr(self, "events"):
+      self.events.clear()
+    self.in_use = [False, False]
+    if hasattr(self, "h_pb"):
+      self.h_pb.clear()
+    if hasattr(self, "h_nt"):
+      self.h_nt.clear()
+    if dev is not None:
+      for plist in (getattr(self, "p_pb", ()), getattr(self, "p_nt", ())):
+        for p in plist:
+          _free_pinned_ptr(dev, p)
+    if hasattr(self, "p_pb"):
+      self.p_pb.clear()
+    if hasattr(self, "p_nt"):
+      self.p_nt.clear()
 
 
 class Qwen4TinygradModel:
@@ -977,6 +1088,7 @@ class Qwen4TinygradModel:
     dflash2_t_v: int = 0,
     kv_format: str = "fp16",
     use_device_accept: bool = True,
+    vision: Qwen4VisionModel | None = None,
   ):
     self.cfg = cfg
     self.device = device
@@ -988,6 +1100,7 @@ class Qwen4TinygradModel:
       raise ValueError(f"kv_format='nvfp4' requires head_dim divisible by 16, got {cfg.head_dim}")
     self.kv_format = str(kv_format)
     self.use_device_accept = bool(use_device_accept)
+    self.vision: Qwen4VisionModel | None = vision
     self.use_cuda_graph = bool(use_cuda_graph)
     self.prefill_chunk_size = min(int(prefill_chunk_size), int(cfg.max_context))
     self.embed_tokens_u16 = embed_tokens_bf16
@@ -1029,10 +1142,13 @@ class Qwen4TinygradModel:
     inv_freq = 1.0 / (cfg.rope_theta ** (np.arange(0, rdim, 2, dtype=np.float64) / rdim))
     pos = np.arange(cfg.max_context, dtype=np.float64)
     freqs = np.outer(pos, inv_freq)
-    cos_np = np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32)
-    sin_np = np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32)
-    self.rope_cos = Tensor(cos_np, device=device).realize()
-    self.rope_sin = Tensor(sin_np, device=device).realize()
+    self._inv_freq_f64 = inv_freq
+    self._base_rope_cos_np = np.ascontiguousarray(np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1), dtype=np.float32)
+    self._base_rope_sin_np = np.ascontiguousarray(np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1), dtype=np.float32)
+    self.rope_cos: Tensor = Tensor.zeros((1,), dtype=dtypes.float32, device=device).realize()
+    self.rope_sin: Tensor = Tensor.zeros((1,), dtype=dtypes.float32, device=device).realize()
+    self._slot_rope_dirty: list[bool] = []
+    self._slot_rope_deltas: list[int] = []
 
     self._decode_runner: Qwen4DecodeGraphRunner | None = None
     self._decode_jit: TinyJit | None = None
@@ -1049,6 +1165,8 @@ class Qwen4TinygradModel:
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None
+    self._mtp_pf_runners: dict[tuple[int, bool, int], _MtpPrefillRunner] = {}
+    self._one_chunk_buf_slot: int = 0
     self._prefill_pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
     self._last_ple_wall_s: float = 0.0
     self._last_post_ple_s: float = 0.0
@@ -1108,6 +1226,17 @@ class Qwen4TinygradModel:
     if self.mtp is not None:
       self._pack_layer(self.mtp.layer)
       self.mtp.final_hc = _pack_hc_weights(self.mtp.final_hc, cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank)
+      if isinstance(self.device, str) and self.device.startswith("CUDA") and _supports_sm12x_block_scaled_mma(self.device):
+        o_e, i_e = (int(d) for d in self.mtp.fc_embedding.shape)
+        if self.mtp.fc_embedding_mxfp8 is None and i_e % 64 == 0 and o_e % 2 == 0:
+          w_e, s_e = quantize_mxfp8_cuda(self.mtp.fc_embedding.cast(dtypes.float32))
+          Tensor.realize(w_e, s_e)
+          self.mtp.fc_embedding_mxfp8 = MXFP8Weight(w=w_e, s=s_e)
+        o_h, i_h = (int(d) for d in self.mtp.fc_hidden.shape)
+        if self.mtp.fc_hidden_mxfp8 is None and i_h % 64 == 0 and o_h % 2 == 0:
+          w_h, s_h = quantize_mxfp8_cuda(self.mtp.fc_hidden.cast(dtypes.float32))
+          Tensor.realize(w_h, s_h)
+          self.mtp.fc_hidden_mxfp8 = MXFP8Weight(w=w_h, s=s_h)
 
   def _sync_cuda_safe(self) -> None:
     """Synchronize the CUDA stream safely before destroying graphs, runners, or pinned memory."""
@@ -1134,6 +1263,10 @@ class Qwen4TinygradModel:
     if self._prefill_runner is not None:
       self._prefill_runner.close()
       self._prefill_runner = None
+    for mr in self._mtp_pf_runners.values():
+      mr.close()
+    self._mtp_pf_runners.clear()
+    self._one_chunk_buf_slot = 0
     for r_entry in self._compact_decode_runners.values():
       r_entry[0].close()
     self._compact_decode_runners.clear()
@@ -1174,6 +1307,7 @@ class Qwen4TinygradModel:
     self._slot_mtp_synced_pos: list[int] = [-1 for _ in range(batch_size)]
     self._last_slot_topk: tuple[np.ndarray, np.ndarray] | None = None
     self._last_hyper_x: np.ndarray | None = None
+    self._ensure_rope_tables(batch_size)
     if self.dflash2 is not None and self.dflash2.max_batch < batch_size:
       self.dflash2.resize_batch(batch_size)
 
@@ -1296,6 +1430,162 @@ class Qwen4TinygradModel:
         batch_size, self.t_v, cfg.hc_count * cfg.hidden_size, dtype=dtypes.float32, device=self.device
       ).realize()
 
+  def _ensure_rope_tables(self, batch_size: int) -> None:
+    cfg = self.cfg
+    want_3d = bool(self.vision is not None and batch_size > 1)
+    want_shape = (batch_size, cfg.max_context, cfg.rope_dim) if want_3d else (cfg.max_context, cfg.rope_dim)
+    if tuple(int(d) for d in self.rope_cos.shape) != want_shape:
+      if want_3d:
+        cos_init = np.broadcast_to(self._base_rope_cos_np[None, :, :], want_shape).copy()
+        sin_init = np.broadcast_to(self._base_rope_sin_np[None, :, :], want_shape).copy()
+      else:
+        cos_init = self._base_rope_cos_np
+        sin_init = self._base_rope_sin_np
+      self.rope_cos = Tensor(cos_init, dtype=dtypes.float32, device=self.device).realize()
+      self.rope_sin = Tensor(sin_init, dtype=dtypes.float32, device=self.device).realize()
+    else:
+      for s in range(min(batch_size, len(self._slot_rope_dirty))):
+        if self._slot_rope_dirty[s]:
+          self._write_rope_segment(s, 0, self._base_rope_cos_np, self._base_rope_sin_np)
+    self._slot_rope_dirty = [False for _ in range(batch_size)]
+    self._slot_rope_deltas = [0 for _ in range(batch_size)]
+
+  def attach_vision(self, vision: Qwen4VisionModel) -> Qwen4VisionModel:
+    """Attach a loaded `Qwen4VisionModel` and ensure per-slot RoPE tables when `batch_size > 1`."""
+    self.vision = vision
+    if self.batch_size > 1 and self.rope_cos.ndim == 2:
+      self._init_caches(self.batch_size)
+    return vision
+
+  def _write_rope_segment(self, slot: int, start_pos: int, cos_seg: np.ndarray, sin_seg: np.ndarray) -> None:
+    cos_c = np.ascontiguousarray(cos_seg, dtype=np.float32)
+    sin_c = np.ascontiguousarray(sin_seg, dtype=np.float32)
+    n_pos = int(cos_c.shape[0])
+    if n_pos == 0:
+      return
+    rdim = int(self.cfg.rope_dim)
+    assert cos_c.shape == (n_pos, rdim) and sin_c.shape == (n_pos, rdim)
+    assert 0 <= start_pos and start_pos + n_pos <= self.cfg.max_context
+    if self.rope_cos.ndim == 3:
+      assert 0 <= slot < int(self.rope_cos.shape[0])
+      byte_off = (slot * self.cfg.max_context + start_pos) * rdim * 4
+    else:
+      assert slot == 0, "Per-slot mRoPE requires vision-enabled 3D RoPE table when batch_size > 1"
+      byte_off = start_pos * rdim * 4
+
+    if isinstance(self.device, str) and self.device.startswith("CUDA") and _cuda is not None and _cuda_check is not None:
+      dev = Device[self.device]
+      stream = dev.streams[0]
+      _cuda_check(_cuda.cuCtxSetCurrent(dev.context))
+      _cuda_check(_cuda.cuStreamSynchronize(stream))
+      _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(int(self.rope_cos.uop.buffer._buf) + byte_off, cos_c.ctypes.data, int(cos_c.nbytes), stream))
+      _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(int(self.rope_sin.uop.buffer._buf) + byte_off, sin_c.ctypes.data, int(sin_c.nbytes), stream))
+      _cuda_check(_cuda.cuStreamSynchronize(stream))
+      return
+
+    cos_full = self.rope_cos.numpy().copy()
+    sin_full = self.rope_sin.numpy().copy()
+    if self.rope_cos.ndim == 3:
+      cos_full[slot, start_pos:start_pos + n_pos] = cos_c
+      sin_full[slot, start_pos:start_pos + n_pos] = sin_c
+    else:
+      cos_full[start_pos:start_pos + n_pos] = cos_c
+      sin_full[start_pos:start_pos + n_pos] = sin_c
+    self.rope_cos.assign(Tensor(cos_full, dtype=dtypes.float32, device=self.device)).realize()
+    self.rope_sin.assign(Tensor(sin_full, dtype=dtypes.float32, device=self.device)).realize()
+
+  def _reset_slot_rope(self, slot: int) -> None:
+    if not self._slot_rope_dirty[slot]:
+      return
+    self._write_rope_segment(slot, 0, self._base_rope_cos_np, self._base_rope_sin_np)
+    self._slot_rope_dirty[slot] = False
+    self._slot_rope_deltas[slot] = 0
+
+  def _set_slot_mrope(
+    self,
+    slot: int,
+    mrope_cos: np.ndarray,
+    mrope_sin: np.ndarray,
+    *,
+    next_rope_pos: int | None = None,
+    start_pos: int = 0,
+  ) -> None:
+    T_seg = int(mrope_cos.shape[0])
+    end_pos = int(start_pos) + T_seg
+    assert 0 <= start_pos and end_pos <= self.cfg.max_context
+    if next_rope_pos is None:
+      next_rope_pos = end_pos
+    self._write_rope_segment(slot, int(start_pos), mrope_cos, mrope_sin)
+    rem = self.cfg.max_context - end_pos
+    if rem > 0 and (int(next_rope_pos) != end_pos or self._slot_rope_dirty[slot]):
+      if int(next_rope_pos) >= 0 and int(next_rope_pos) + rem <= self.cfg.max_context:
+        tail_cos = self._base_rope_cos_np[int(next_rope_pos):int(next_rope_pos) + rem]
+        tail_sin = self._base_rope_sin_np[int(next_rope_pos):int(next_rope_pos) + rem]
+      else:
+        pos_tail = np.arange(int(next_rope_pos), int(next_rope_pos) + rem, dtype=np.float64)
+        freqs = np.outer(pos_tail, self._inv_freq_f64)
+        tail_cos = np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32)
+        tail_sin = np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32)
+      self._write_rope_segment(slot, end_pos, tail_cos, tail_sin)
+    self._slot_rope_dirty[slot] = True
+    self._slot_rope_deltas[slot] = int(next_rope_pos) - end_pos
+
+  def encode_images_np(self, pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> np.ndarray:
+    """Run the loaded `Qwen4VisionModel` on preprocessed patches and return `(N_tokens, hidden_size)` float32."""
+    if self.vision is None:
+      raise RuntimeError("Vision is disabled (visual.safetensors not loaded)")
+    if len(image_grid_thw) == 0 or len(pixel_values) == 0:
+      return np.zeros((0, self.cfg.hidden_size), dtype=np.float32)
+    return np.ascontiguousarray(self.vision(pixel_values, image_grid_thw).numpy(), dtype=np.float32)
+
+  def prepare_multimodal_inputs(
+    self,
+    unexpanded_tokens: list[int],
+    images: list[Any],
+    *,
+    start_pos: int = 0,
+    allow_local_paths: bool = True,
+  ) -> dict[str, Any]:
+    """Load/preprocess images, run ViT, expand `<|image_pad|>` tokens, and compute 3D mRoPE cos/sin."""
+    if self.vision is None:
+      raise RuntimeError("Vision is disabled (visual.safetensors not loaded)")
+    rgb_images = [
+      img if (isinstance(img, np.ndarray) and img.ndim == 3 and img.dtype == np.uint8 and img.shape[2] == 3)
+      else load_image_rgb(img, allow_local_paths=allow_local_paths)
+      for img in images
+    ]
+    pixel_values, image_grid_thw = preprocess_images(rgb_images, self.vision.proc_cfg)
+    image_embeds = self.encode_images_np(pixel_values, image_grid_thw)
+    expanded_tokens, mm_token_type_ids = expand_image_pad_ids(
+      unexpanded_tokens,
+      image_grid_thw,
+      image_token_id=self.cfg.image_token_id,
+      merge_size=self.vision.cfg.spatial_merge_size,
+    )
+    pos_ids, next_rope_pos, mrope_delta = compute_rope_index(
+      expanded_tokens,
+      mm_token_type_ids,
+      image_grid_thw,
+      spatial_merge_size=self.vision.cfg.spatial_merge_size,
+      start_position=int(start_pos),
+    )
+    mrope_cos, mrope_sin = compute_interleaved_mrope_cos_sin(
+      pos_ids,
+      rope_theta=self.cfg.rope_theta,
+      rope_dim=self.cfg.rope_dim,
+      mrope_section=self.cfg.mrope_section,
+    )
+    return {
+      "tokens": expanded_tokens,
+      "mm_token_type_ids": mm_token_type_ids,
+      "image_grid_thw": image_grid_thw,
+      "image_embeds": image_embeds,
+      "mrope_cos": mrope_cos,
+      "mrope_sin": mrope_sin,
+      "next_rope_pos": next_rope_pos,
+      "mrope_delta": mrope_delta,
+    }
+
   def reset(self, batch_size: int = 1) -> None:
     if batch_size != self.batch_size:
       self._init_caches(batch_size)
@@ -1312,8 +1602,12 @@ class Qwen4TinygradModel:
     self._slot_mtp_synced_pos = [-1 for _ in range(batch_size)]
     self._last_slot_topk = None
     self._last_hyper_x = None
+    self._one_chunk_buf_slot = 0
     self._gdn_pending.clear()
     self._gdn_cache_bank = 0
+    for s in range(batch_size):
+      if self._slot_rope_dirty[s]:
+        self._reset_slot_rope(s)
     if self.dflash2 is not None:
       for s in range(min(batch_size, self.dflash2.max_batch)):
         self.dflash2.reset_slot(s)
@@ -1356,6 +1650,11 @@ class Qwen4TinygradModel:
     if getattr(self, "_prefill_runner", None) is not None:
       self._prefill_runner.close()
       self._prefill_runner = None
+    mtp_pf_runners = getattr(self, "_mtp_pf_runners", None)
+    if mtp_pf_runners is not None:
+      for mr in mtp_pf_runners.values():
+        mr.close()
+      mtp_pf_runners.clear()
     compact_runners = getattr(self, "_compact_decode_runners", None)
     if compact_runners is not None:
       for r_entry in compact_runners.values():
@@ -1864,8 +2163,16 @@ class Qwen4TinygradModel:
     M = int(emb_f32.shape[0])
     e_norm = cuda_rmsnorm_1d(emb_f32, self.mtp.pre_fc_norm_embedding, eps=cfg.rms_norm_eps, pos_buf=pos_buf)
     h_norm = cuda_rmsnorm_1d(hyper_x_f32, self.mtp.pre_fc_norm_hidden, eps=cfg.rms_norm_eps, pos_buf=pos_buf)
-    e_proj = cuda_bf16_linear(self.mtp.fc_embedding, e_norm, pos_buf=pos_buf)
-    h_proj = cuda_bf16_linear(self.mtp.fc_hidden, h_norm.reshape(M * cfg.hc_count, cfg.hidden_size), pos_buf=None)
+    if M >= 128 and self.mtp.fc_embedding_mxfp8 is not None:
+      e_proj = cuda_mxfp8_dense_gemm(self.mtp.fc_embedding_mxfp8.w, self.mtp.fc_embedding_mxfp8.s, e_norm, pos_buf=pos_buf)
+    else:
+      e_proj = cuda_bf16_linear(self.mtp.fc_embedding, e_norm, pos_buf=pos_buf)
+    m_h = M * cfg.hc_count
+    h_in = h_norm.reshape(m_h, cfg.hidden_size)
+    if m_h >= 128 and self.mtp.fc_hidden_mxfp8 is not None:
+      h_proj = cuda_mxfp8_dense_gemm(self.mtp.fc_hidden_mxfp8.w, self.mtp.fc_hidden_mxfp8.s, h_in, pos_buf=None)
+    else:
+      h_proj = cuda_bf16_linear(self.mtp.fc_hidden, h_in, pos_buf=None)
     return cuda_mtp_add_broadcast(e_proj, h_proj, hc_count=cfg.hc_count, pos_buf=pos_buf)
 
   def _mtp_qsa_forward(
@@ -1974,17 +2281,12 @@ class Qwen4TinygradModel:
       out_xn = None
     return hyper_x, kv_after, out_xn
 
-  def _mtp_prefill_kv(self, next_toks_pad: np.ndarray, chunk_hx: Tensor, start_pos: int, mtp_valid: int,
-                      slot_id: int = 0) -> None:
-    """Populate MTP 1-layer QSA KV & indexer blocks for `slot_id` during prompt prefill."""
+  def _mtp_prefill_kv_body(self, nt_t: Tensor, chunk_hx: Tensor, mtp_pb: Tensor,
+                           T_chunk: int, use_sl: bool) -> tuple[Tensor, ...]:
     assert self.mtp is not None and self.mtp.layer.qsa is not None and self.embed_tokens_gpu is not None
     assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
     assert self.mtp_idx_k_ring is not None and self.mtp_idx_k_blk is not None
     cfg = self.cfg
-    T_chunk = int(chunk_hx.shape[1])
-    use_sl = self.batch_size > 1
-    mtp_pb = Tensor(np.array([start_pos, mtp_valid, int(slot_id), 0], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
-    nt_t = Tensor(next_toks_pad.astype(np.int32), dtype=dtypes.int32, device=self.device).realize()
     emb = cuda_embed_lookup(self.embed_tokens_gpu, nt_t, pos_buf=mtp_pb)
     mtp_hx = self._mtp_input_fuse(emb, chunk_hx.reshape(T_chunk, -1), pos_buf=mtp_pb).reshape(1, T_chunk, -1)
     mixed, _ = self._gated_residual_pre(mtp_hx, self.mtp.layer.attn_hc, pos_buf=mtp_pb)
@@ -2026,7 +2328,52 @@ class Qwen4TinygradModel:
       idx_head_dim=cfg.indexer_head_dim, rope_dim=cfg.rope_dim, eps=cfg.rms_norm_eps,
       use_slot_id=use_sl,
     )
-    Tensor.realize(q, gate, iq, kv_k, kv_v, ring, blk, *extra_sc)
+    return (q, gate, iq, kv_k, kv_v, ring, blk, *extra_sc)
+
+  def _ensure_mtp_pf_runner(self, chunk_hx: Tensor, use_sl: bool) -> _MtpPrefillRunner:
+    T_chunk = int(chunk_hx.shape[1])
+    hx_b = chunk_hx.uop.buffer._buf
+    hx_ptr = int(hx_b.value) if hasattr(hx_b, "value") else int(hx_b)
+    key = (T_chunk, bool(use_sl), hx_ptr)
+    runner = self._mtp_pf_runners.get(key)
+    if runner is None:
+      pb_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=self.device).realize()
+      nt_buf = Tensor.zeros((T_chunk,), dtype=dtypes.int32, device=self.device).realize()
+
+      @TinyJit
+      def _jit_mtp_pf() -> None:
+        outs = self._mtp_prefill_kv_body(nt_buf, chunk_hx, pb_buf, T_chunk, bool(use_sl))
+        Tensor.realize(*outs)
+
+      runner = _MtpPrefillRunner(self.device, T_chunk, _jit_mtp_pf, pb_buf, nt_buf)
+      self._mtp_pf_runners[key] = runner
+    return runner
+
+  def _mtp_prefill_kv(self, next_toks_pad: np.ndarray, chunk_hx: Tensor, start_pos: int, mtp_valid: int,
+                      slot_id: int = 0, sync: bool = True) -> None:
+    """Populate MTP 1-layer QSA KV & indexer blocks for `slot_id` during prompt prefill."""
+    assert self.mtp is not None and self.mtp.layer.qsa is not None and self.embed_tokens_gpu is not None
+    assert self.mtp_kv_k is not None and self.mtp_kv_v is not None
+    assert self.mtp_idx_k_ring is not None and self.mtp_idx_k_blk is not None
+    T_chunk = int(chunk_hx.shape[1])
+    use_sl = self.batch_size > 1
+    if (
+      self.use_cuda_graph
+      and _cuda is not None
+      and _cuda_check is not None
+      and self._prefill_runner is not None
+      and chunk_hx is self._prefill_runner.chunk_hx_buf
+      and mtp_valid > 0
+    ):
+      runner = self._ensure_mtp_pf_runner(chunk_hx, use_sl)
+      runner.run(next_toks_pad, start_pos, mtp_valid, slot_id, sync=sync)
+      return
+    mtp_pb = Tensor(np.array([start_pos, mtp_valid, int(slot_id), 0], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
+    nt_t = Tensor(next_toks_pad.astype(np.int32), dtype=dtypes.int32, device=self.device).realize()
+    outs = self._mtp_prefill_kv_body(nt_t, chunk_hx, mtp_pb, T_chunk, use_sl)
+    Tensor.realize(*outs)
+    if sync:
+      self._sync_cuda_safe()
 
   def _moe_forward_verify(self, layer_idx: int, x: Tensor, w: MoEWeights, pos_buf: Tensor,
                           batch_meta: bool = False) -> Tensor:
@@ -3096,6 +3443,10 @@ class Qwen4TinygradModel:
     sync_mtp: bool = False,
     sync_dflash2: bool = False,
     cancel_check: Callable[[], bool] | None = None,
+    image_embeds: np.ndarray | None = None,
+    mrope_cos: np.ndarray | None = None,
+    mrope_sin: np.ndarray | None = None,
+    next_rope_pos: int | None = None,
   ) -> Tensor:
     """Prefill a single prompt sequence directly into cache slot `slot` (0..batch_size-1)."""
     T = len(tokens)
@@ -3105,6 +3456,12 @@ class Qwen4TinygradModel:
     assert base_pos + T <= self.cfg.max_context, (
       f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={base_pos}, T={T})"
     )
+    if image_embeds is not None:
+      assert image_embeds.ndim == 2 and int(image_embeds.shape[1]) == self.cfg.hidden_size
+      n_img_expected = sum(1 for t in tokens if int(t) == self.cfg.image_token_id)
+      assert int(image_embeds.shape[0]) == n_img_expected, (
+        f"image_embeds rows ({image_embeds.shape[0]}) != <|image_pad|> count ({n_img_expected})"
+      )
 
     if (not reset_slot) and self._mtp_active_slots[slot]:
       self.sync_state_slot_to_base(slot)
@@ -3124,8 +3481,31 @@ class Qwen4TinygradModel:
         self.seq_pos = 0
         self._last_hyper_x = None
 
+    if mrope_cos is not None or mrope_sin is not None or (reset_slot and self._slot_rope_dirty[slot]):
+      if self.use_cuda_graph and self._prefill_runner is not None and self._prefill_runner._in_flight:
+        self._prefill_runner.sync()
+      if mrope_cos is not None or mrope_sin is not None:
+        assert mrope_cos is not None and mrope_sin is not None
+        assert mrope_cos.shape == (T, self.cfg.rope_dim) and mrope_sin.shape == (T, self.cfg.rope_dim)
+        self._set_slot_mrope(slot, mrope_cos, mrope_sin, next_rope_pos=next_rope_pos, start_pos=base_pos)
+      elif reset_slot and self._slot_rope_dirty[slot]:
+        self._reset_slot_rope(slot)
+
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
+    total_end_pos = base_pos + T
+    img_emb_off = 0
+
+    def _scatter_chunk_embeds(sub_toks: list[int]) -> np.ndarray:
+      nonlocal img_emb_off
+      emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+      if image_embeds is not None:
+        mask = (np.asarray(sub_toks, dtype=np.int64) == self.cfg.image_token_id)
+        cnt = int(np.count_nonzero(mask))
+        if cnt > 0:
+          emb_np[0, mask, :] = image_embeds[img_emb_off:img_emb_off + cnt]
+          img_emb_off += cnt
+      return emb_np
 
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
@@ -3134,9 +3514,6 @@ class Qwen4TinygradModel:
       launched = False
 
       def _maybe_sync_mtp_chunk(off_i: int, end_i: int, n_val: int, start_pos_i: int) -> None:
-        if not do_mtp_sync and not do_df2_sync:
-          return
-        pf_runner.sync()
         if do_mtp_sync:
           assert pf_runner.chunk_hx_buf is not None
           mtp_valid = (n_val - 1) if (end_i >= T) else n_val
@@ -3144,11 +3521,15 @@ class Qwen4TinygradModel:
             next_pad = np.zeros((chunk,), dtype=np.int32)
             next_pad[:mtp_valid] = tokens[off_i + 1:off_i + 1 + mtp_valid]
             self._mtp_prefill_kv(
-              next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, slot_id=slot,
+              next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid,
+              slot_id=slot, sync=False,
             )
         if do_df2_sync:
           assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
-          self.dflash2.ingest_taps(slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_val, src_batch_idx=0)
+          if (start_pos_i + n_val) > (total_end_pos - self.dflash2.win):
+            self.dflash2.ingest_taps(
+              slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_val, src_batch_idx=0, sync=False,
+            )
 
       def _abort_if_cancelled() -> None:
         if cancel_check is not None and cancel_check():
@@ -3158,6 +3539,10 @@ class Qwen4TinygradModel:
           self.token_histories[slot] = []
           self._slot_last_hyper_x[slot] = None
           self._slot_mtp_synced_pos[slot] = -1
+          if self.dflash2 is not None and slot < self.dflash2.max_batch:
+            self.dflash2.reset_slot(slot)
+          if self._slot_rope_dirty[slot]:
+            self._reset_slot_rope(slot)
           if slot == 0:
             self.seq_pos = 0
             self._last_hyper_x = None
@@ -3184,7 +3569,7 @@ class Qwen4TinygradModel:
             sub_toks = tokens[off:end]
             n_valid = len(sub_toks)
             start_pos_i = self.seq_positions[slot]
-            emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+            emb_np = _scatter_chunk_embeds(sub_toks)
             ple_raw_np = prefetcher.next()
             pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
             pf_runner.launch_slot(pf_jit, buf_slot)
@@ -3200,7 +3585,7 @@ class Qwen4TinygradModel:
           sub_toks = tokens[off:end]
           n_valid = len(sub_toks)
           start_pos_i = self.seq_positions[slot]
-          emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+          emb_np = _scatter_chunk_embeds(sub_toks)
           ple_raw_np = self._lookup_ple_raw([sub_toks], slot=slot)
           pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
           pf_runner.launch_slot(pf_jit, buf_slot)
@@ -3211,7 +3596,10 @@ class Qwen4TinygradModel:
           buf_slot ^= 1
       if slot == 0:
         self.seq_pos = self.seq_positions[0]
+      was_in_flight = pf_runner._in_flight
       last_hx = pf_runner.sync()
+      if (do_mtp_sync or do_df2_sync) and not was_in_flight:
+        self._sync_cuda_safe()
       hx_np = last_hx.numpy().reshape(-1).copy()
       self._slot_last_hyper_x[slot] = hx_np
       self._slot_mtp_synced_pos[slot] = (self.seq_positions[slot] - 1) if do_mtp_sync else -1
@@ -3231,13 +3619,19 @@ class Qwen4TinygradModel:
         self.token_histories[slot] = []
         self._slot_last_hyper_x[slot] = None
         self._slot_mtp_synced_pos[slot] = -1
+        if self._slot_rope_dirty[slot]:
+          self._reset_slot_rope(slot)
         if slot == 0:
           self.seq_pos = 0
           self._last_hyper_x = None
         raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
       pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
-      emb_t = Tensor(self._embed_np(np.asarray([[tok]], dtype=np.int64)), dtype=dtypes.float32, device=self.device)
+      emb_arr = self._embed_np(np.asarray([[tok]], dtype=np.int64))
+      if image_embeds is not None and int(tok) == self.cfg.image_token_id:
+        emb_arr[0, 0, :] = image_embeds[img_emb_off]
+        img_emb_off += 1
+      emb_t = Tensor(emb_arr, dtype=dtypes.float32, device=self.device)
       ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
       ple_t = (
         Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
@@ -3253,7 +3647,8 @@ class Qwen4TinygradModel:
         next_pad = np.array([tokens[idx_t + 1]], dtype=np.int32)
         self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
       if taps_1 is not None and self.dflash2 is not None:
-        self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
+        if (self.seq_positions[slot] + 1) > (total_end_pos - self.dflash2.win):
+          self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
       self.seq_positions[slot] += 1
       self.token_histories[slot].append(int(tok))
       logits = self._head_body(hx)
@@ -3277,6 +3672,10 @@ class Qwen4TinygradModel:
     sync_mtp: bool = False,
     sync_dflash2: bool = False,
     preloaded_ple_raw: np.ndarray | None = None,
+    image_embeds: np.ndarray | None = None,
+    mrope_cos: np.ndarray | None = None,
+    mrope_sin: np.ndarray | None = None,
+    next_rope_pos: int | None = None,
   ) -> tuple[int, Tensor | None]:
     """Run one prefill chunk (<= prefill_chunk_size tokens) on `slot` for decode-interleaved chunked prefill."""
     T = len(tokens)
@@ -3287,6 +3686,12 @@ class Qwen4TinygradModel:
       assert base_pos + T <= self.cfg.max_context, (
         f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={base_pos}, T={T})"
       )
+      if image_embeds is not None:
+        assert image_embeds.ndim == 2 and int(image_embeds.shape[1]) == self.cfg.hidden_size
+        n_img_expected = sum(1 for t in tokens if int(t) == self.cfg.image_token_id)
+        assert int(image_embeds.shape[0]) == n_img_expected, (
+          f"image_embeds rows ({image_embeds.shape[0]}) != <|image_pad|> count ({n_img_expected})"
+        )
       if (not reset_slot) and self._mtp_active_slots[slot]:
         self.sync_state_slot_to_base(slot)
       if reset_slot:
@@ -3304,6 +3709,15 @@ class Qwen4TinygradModel:
         if slot == 0:
           self.seq_pos = 0
           self._last_hyper_x = None
+      if mrope_cos is not None or mrope_sin is not None or (reset_slot and self._slot_rope_dirty[slot]):
+        if self.use_cuda_graph and self._prefill_runner is not None and self._prefill_runner._in_flight:
+          self._prefill_runner.sync()
+        if mrope_cos is not None or mrope_sin is not None:
+          assert mrope_cos is not None and mrope_sin is not None
+          assert mrope_cos.shape == (T, self.cfg.rope_dim) and mrope_sin.shape == (T, self.cfg.rope_dim)
+          self._set_slot_mrope(slot, mrope_cos, mrope_sin, next_rope_pos=next_rope_pos, start_pos=base_pos)
+        elif reset_slot and self._slot_rope_dirty[slot]:
+          self._reset_slot_rope(slot)
 
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
@@ -3312,14 +3726,28 @@ class Qwen4TinygradModel:
     sub_toks = tokens[offset:end]
     n_valid = len(sub_toks)
     start_pos_i = int(self.seq_positions[slot])
+    total_end_pos = start_pos_i + (T - offset)
+    img_off = (
+      int(np.count_nonzero(np.asarray(tokens[:offset], dtype=np.int64) == self.cfg.image_token_id))
+      if (image_embeds is not None and offset > 0) else 0
+    )
 
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
+      if offset == 0 and pf_runner._in_flight:
+        pf_runner.sync()
       emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+      if image_embeds is not None:
+        mask = (np.asarray(sub_toks, dtype=np.int64) == self.cfg.image_token_id)
+        cnt = int(np.count_nonzero(mask))
+        if cnt > 0:
+          assert img_off + cnt <= int(image_embeds.shape[0])
+          emb_np[0, mask, :] = image_embeds[img_off:img_off + cnt]
       ple_raw_np = preloaded_ple_raw if preloaded_ple_raw is not None else self._lookup_ple_raw([sub_toks], slot=slot)
-      pf_runner.stage_slot(0, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
-      pf_runner.launch_slot(pf_jit, 0)
-      last_hx = pf_runner.sync()
+      buf_slot = self._one_chunk_buf_slot
+      self._one_chunk_buf_slot ^= 1
+      pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
+      pf_runner.launch_slot(pf_jit, buf_slot)
       if do_mtp_sync:
         assert pf_runner.chunk_hx_buf is not None
         mtp_valid = (n_valid - 1) if (end >= T) else n_valid
@@ -3327,16 +3755,24 @@ class Qwen4TinygradModel:
           next_pad = np.zeros((chunk,), dtype=np.int32)
           next_pad[:mtp_valid] = tokens[offset + 1:offset + 1 + mtp_valid]
           self._mtp_prefill_kv(
-            next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, slot_id=slot,
+            next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid,
+            slot_id=slot, sync=False,
           )
       if do_df2_sync:
         assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
-        self.dflash2.ingest_taps(slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_valid, src_batch_idx=0)
+        if (start_pos_i + n_valid) > (total_end_pos - self.dflash2.win):
+          self.dflash2.ingest_taps(
+            slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_valid, src_batch_idx=0, sync=False,
+          )
       self.seq_positions[slot] += n_valid
       self.token_histories[slot].extend(sub_toks)
       if slot == 0:
         self.seq_pos = self.seq_positions[0]
       if end >= T:
+        was_in_flight = pf_runner._in_flight
+        last_hx = pf_runner.sync()
+        if (do_mtp_sync or do_df2_sync) and not was_in_flight:
+          self._sync_cuda_safe()
         hx_np = last_hx.numpy().reshape(-1).copy()
         self._slot_last_hyper_x[slot] = hx_np
         self._slot_mtp_synced_pos[slot] = (self.seq_positions[slot] - 1) if do_mtp_sync else -1
@@ -3350,11 +3786,16 @@ class Qwen4TinygradModel:
       Tensor.zeros((1, 1, self.dflash2.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
       if (do_df2_sync and self.dflash2 is not None) else None
     )
+    img_cur = img_off
     for idx_rel, tok in enumerate(sub_toks):
       idx_abs = offset + idx_rel
       pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
-      emb_t = Tensor(self._embed_np(np.asarray([[tok]], dtype=np.int64)), dtype=dtypes.float32, device=self.device)
+      emb_arr = self._embed_np(np.asarray([[tok]], dtype=np.int64))
+      if image_embeds is not None and int(tok) == self.cfg.image_token_id:
+        emb_arr[0, 0, :] = image_embeds[img_cur]
+        img_cur += 1
+      emb_t = Tensor(emb_arr, dtype=dtypes.float32, device=self.device)
       ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
       ple_t = (
         Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
@@ -3370,7 +3811,8 @@ class Qwen4TinygradModel:
         next_pad = np.array([tokens[idx_abs + 1]], dtype=np.int32)
         self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
       if taps_1 is not None and self.dflash2 is not None:
-        self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
+        if (self.seq_positions[slot] + 1) > (total_end_pos - self.dflash2.win):
+          self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
       self.seq_positions[slot] += 1
       self.token_histories[slot].append(int(tok))
     if slot == 0:
@@ -3597,12 +4039,13 @@ class Qwen4TinygradModel:
         if self.mtp is None:
           return
         assert pf_runner.chunk_hx_buf is not None
-        pf_runner.sync()
         mtp_valid = (n_val - 1) if (end_i >= T) else n_val
         if mtp_valid > 0:
           next_pad = np.zeros((chunk,), dtype=np.int32)
           next_pad[:mtp_valid] = batch_tokens[0][off_i + 1:off_i + 1 + mtp_valid]
-          self._mtp_prefill_kv(next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid)
+          self._mtp_prefill_kv(
+            next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, sync=False,
+          )
 
       if self.ple_storage is not None and self.ple_meta is not None and T > chunk:
         n_prev = len(self.ple_meta["multipliers"]) - 1
@@ -3647,7 +4090,10 @@ class Qwen4TinygradModel:
           self.token_histories[0].extend(sub_toks)
           slot ^= 1
       self.seq_positions[0] = self.seq_pos
+      was_in_flight = pf_runner._in_flight
       last_hx = pf_runner.sync()
+      if self.mtp is not None and not was_in_flight:
+        self._sync_cuda_safe()
       if self.mtp is not None:
         hx_np = last_hx.numpy().reshape(-1).copy()
         self._last_hyper_x = hx_np
@@ -4336,6 +4782,8 @@ class Qwen4TinygradModel:
     self._mtp_prev_emitted_slots[slot] = []
     self._mtp_active_slots[slot] = False
     self._dflash2_active_slots[slot] = False
+    if self._slot_rope_dirty[slot]:
+      self._reset_slot_rope(slot)
 
     dev = Device[self.device]
     stream = dev.streams[0]
@@ -5583,6 +6031,7 @@ def load_qwen4_packed(
   verbose: bool = True,
   kv_format: str = "fp16",
   use_device_accept: bool = True,
+  enable_vision: bool = True,
 ) -> Qwen4TinygradModel:
   """Stream-load packed Qwen4-35B-A3B safetensors + O_DIRECT PLE with page-cache eviction."""
   t0 = time.perf_counter()
@@ -5819,6 +6268,19 @@ def load_qwen4_packed(
     df_cfg_raw = json.loads((Path(dflash2_dir) / "config.json").read_text(encoding="utf-8"))
     dflash2_t_v = int(df_cfg_raw.get("dflash_config", {}).get("block_size", 8))
 
+  vision_model: Qwen4VisionModel | None = None
+  if enable_vision and (root / "visual.safetensors").is_file() and ("vision_config" in raw_cfg):
+    t_vis = time.perf_counter()
+    vision_model = Qwen4VisionModel.from_packed_dir(root, device=device)
+    if verbose:
+      mi = read_meminfo_gib()
+      print(
+        f"[load] Vision tower loaded in {(time.perf_counter() - t_vis)*1e3:.1f} ms "
+        f"(depth={vision_model.cfg.depth}, H={vision_model.cfg.hidden_size}, out={vision_model.cfg.out_hidden_size}) "
+        f"| MemAvail={mi.get('MemAvailable', 0):.1f} GiB",
+        flush=True,
+      )
+
   model = Qwen4TinygradModel(
     cfg=cfg,
     embed_tokens_bf16=embed_tokens_u16,
@@ -5841,6 +6303,7 @@ def load_qwen4_packed(
     dflash2_t_v=dflash2_t_v,
     kv_format=kv_format,
     use_device_accept=use_device_accept,
+    vision=vision_model,
   )
   if dflash2_dir is not None:
     t_df = time.perf_counter()

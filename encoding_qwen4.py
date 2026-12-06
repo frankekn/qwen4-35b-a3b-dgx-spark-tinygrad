@@ -253,6 +253,53 @@ class Qwen4ChatEncoder:
             msgs = self._reorder_tool_results(msgs)
         return msgs
 
+    def collect_visuals(
+        self,
+        messages: list[dict],
+        *,
+        preserve_thinking: bool | None = True,
+    ) -> tuple[list[tuple[Any, bool]], list[Any]]:
+        """Harvest `(image_ref, is_raw_base64)` and video references in exact encoder reading order."""
+        images: list[tuple[Any, bool]] = []
+        videos: list[Any] = []
+        image_keys = ("image", "url", "path", "base64")
+        video_keys = ("video", "url", "path")
+        for m in self.normalize_messages(messages, preserve_thinking=preserve_thinking):
+            content = m.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, str):
+                    continue
+                if not isinstance(part, dict):
+                    raise ValueError(f"unsupported content part type: {type(part).__name__}")
+                ptype = part.get("type")
+                if ptype == "image":
+                    key = next((k for k in image_keys if k in part and part[k] is not None), None)
+                    if key is None:
+                        raise ValueError("malformed 'image' content part: expected image/url/path/base64")
+                    images.append((part[key], key == "base64"))
+                elif ptype == "image_url":
+                    info = part.get("image_url")
+                    ref = info.get("url") if isinstance(info, dict) else info
+                    if ref is None or (isinstance(ref, str) and not ref.strip()):
+                        raise ValueError("malformed 'image_url' content part: missing 'url'")
+                    images.append((ref, False))
+                elif ptype == "video":
+                    key = next((k for k in video_keys if k in part and part[k] is not None), None)
+                    if key is None:
+                        raise ValueError("malformed 'video' content part: expected video/url/path")
+                    videos.append(part[key])
+                elif ptype == "video_url":
+                    info = part.get("video_url")
+                    ref = info.get("url") if isinstance(info, dict) else info
+                    if ref is None:
+                        raise ValueError("malformed 'video_url' content part: missing 'url'")
+                    videos.append(ref)
+                elif ptype in ("audio", "audio_url"):
+                    raise ValueError(f"unsupported multimodal content type: {ptype!r}")
+        return images, videos
+
     def encode(
         self,
         messages: list[dict],
@@ -697,9 +744,14 @@ class Qwen4ChatEncoder:
                 if isinstance(part, str):
                     self._dt(segs, part, tag, trainable=trainable)
                     continue
+                if not isinstance(part, dict):
+                    raise ValueError(f"unsupported content part: {type(part).__name__}")
                 ptype = part.get("type")
                 if ptype == "text":
-                    self._dt(segs, part.get("text", ""), tag, trainable=trainable)
+                    txt = part.get("text", "")
+                    if not isinstance(txt, str):
+                        raise ValueError("text content part 'text' must be a string")
+                    self._dt(segs, txt, tag, trainable=trainable)
                 elif ptype in ("image", "image_url"):
                     self._sp(
                         segs, f"{VISION_START}{IMAGE_PAD}{VISION_END}", f"{tag}/image"

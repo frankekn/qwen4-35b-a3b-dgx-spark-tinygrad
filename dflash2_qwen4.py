@@ -121,6 +121,12 @@ class DFlash2Qwen4Drafter:
     self._h_ingest_meta: np.ndarray | None = None
     self._h_pf_meta: np.ndarray | None = None
     self._h_pf_pb: np.ndarray | None = None
+    self._blk_ingest_events: list[object] = []
+    self._blk_ingest_in_use: list[bool] = [False] * 4
+    self._blk_ingest_idx: int = 0
+    self._pf_ingest_events: list[object] = []
+    self._pf_ingest_in_use: list[bool] = [False] * 4
+    self._pf_ingest_idx: int = 0
     self._ingest_blk_graph: SimpleCUDAGraph | None = None
     self._draft_states: dict[int, tuple] = {}
     self._draft_states_short: dict[tuple[int, int], tuple] = {}
@@ -264,20 +270,32 @@ class DFlash2Qwen4Drafter:
       self.ring_from: list[int] = [0] * self.max_batch
       self.ring_end: list[int] = [0] * self.max_batch
 
-      # Ingest state for N <= block_size (CUDAGraph captured)
+      from tinygrad.runtime.autogen import cuda
+      from tinygrad.runtime.ops_cuda import check
+
+      check(cuda.cuCtxSetCurrent(dev_obj.context))
+      # Ingest state for N <= block_size (CUDAGraph captured; 4-slot event-guarded meta ring for sync=False)
       self._ingest_taps_buf = Tensor.zeros(
         self.block_size, self.num_taps, self.hidden_size, dtype=dtypes.bfloat16, device=dev,
       ).realize()
       self._ingest_meta_buf = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
-      self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (self.max_batch, 4), np.int32)
+      self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (4, 4), np.int32)
+      for _ in range(4):
+        ev_b = cuda.CUevent()
+        check(cuda.cuEventCreate(ctypes.byref(ev_b), cuda.CU_EVENT_DISABLE_TIMING))
+        self._blk_ingest_events.append(ev_b)
 
       self._ingest_blk_graph = self._build_ingest_blk_graph()
 
-      # Prefill chunk ingest state (TinyJit keyed by chunk buffer length N_buf)
+      # Prefill chunk ingest state (TinyJit keyed by chunk buffer length N_buf; 4-slot event-guarded meta ring)
       self._ingest_pf_meta = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
       self._ingest_pf_pb = Tensor.zeros(4, dtype=dtypes.int32, device=dev).realize()
-      self._h_pf_meta, self._p_pf_meta = _alloc_pinned_np(dev_obj, (4,), np.int32)
-      self._h_pf_pb, self._p_pf_pb = _alloc_pinned_np(dev_obj, (4,), np.int32)
+      self._h_pf_meta, self._p_pf_meta = _alloc_pinned_np(dev_obj, (4, 4), np.int32)
+      self._h_pf_pb, self._p_pf_pb = _alloc_pinned_np(dev_obj, (4, 4), np.int32)
+      for _ in range(4):
+        ev_p = cuda.CUevent()
+        check(cuda.cuEventCreate(ctypes.byref(ev_p), cuda.CU_EVENT_DISABLE_TIMING))
+        self._pf_ingest_events.append(ev_p)
       self._ingest_pf_jits: dict[int, TinyJit] = {}
     except BaseException:
       self.close()
@@ -331,10 +349,8 @@ class DFlash2Qwen4Drafter:
     for p in draft_ptrs:
       _free_pinned_ptr(dev_obj, p)
     self.max_batch = new_b
-    self._h_ingest_meta = None
-    _free_pinned_ptr(dev_obj, self._p_ingest_meta)
-    self._p_ingest_meta = None
-    self._h_ingest_meta, self._p_ingest_meta = _alloc_pinned_np(dev_obj, (self.max_batch, 4), np.int32)
+    self._blk_ingest_in_use = [False] * 4
+    self._pf_ingest_in_use = [False] * 4
     self.ring_bf16 = Tensor.zeros(
       self.max_batch, self.n_layers, 2, self.win, self.kv_heads, self.head_dim,
       dtype=dtypes.bfloat16, device=self.device,
@@ -391,13 +407,20 @@ class DFlash2Qwen4Drafter:
     check(cuda.cuCtxSetCurrent(dev.context))
     row_bytes = self.num_taps * self.hidden_size * 2
     if n_valid <= self.block_size:
+      bi = self._blk_ingest_idx
+      if self._blk_ingest_in_use[bi]:
+        check(cuda.cuEventSynchronize(self._blk_ingest_events[bi]))
+        self._blk_ingest_in_use[bi] = False
       src_base = taps_bf16.uop.buffer._buf
       src_ptr = (int(src_base.value) if hasattr(src_base, "value") else int(src_base)) + src_batch_idx * int(taps_bf16.shape[1]) * row_bytes
       dst_base = self._ingest_taps_buf.uop.buffer._buf
       dst_ptr = int(dst_base.value) if hasattr(dst_base, "value") else int(dst_base)
       check(cuda.cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, n_valid * row_bytes, stream))
-      self._h_ingest_meta[slot_id, :] = (int(slot_id), int(pos0), int(n_valid), 0)
-      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_meta_buf.uop.buffer._buf, self._h_ingest_meta[slot_id].ctypes.data, 16, stream))
+      self._h_ingest_meta[bi, :] = (int(slot_id), int(pos0), int(n_valid), 0)
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_meta_buf.uop.buffer._buf, self._h_ingest_meta[bi].ctypes.data, 16, stream))
+      check(cuda.cuEventRecord(self._blk_ingest_events[bi], stream))
+      self._blk_ingest_in_use[bi] = True
+      self._blk_ingest_idx = (bi + 1) & 3
       self._ingest_blk_graph.run()
       if sync:
         check(cuda.cuStreamSynchronize(stream))
@@ -405,12 +428,20 @@ class DFlash2Qwen4Drafter:
       assert src_batch_idx == 0 and int(taps_bf16.shape[0]) == 1
       n_buf = int(taps_bf16.shape[1])
       assert n_valid <= n_buf
-      self._h_pf_pb[:] = (0, int(n_valid), 0, 0)
-      self._h_pf_meta[:] = (int(slot_id), int(pos0), int(n_valid), 0)
-      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_pb.uop.buffer._buf, self._h_pf_pb.ctypes.data, 16, stream))
-      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_meta.uop.buffer._buf, self._h_pf_meta.ctypes.data, 16, stream))
+      pi = self._pf_ingest_idx
+      if self._pf_ingest_in_use[pi]:
+        check(cuda.cuEventSynchronize(self._pf_ingest_events[pi]))
+        self._pf_ingest_in_use[pi] = False
+      self._h_pf_pb[pi, :] = (0, int(n_valid), 0, 0)
+      self._h_pf_meta[pi, :] = (int(slot_id), int(pos0), int(n_valid), 0)
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_pb.uop.buffer._buf, self._h_pf_pb[pi].ctypes.data, 16, stream))
+      check(cuda.cuMemcpyHtoDAsync_v2(self._ingest_pf_meta.uop.buffer._buf, self._h_pf_meta[pi].ctypes.data, 16, stream))
+      check(cuda.cuEventRecord(self._pf_ingest_events[pi], stream))
+      self._pf_ingest_in_use[pi] = True
+      self._pf_ingest_idx = (pi + 1) & 3
       self._get_ingest_pf_jit(n_buf)(taps_bf16)
-      dev.synchronize()
+      if sync:
+        check(cuda.cuStreamSynchronize(stream))
     self.ring_end[slot_id] = pos0 + n_valid
 
   def _ensure_ingest_batch_state(self, S: int, t_cap: int):
@@ -811,6 +842,21 @@ class DFlash2Qwen4Drafter:
     self._h_ingest_meta = None
     self._h_pf_meta = None
     self._h_pf_pb = None
+    self._blk_ingest_in_use = [False] * 4
+    self._pf_ingest_in_use = [False] * 4
+    for ev_list in (getattr(self, "_blk_ingest_events", ()), getattr(self, "_pf_ingest_events", ())):
+      for ev in ev_list:
+        try:
+          if dev_obj is not None:
+            from tinygrad.runtime.autogen import cuda
+            cuda.cuCtxSetCurrent(dev_obj.context)
+            cuda.cuEventDestroy_v2(ev)
+        except Exception:
+          pass
+    if hasattr(self, "_blk_ingest_events"):
+      self._blk_ingest_events.clear()
+    if hasattr(self, "_pf_ingest_events"):
+      self._pf_ingest_events.clear()
     if dev_obj is not None:
       _free_pinned_ptr(dev_obj, getattr(self, "_p_ingest_meta", None))
       _free_pinned_ptr(dev_obj, getattr(self, "_p_pf_meta", None))

@@ -38,10 +38,11 @@ Optional: Built-in 1-layer Hybrid MTP head OR standalone 5-layer DFlash2 drafter
 
 ### Packed Artifact Breakdown (`41.02 GiB` Total)
 
-Built by `pack_qwen4.py` (skipping vision towers unless `--include-vision`):
+Built by `pack_qwen4.py` (vision tower skipped unless `--include-vision` or appended standalone via `--pack-vision`):
 
 - **GPU Weight Shards (23 safetensors shards)**: **`21.347 GiB`** (all 40 layers + 1L Hybrid MTP + `embed_tokens` + `lm_head`).
 - **NVMe PLE Flat Table (`ple_packed_mxfp8.bin`)**: **`19.670 GiB`** (`160,003,584` rows x `132 B`).
+- **Optional Vision Tower (`visual.safetensors`, `v0.2.0`)**: **`851.8 MiB`** (`893,179,592` B, 333 BF16 `model.visual.*` tensors plus `preprocessor_config.json` and `processor_config.json`), streamed independently via `python pack_qwen4.py --pack-vision` or packed alongside base weights via `--include-vision`.
 - **Verified Quantization Cosine Floor (`pack_report.json`)**:
   - NVFP4 routed experts (`123/123` tensors): `min cos = 0.995468`
   - MXFP8 dense projections (`328/328` tensors): `min cos = 0.999611`
@@ -49,7 +50,9 @@ Built by `pack_qwen4.py` (skipping vision towers unless `--include-vision`):
 
 ## 3. Kernel Suite Map
 
-`cuda_kernels_qwen4.py` (`12,179` LOC, `99` CUDA template definitions) paired with `bf16x_qwen4.py` (`1,691` LOC) and `quant_sm121.py` (`350` LOC) forms **132 audited `sm_121a` CUDA/PTX kernels**, every one verified at `0B/0B` PTXAS register spills via `test_m0_qwen4.py::test_02_sm121a_zero_spill_audit`.
+`cuda_kernels_qwen4.py` (`16,925` LOC) paired with `bf16x_qwen4.py` (`1,872` LOC), `vision_qwen4.py` (`1,825` LOC), and `quant_sm121.py` (`350` LOC) executes across `sm_121a` CUDA/PTX kernels verified at `0B/0B` PTXAS register spills (`141/141` `test_m0_qwen4.py`, `25/25` `eval_gb10.py --mode static`, `26/26` Batched DFlash2, `6/6` `test_hibana_ideas_qwen4.py`, and 7 additional `v0.2.0` prefill/vision kernels audited via `nvcc --ptxas-options=-v`).
+
+In `v0.2.0`, prefill adds SM121 BF16 Tensor Core GEMMs (`build_bf16_gemm_exact_src` / `build_bf16_gemm_tc_src`), vectorized `bf16x_hc_up_32x128`, optimized `q4_nvfp4_moe_t64_bf16tc_gu/dn`, `gdn_chunk_state_tf32o`, `conv1d_silu_par`, `moe_wsum_add_1c`, and `quant_mxfp8_opt`, while Vision/MRoPE adds ViT attention/RoPE (`q4_vit_qkv_rope`, `q4_vit_flash_attn`) and per-slot `ROPE_SLOT_STRIDE` support in QSA RoPE kernels.
 
 | Module & Line Range | Section / Functional Group | Key Kernels & Responsibilities |
 |---|---|---|
@@ -162,8 +165,12 @@ The repository enforces two cleanly separated execution contracts so core model 
   - Speculative decoding is opt-in via `--mtp` (`K=2`, `verify_moe=grouped`, `draft_lm_head=nvfp4`) or `--dflash2 <dir>`.
   - Multi-way batching (`generate_batch_greedy()` / `--bench-batch 1,2,4,8`) uses unified `batch_meta` heterogeneous-position graphs and automatically frees old KV buffers on `batch_size` resize.
 - **Contract B (OpenAI HTTP Server: `server_qwen4.py` / `serve.sh`)**:
-  - Defaults to `max_context=262144`, `max_batch=4`, `mtp=True (K=2)` (superseded when `--dflash2` is passed), `PrefixCheckpointCache` (`16` entries / `4.0 GiB`), chunked prefill interleaving (`1024`-token chunks interleaved between active decode steps to prevent head-of-line blocking), and Qwen4 thinking defaults (`default_reasoning_effort=high`, `default_max_tokens=16384`, `default_temperature=0.6`, `default_top_p=0.95`, `default_top_k=20`).
+  - Defaults to `max_context=262144`, `max_batch=4`, `prefill_chunk=1024`, `mtp=True (K=2)` (superseded when `--dflash2` is passed), `PrefixCheckpointCache` (`16` entries / `4.0 GiB`), chunked prefill interleaving (`1024`-token chunks interleaved between active decode steps to prevent head-of-line blocking), native Vision (`--vision` auto-loaded when `visual.safetensors` is present; opt-out via `--no-vision`; `--allow-local-images` defaults to true only on loopback binds), and Qwen4 thinking defaults (`default_reasoning_effort=high`, `default_max_tokens=16384`, `default_temperature=0.6`, `serve.sh` `DEFAULT_THINKING_TEMPERATURE=0.9`, `default_top_p=0.95`, `default_top_k=20`).
+  - **Split Thinking / Output Temperature (`v0.2.0`)**: Per-request `"thinking_temperature"` (`null` disables) and CLI `--default-thinking-temperature` apply a higher sampling temperature only while `req.in_thinking` is true, automatically switching back to `temperature` once `</think>` closes. Explicit greedy requests (`temperature=0.0` or `top_k=1`) are never overridden.
   - **GPU Exact Top-64 Sampling**: Inside the CUDA Graph, `cuda_topk_batch_f32` (`K=64`) returns sorted top-64 probabilities/indices so requests with `temperature > 0`, `1 <= top_k <= 64`, and no frequency/presence/repetition penalties avoid `4–12 MB` FP32 logits DtoH transfers. Explicit `top_k=0`, `top_k > 64`, or any penalty falls back automatically to full 248,320-vocab FP32 sampling.
+- **Native Multimodal Vision & 3D Interleaved MRoPE (`vision_qwen4.py`, `v0.2.0`)**:
+  - **Zero-Dependency Image Pipeline**: Decodes base64 data URLs, HTTP(S) URLs, and (when allowed) local images via optional `PIL` or system shared libraries (`libjpeg.so.8`, `libpng16.so.16` + pure-Python fallback, `libwebp.so.7`, BMP/PPM), resizes with Catmull-Rom antialiased bicubic interpolation, and runs the 27-layer `Qwen4VisionModel` (`H=1152`, `2x2` spatial merger -> `2048`) with `q4_vit_qkv_rope` and `q4_vit_flash_attn`.
+  - **3D MRoPE & Prefill Integration**: `compute_rope_index` and `compute_interleaved_mrope_cos_sin` write per-slot cosine/sine tables (`rope_slot_stride`, guarded by `pf_runner.sync()` before host table writes) for QSA layers, scatter vision embeddings at `<|image_pad|>` while preserving raw `input_ids` for NVMe PLE lookup, and bypass text-only radix prefix reuse for multimodal requests to isolate visual embeddings cleanly across concurrent slots.
 - **Shared Contracts**:
   - **Stop tokens**: Default `stop_ids = {eos_token_id, eot_token_id} = {248044, 248046}` whenever unspecified.
   - **Prefill precision**: `prefill_w4a4_moe=False`, `prefill_chunk_size=1024` (W8A8 MXFP8 dense + lossless W4A16 BF16-TC MoE; bit-identical across `chunk=256/512/1024`). Experimental W4A4 FP4-TC MoE remains opt-in via `prefill_w4a4_moe=True`.

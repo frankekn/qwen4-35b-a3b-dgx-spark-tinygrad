@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -56,6 +57,24 @@ from model_qwen4 import (
 )
 from ple_nvme import batch_row_ids, count_resident_pages
 from tokenizer_qwen4 import Qwen4Tokenizer, load_qwen4_tokenizer
+from vision_qwen4 import (
+  compute_interleaved_mrope_cos_sin,
+  compute_rope_index,
+  expand_image_pad_ids,
+  load_image_rgb,
+  preprocess_images,
+)
+
+_UNSET = object()
+
+
+def _validate_temperature(val: typing.Any, name: str = "temperature") -> float:
+  if isinstance(val, bool) or not isinstance(val, (int, float)):
+    raise ValueError(f"{name} must be a non-negative number, got {val!r}")
+  fval = float(val)
+  if not math.isfinite(fval) or fval < 0.0:
+    raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+  return fval
 
 
 _REASONING_EFFORT_MAP: dict[str, str] = {
@@ -275,6 +294,7 @@ class _GenRequest:
   stop_ids: set[int]
   cancel_ev: threading.Event
   expect_think: bool = False
+  thinking_temperature: float | None = None
   out_q: queue.Queue[tuple[str, typing.Any]] = field(default_factory=queue.Queue)
 
   # Worker-owned state
@@ -310,6 +330,13 @@ class _GenRequest:
   ple_next_off: int = -1
   ple_prefetch_thread: threading.Thread | None = None
   ple_prefetch_res: np.ndarray | None = None
+  pixel_values: np.ndarray | None = None
+  image_grid_thw: np.ndarray | None = None
+  image_embeds: np.ndarray | None = None
+  mrope_cos: np.ndarray | None = None
+  mrope_sin: np.ndarray | None = None
+  next_rope_pos: int | None = None
+  is_multimodal: bool = False
 
 
 class Qwen4ServerEngine:
@@ -329,6 +356,7 @@ class Qwen4ServerEngine:
     default_reasoning_effort: str = "high",
     default_max_tokens: int = 16384,
     default_temperature: float = 0.6,
+    default_thinking_temperature: float | None = None,
     default_top_p: float = 0.95,
     default_top_k: int = 20,
     draft_lm_head_mode: str = "nvfp4",
@@ -337,11 +365,13 @@ class Qwen4ServerEngine:
     min_prefix_cache_tokens: int = 64,
     prefix_ssd_dir: Path | None = None,
     prefix_ssd_gb: float = 0.0,
+    allow_local_images: bool = True,
   ):
     self.model = model
     self.tok = tok
     self.model_alias = model_alias
     self.max_batch = max(1, int(max_batch))
+    self.allow_local_images = bool(allow_local_images)
     self.use_dflash2 = bool(use_dflash2 and model.dflash2 is not None)
     self.dflash2_adaptive_tv = bool(dflash2_adaptive_tv and self.use_dflash2)
     self.use_mtp = False if self.use_dflash2 else bool(use_mtp and model.mtp is not None)
@@ -349,6 +379,10 @@ class Qwen4ServerEngine:
     self.default_reasoning_effort = default_reasoning_effort
     self.default_max_tokens = int(default_max_tokens)
     self.default_temperature = float(default_temperature)
+    self.default_thinking_temperature = (
+      _validate_temperature(default_thinking_temperature, "default_thinking_temperature")
+      if default_thinking_temperature is not None else None
+    )
     self.default_top_p = float(default_top_p)
     self.default_top_k = int(default_top_k)
     self.draft_lm_head_mode = draft_lm_head_mode
@@ -363,6 +397,7 @@ class Qwen4ServerEngine:
       ssd_dir=prefix_ssd_dir,
       ssd_max_bytes=int(ssd_gb_eff * (1024**3)),
     )
+    self._think_open_id = _control_token_id(tok, THINK_O)
     self._think_close_id = _control_token_id(tok, THINK_C)
 
     if self.model.batch_size != self.max_batch:
@@ -499,6 +534,12 @@ class Qwen4ServerEngine:
         toks = [5] * b_eff
         for _ in range(3):
           toks, _, _ = self.model.decode_slots_batch_step(sids, toks, return_logits=False)
+    # 5. Warm Vision tower if loaded
+    if self.model.vision is not None:
+      p_sz = self.model.vision.proc_cfg.patch_size * self.model.vision.proc_cfg.merge_size
+      dummy_img = np.zeros((p_sz, p_sz, 3), dtype=np.uint8)
+      pv_w, grid_w = preprocess_images([dummy_img], self.model.vision.proc_cfg)
+      _ = self.model.encode_images_np(pv_w, grid_w)
     # Clear logical slot bookkeeping without destroying captured CUDA graphs
     self.model.reset(self.max_batch)
     dt = time.perf_counter() - t0
@@ -605,8 +646,11 @@ class Qwen4ServerEngine:
       "model": self.model_alias,
       "max_context": self.model.cfg.max_context,
       "max_batch": self.max_batch,
+      "prefill_chunk": self.model.prefill_chunk_size,
       "kv_format": self.model.kv_format,
       "device_accept": self.model.use_device_accept,
+      "vision": bool(self.model.vision is not None),
+      "default_thinking_temperature": self.default_thinking_temperature,
       "mtp": self.use_mtp,
       "mtp_k": self.model.mtp_k if self.use_mtp else 0,
       "dflash2": self.use_dflash2,
@@ -659,6 +703,12 @@ class Qwen4ServerEngine:
     req_id: str,
     expect_think: bool = False,
     ignore_eos: bool = False,
+    thinking_temperature: typing.Any = _UNSET,
+    pixel_values: np.ndarray | None = None,
+    image_grid_thw: np.ndarray | None = None,
+    mrope_cos: np.ndarray | None = None,
+    mrope_sin: np.ndarray | None = None,
+    next_rope_pos: int | None = None,
   ) -> _GenRequest:
     if not prompt_ids:
       raise ValueError("Prompt must contain at least 1 token")
@@ -668,12 +718,22 @@ class Qwen4ServerEngine:
       )
     if max_tokens < 1:
       raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
-    if temperature < 0.0:
-      raise ValueError(f"temperature must be >= 0, got {temperature}")
+    temp_val = _validate_temperature(temperature, "temperature")
     if not (0.0 < top_p <= 1.0):
       raise ValueError(f"top_p must be in (0, 1], got {top_p}")
-    eff_temp = 0.0 if int(top_k) == 1 else float(temperature)
+    eff_temp = 0.0 if int(top_k) == 1 else temp_val
+    if thinking_temperature is _UNSET:
+      eff_think_temp = self.default_thinking_temperature if eff_temp > 0.0 else None
+    elif thinking_temperature is None:
+      eff_think_temp = None
+    else:
+      t_val = _validate_temperature(thinking_temperature, "thinking_temperature")
+      eff_think_temp = 0.0 if int(top_k) == 1 else t_val
     rng = np.random.default_rng(int(seed) if seed is not None else None)
+    is_mm = bool(
+      (pixel_values is not None and len(pixel_values) > 0)
+      or (image_grid_thw is not None and len(image_grid_thw) > 0)
+    )
     req = _GenRequest(
       req_id=req_id,
       prompt_ids=list(prompt_ids),
@@ -688,7 +748,14 @@ class Qwen4ServerEngine:
       stop_ids=set() if ignore_eos else {self.tok.eos_id, self.tok.eot_id},
       cancel_ev=cancel_ev,
       expect_think=bool(expect_think),
+      thinking_temperature=eff_think_temp,
       in_thinking=bool(expect_think),
+      pixel_values=pixel_values,
+      image_grid_thw=image_grid_thw,
+      mrope_cos=mrope_cos,
+      mrope_sin=mrope_sin,
+      next_rope_pos=next_rope_pos,
+      is_multimodal=is_mm,
     )
     with self._cond:
       if self._stop or self._stop_ev.is_set():
@@ -708,9 +775,17 @@ class Qwen4ServerEngine:
         req.in_thinking = False
       else:
         req.reasoning_tokens += 1
+    elif self._think_open_id is not None and tid == self._think_open_id:
+      req.in_thinking = True
     req.last_tok = tid
     req.seen_tokens.add(tid)
     req.out_q.put(("token", tid))
+
+  @staticmethod
+  def _active_temperature(req: _GenRequest) -> float:
+    if req.thinking_temperature is not None and req.in_thinking:
+      return req.thinking_temperature
+    return req.temperature
 
   def _clear_chunk_ple_prefetch(self, req: _GenRequest) -> None:
     th = req.ple_prefetch_thread
@@ -783,6 +858,9 @@ class Qwen4ServerEngine:
       self.model._mtp_prev_emitted_slots[slot] = []
       if self.model.dflash2 is not None and slot < self.model.dflash2.max_batch:
         self.model.dflash2.reset_slot(slot)
+      if slot < len(self.model._slot_rope_dirty) and self.model._slot_rope_dirty[slot]:
+        self.model._sync_cuda_safe()
+        self.model._reset_slot_rope(slot)
       req.slot = -1
     t_now = time.perf_counter()
     pf_s = max(0.0, req.t_prefill_end - req.t_prefill_start) if req.t_prefill_end > 0.0 else 0.0
@@ -817,11 +895,12 @@ class Qwen4ServerEngine:
       f"df2={req.dflash2_steps}(acc={df2_acc:.2f},tv4={req.dflash2_tv4_steps}/tv6={req.dflash2_tv6_steps}/tv8={req.dflash2_tv8_steps})"
       if req.dflash2_steps > 0 else f"mtp={req.mtp_steps}(acc={avg_acc:.2f})"
     )
+    tt_log = f" think_temp={req.thinking_temperature}" if req.thinking_temperature is not None else ""
     print(
       f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
       f"comp={req.generated} think={req.reasoning_tokens} "
       f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
-      f"{spec_log} finish={finish_reason}",
+      f"{spec_log}{tt_log} finish={finish_reason}",
       flush=True,
     )
 
@@ -835,6 +914,8 @@ class Qwen4ServerEngine:
       "mtp_steps": req.mtp_steps,
       "avg_accepted": round(df2_acc if req.dflash2_steps > 0 else avg_acc, 3),
     }
+    if req.thinking_temperature is not None:
+      timings_obj["thinking_temperature"] = req.thinking_temperature
     if self.use_dflash2 or req.dflash2_steps > 0:
       timings_obj["dflash2_steps"] = req.dflash2_steps
       timings_obj["dflash2_avg_accepted"] = round(df2_acc, 3)
@@ -857,7 +938,7 @@ class Qwen4ServerEngine:
   def _sample_for(self, req: _GenRequest, logits_1d: np.ndarray) -> int:
     return sample_logits(
       logits_1d,
-      temperature=req.temperature,
+      temperature=self._active_temperature(req),
       top_p=req.top_p,
       top_k=req.top_k,
       min_p=req.min_p,
@@ -870,13 +951,13 @@ class Qwen4ServerEngine:
   def _needs_full_logits(self, req: _GenRequest) -> bool:
     if req.repetition_penalty < 1.0 or req.presence_penalty < 0.0:
       return True
-    if req.temperature > 0.0 and (req.top_k <= 0 or req.top_k > 64):
+    if self._active_temperature(req) > 0.0 and (req.top_k <= 0 or req.top_k > 64):
       return True
     return False
 
   def _needs_topk_sample(self, req: _GenRequest) -> bool:
     return (
-      req.temperature > 0.0
+      self._active_temperature(req) > 0.0
       and 1 <= req.top_k <= 64
       and req.repetition_penalty == 1.0
       and req.presence_penalty == 0.0
@@ -887,9 +968,15 @@ class Qwen4ServerEngine:
       self._prefilling_req = None
     slot = req.slot
     req.prefill_suffix = None
+    req.pixel_values = None
+    req.image_grid_thw = None
+    req.image_embeds = None
+    req.mrope_cos = None
+    req.mrope_sin = None
 
     if (
       capture_ckpt
+      and (not req.is_multimodal)
       and self.prefix_cache.enabled
       and len(req.prompt_ids) >= self.min_prefix_cache_tokens
       and req.cached_tokens < len(req.prompt_ids)
@@ -938,6 +1025,7 @@ class Qwen4ServerEngine:
     if self._prefilling_req is not None:
       req = self._prefilling_req
       if req.cancel_ev.is_set():
+        self.model._sync_cuda_safe()
         self._finish_req(req, "cancelled")
         return
       assert req.prefill_suffix is not None
@@ -951,10 +1039,12 @@ class Qwen4ServerEngine:
           sync_mtp=req.prefill_sync_mtp,
           sync_dflash2=req.prefill_sync_dflash2,
           preloaded_ple_raw=preloaded_ple,
+          image_embeds=req.image_embeds,
         )
         req.prefill_tokens_run += (new_off - req.prefill_offset)
         req.prefill_offset = new_off
       except Exception as e:
+        self.model._sync_cuda_safe()
         self._clear_chunk_ple_prefetch(req)
         self._prefilling_req = None
         req.slot = -1
@@ -995,10 +1085,14 @@ class Qwen4ServerEngine:
         require_dflash2=self.use_dflash2,
         allow_exact=True,
       )
-      if self.prefix_cache.enabled else None
+      if (self.prefix_cache.enabled and not req.is_multimodal) else None
     )
 
     try:
+      if req.is_multimodal and req.pixel_values is not None and req.image_embeds is None:
+        assert req.image_grid_thw is not None
+        req.image_embeds = self.model.encode_images_np(req.pixel_values, req.image_grid_thw)
+        req.pixel_values = None
       if ckpt is not None:
         cached_len = len(ckpt.tokens)
         req.cached_tokens = cached_len
@@ -1031,6 +1125,10 @@ class Qwen4ServerEngine:
           logits_t = self.model.prefill_slot(
             slot, req.prompt_ids, reset_slot=True, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
             cancel_check=req.cancel_ev.is_set,
+            image_embeds=req.image_embeds,
+            mrope_cos=req.mrope_cos,
+            mrope_sin=req.mrope_sin,
+            next_rope_pos=req.next_rope_pos,
           )
           req.prefill_tokens_run = len(req.prompt_ids)
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
@@ -1050,6 +1148,10 @@ class Qwen4ServerEngine:
         reset_slot=req.prefill_reset_slot,
         sync_mtp=req.prefill_sync_mtp,
         sync_dflash2=req.prefill_sync_dflash2,
+        image_embeds=req.image_embeds,
+        mrope_cos=req.mrope_cos,
+        mrope_sin=req.mrope_sin,
+        next_rope_pos=req.next_rope_pos,
       )
       req.prefill_tokens_run = new_off
       req.prefill_offset = new_off
@@ -1059,10 +1161,12 @@ class Qwen4ServerEngine:
         self._prefilling_req = req
         self._start_chunk_ple_prefetch(req)
     except PrefillCancelledError:
+      self.model._sync_cuda_safe()
       self._prefilling_req = None
       req.slot = -1
       self._finish_req(req, "cancelled")
     except Exception as e:
+      self.model._sync_cuda_safe()
       self._prefilling_req = None
       req.slot = -1
       req.out_q.put(("error", f"Prefill failed: {e}"))
@@ -1102,7 +1206,7 @@ class Qwen4ServerEngine:
             req.dflash2_tv = 4
           cur_tv = req.dflash2_tv
           param_dict = {
-            "temperature": req.temperature,
+            "temperature": self._active_temperature(req),
             "top_p": req.top_p,
             "top_k": req.top_k,
             "min_p": req.min_p,
@@ -1173,7 +1277,7 @@ class Qwen4ServerEngine:
           for s in df2_slots:
             req = self._active[s]
             params_by_slot[s] = {
-              "temperature": req.temperature,
+              "temperature": self._active_temperature(req),
               "top_p": req.top_p,
               "top_k": req.top_k,
               "min_p": req.min_p,
@@ -1284,7 +1388,7 @@ class Qwen4ServerEngine:
           if not self.model._mtp_active_slots[s]:
             self.model.seed_mtp_slot(s, req.last_tok)
           params_by_slot[s] = {
-            "temperature": req.temperature,
+            "temperature": self._active_temperature(req),
             "top_p": req.top_p,
             "top_k": req.top_k,
             "min_p": req.min_p,
@@ -1367,7 +1471,8 @@ class Qwen4ServerEngine:
             logits_batch = self.model.read_last_decode_logits(len(non_mtp_slots))
           next_tok = self._sample_for(req, logits_batch[idx])
         elif req.repetition_penalty != 1.0 or req.presence_penalty != 0.0:
-          k_cert = 1 if req.temperature <= 0.0 else req.top_k
+          act_temp = self._active_temperature(req)
+          k_cert = 1 if act_temp <= 0.0 else req.top_k
           cert = _certify_penalized_topk(
             topv[idx], topi[idx],
             top_k=k_cert,
@@ -1377,12 +1482,12 @@ class Qwen4ServerEngine:
           )
           if cert is not None:
             cv, ci = cert
-            if req.temperature <= 0.0:
+            if act_temp <= 0.0:
               next_tok = int(ci[0])
             else:
               next_tok = sample_from_topk(
                 cv, ci,
-                temperature=req.temperature, top_p=req.top_p, top_k=req.top_k, min_p=req.min_p, rng=req.rng,
+                temperature=act_temp, top_p=req.top_p, top_k=req.top_k, min_p=req.min_p, rng=req.rng,
               )
           else:
             if logits_batch is None:
@@ -1391,7 +1496,7 @@ class Qwen4ServerEngine:
         elif self._needs_topk_sample(req):
           next_tok = sample_from_topk(
             topv[idx], topi[idx],
-            temperature=req.temperature, top_p=req.top_p, top_k=req.top_k, min_p=req.min_p, rng=req.rng,
+            temperature=self._active_temperature(req), top_p=req.top_p, top_k=req.top_k, min_p=req.min_p, rng=req.rng,
           )
         else:
           next_tok = int(greedy_toks[idx])
@@ -1593,7 +1698,16 @@ def _make_handler(engine: Qwen4ServerEngine):
 
       raw_max = body.get("max_completion_tokens", body.get("max_tokens"))
       max_tokens = engine.default_max_tokens if raw_max is None else int(raw_max)
-      temperature = float(engine.default_temperature if body.get("temperature") is None else body["temperature"])
+      try:
+        raw_t = body.get("temperature")
+        temperature = engine.default_temperature if raw_t is None else _validate_temperature(raw_t, "temperature")
+        raw_tt = body.get("thinking_temperature", _UNSET)
+        thinking_temperature: typing.Any = (
+          _UNSET if raw_tt is _UNSET else (None if raw_tt is None else _validate_temperature(raw_tt, "thinking_temperature"))
+        )
+      except ValueError as e:
+        self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+        return
       top_p = float(engine.default_top_p if body.get("top_p") is None else body["top_p"])
       top_k = int(engine.default_top_k if body.get("top_k") is None else body["top_k"])
       if temperature >= 0.0 and top_k == 1:
@@ -1612,6 +1726,11 @@ def _make_handler(engine: Qwen4ServerEngine):
         stop_strs = []
 
       expect_think = False
+      req_pixel_values: np.ndarray | None = None
+      req_image_grid_thw: np.ndarray | None = None
+      req_mrope_cos: np.ndarray | None = None
+      req_mrope_sin: np.ndarray | None = None
+      req_next_rope_pos: int | None = None
       try:
         if is_chat:
           messages = body.get("messages")
@@ -1627,6 +1746,11 @@ def _make_handler(engine: Qwen4ServerEngine):
             raw_effort, en_think, default_effort=engine.default_reasoning_effort,
           )
           preserve_thinking = bool(body.get("preserve_thinking", ctk.get("preserve_thinking", True)))
+          image_refs, video_refs = engine.tok.chat_encoder.collect_visuals(
+            messages, preserve_thinking=preserve_thinking,
+          )
+          if video_refs:
+            raise ValueError("Video inputs are not supported")
           prompt_ids = engine.tok.render_messages(
             messages,
             tools=tools,
@@ -1634,6 +1758,37 @@ def _make_handler(engine: Qwen4ServerEngine):
             reasoning_effort=effort,
             preserve_thinking=preserve_thinking,
           )
+          if image_refs:
+            if engine.model.vision is None:
+              raise ValueError("Vision is disabled on this server (visual.safetensors not loaded)")
+            rgb_images = [
+              load_image_rgb(ref, allow_local_paths=engine.allow_local_images, is_raw_base64=is_raw_b64)
+              for ref, is_raw_b64 in image_refs
+            ]
+            req_pixel_values, req_image_grid_thw = preprocess_images(rgb_images, engine.model.vision.proc_cfg)
+            prompt_ids, mm_token_type_ids = expand_image_pad_ids(
+              prompt_ids,
+              req_image_grid_thw,
+              image_token_id=engine.model.cfg.image_token_id,
+              merge_size=engine.model.vision.cfg.spatial_merge_size,
+            )
+            if len(prompt_ids) > engine.model.cfg.max_context:
+              raise ValueError(
+                f"Expanded multimodal prompt length {len(prompt_ids)} exceeds max_context={engine.model.cfg.max_context}"
+              )
+            pos_ids, req_next_rope_pos, _ = compute_rope_index(
+              prompt_ids,
+              mm_token_type_ids,
+              req_image_grid_thw,
+              spatial_merge_size=engine.model.vision.cfg.spatial_merge_size,
+              start_position=0,
+            )
+            req_mrope_cos, req_mrope_sin = compute_interleaved_mrope_cos_sin(
+              pos_ids,
+              rope_theta=engine.model.cfg.rope_theta,
+              rope_dim=engine.model.cfg.rope_dim,
+              mrope_section=engine.model.cfg.mrope_section,
+            )
           expect_think = (effort != "off")
         else:
           prompt = body.get("prompt")
@@ -1665,6 +1820,12 @@ def _make_handler(engine: Qwen4ServerEngine):
           req_id=req_id,
           expect_think=expect_think,
           ignore_eos=ignore_eos,
+          thinking_temperature=thinking_temperature,
+          pixel_values=req_pixel_values,
+          image_grid_thw=req_image_grid_thw,
+          mrope_cos=req_mrope_cos,
+          mrope_sin=req_mrope_sin,
+          next_rope_pos=req_next_rope_pos,
         )
       except ValueError as e:
         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
@@ -1975,6 +2136,7 @@ def main() -> None:
   ap.add_argument("--port", type=int, default=8892)
   ap.add_argument("--max-context", "--max-ctx", dest="max_context", type=int, default=262144)
   ap.add_argument("--max-batch", type=int, default=4)
+  ap.add_argument("--prefill-chunk", type=int, default=1024)
   ap.add_argument("--mtp", dest="mtp", action="store_true", default=True)
   ap.add_argument("--no-mtp", dest="mtp", action="store_false")
   ap.add_argument("--mtp-k", type=int, default=2)
@@ -1988,6 +2150,7 @@ def main() -> None:
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
   ap.add_argument("--default-max-tokens", type=int, default=16384)
   ap.add_argument("--default-temperature", type=float, default=0.6)
+  ap.add_argument("--default-thinking-temperature", type=float, default=None)
   ap.add_argument("--default-top-p", type=float, default=0.95)
   ap.add_argument("--default-top-k", type=int, default=20)
   ap.add_argument("--max-checkpoints", type=int, default=16)
@@ -1997,11 +2160,24 @@ def main() -> None:
   ap.add_argument("--prefix-ssd-gb", type=float, default=0.0)
   ap.add_argument("--warmup", dest="warmup", action="store_true", default=True)
   ap.add_argument("--no-warmup", dest="warmup", action="store_false")
+  ap.add_argument("--vision", dest="vision", action="store_true", default=True)
+  ap.add_argument("--no-vision", dest="vision", action="store_false")
+  ap.add_argument("--allow-local-images", dest="allow_local_images", action="store_true", default=None)
+  ap.add_argument("--no-local-images", dest="allow_local_images", action="store_false")
   args = ap.parse_args()
 
   t0 = time.perf_counter()
+  if args.prefill_chunk < 1:
+    raise ValueError(f"--prefill-chunk must be >= 1, got {args.prefill_chunk}")
+  if args.default_thinking_temperature is not None:
+    _validate_temperature(args.default_thinking_temperature, "--default-thinking-temperature")
   use_dflash2 = args.dflash2 is not None
   enable_mtp = bool(args.mtp and not use_dflash2)
+  allow_local_images = (
+    bool(args.allow_local_images)
+    if args.allow_local_images is not None
+    else (args.host in ("127.0.0.1", "localhost", "::1"))
+  )
   tok = load_qwen4_tokenizer(args.model)
   model = load_qwen4_packed(
     args.model,
@@ -2009,6 +2185,7 @@ def main() -> None:
     ple_cache_mb=args.ple_cache_mb,
     device="CUDA",
     use_cuda_graph=True,
+    prefill_chunk_size=args.prefill_chunk,
     enable_mtp=enable_mtp,
     mtp_k=args.mtp_k,
     draft_lm_head_mode=args.draft_lm_head,
@@ -2017,6 +2194,7 @@ def main() -> None:
     dflash2_weight_fmt=args.dflash2_fmt,
     kv_format=args.kv_format,
     use_device_accept=(not args.no_device_accept),
+    enable_vision=args.vision,
   )
   ple_bin_path: Path | None = None
   if model.ple_meta is not None and "bin_file" in model.ple_meta:
@@ -2034,6 +2212,7 @@ def main() -> None:
     default_reasoning_effort=args.default_reasoning_effort,
     default_max_tokens=args.default_max_tokens,
     default_temperature=args.default_temperature,
+    default_thinking_temperature=args.default_thinking_temperature,
     default_top_p=args.default_top_p,
     default_top_k=args.default_top_k,
     draft_lm_head_mode=args.draft_lm_head,
@@ -2042,6 +2221,7 @@ def main() -> None:
     min_prefix_cache_tokens=args.min_prefix_cache_tokens,
     prefix_ssd_dir=args.prefix_ssd_dir,
     prefix_ssd_gb=args.prefix_ssd_gb,
+    allow_local_images=allow_local_images,
   )
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:
@@ -2084,10 +2264,12 @@ def main() -> None:
   print(
     f"[server] listening on http://{args.host}:{args.port} "
     f"(model={args.model_alias}, max_context={args.max_context}, max_batch={args.max_batch}, "
+    f"prefill_chunk={model.prefill_chunk_size}, "
     f"mtp={engine.use_mtp}, mtp_k={args.mtp_k if engine.use_mtp else 0}, "
     f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, "
     f"draft_lm_head={args.draft_lm_head}, "
-    f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens})",
+    f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens}, "
+    f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature})",
     flush=True,
   )
   try:

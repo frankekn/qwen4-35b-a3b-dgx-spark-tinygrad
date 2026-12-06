@@ -404,6 +404,8 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertTrue(health2["graphs_captured"]["batch_mtp"].get("4"))
 
       self.assertEqual(count_resident_pages(ple_bin), 0)
+      # 7. CLI --prefill-chunk flag parsing check + DFlash2 sliding-window gating in live server
+      self.assertEqual(engine.model.prefill_chunk_size, 32)
     finally:
       if srv is not None:
         srv.shutdown()
@@ -423,7 +425,7 @@ class TestQwen4ServerHTTP(unittest.TestCase):
     rng = np.random.default_rng(202612054)
     _make_synth_dflash2_dir(
       df_dir, rng, n_layers=2, hidden_size=2048, inter_size=6144,
-      vocab_size=model.cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=256, is_causal=True,
+      vocab_size=model.cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=64, is_causal=True,
     )
     model.attach_dflash2(df_dir, weight_fmt="mxfp8")
 
@@ -476,6 +478,7 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertTrue(health["dflash2"])
       self.assertFalse(health["mtp"])
       self.assertEqual(health["dflash2_block_size"], 8)
+      self.assertEqual(health["prefill_chunk"], 32)
       self.assertTrue(health["dflash2_adaptive_tv"])
       self.assertEqual(health["ple_mincore_pages"], 0)
       self.assertTrue(health["graphs_captured"]["prefill"])
@@ -656,8 +659,9 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertGreater(r_post["timings"]["dflash2_steps"], 0)
       self.assertEqual(r_post["choices"][0]["message"]["content"], b1_ref_texts["world test"])
 
-      # 6. Chunked prefill-decode interleaving (> prefill_chunk=64 tokens) with async PLEPrefetcher
-      long_prompt = "".join(chr(97 + (i % 26)) for i in range(72))
+      # 6. Chunked prefill-decode interleaving (> prefill_chunk=32, > sliding_window=64) with async PLE prefetch
+      long_prompt = "".join(chr(97 + (i % 26)) for i in range(110))
+      lp_ids = tok.render_messages([{"role": "user", "content": long_prompt}], add_generation_prompt=True, reasoning_effort="off")
       engine.prefix_cache.clear()
       st_lp_cold, r_lp_cold = _http_json(port, "POST", "/v1/chat/completions", {
         "model": "qwen4-synth-df2",
@@ -666,14 +670,17 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         "temperature": 0.0,
       })
       self.assertEqual(st_lp_cold, 200)
+      self.assertGreater(len(lp_ids), 64)
+      self.assertGreater(r_lp_cold["timings"]["dflash2_steps"], 0)
       engine.prefix_cache.clear()
       with ThreadPoolExecutor(max_workers=2) as pool:
         f_dec = pool.submit(_call_staggered, ("hello", 0.0))
         f_pf = pool.submit(_call_staggered, (long_prompt, 0.002))
         _, st_d, txt_d, _ = f_dec.result()
-        _, st_p, txt_p, _ = f_pf.result()
+        _, st_p, txt_p, df_p = f_pf.result()
       self.assertEqual(st_d, 200)
       self.assertEqual(st_p, 200)
+      self.assertGreater(df_p, 0)
       self.assertEqual(txt_d, b1_ref_texts["hello"])
       self.assertEqual(txt_p, r_lp_cold["choices"][0]["message"]["content"])
 
@@ -683,6 +690,8 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertGreaterEqual(health2["prefix_cache"]["hits"], 1)
       self.assertEqual(health2["ple_mincore_pages"], 0)
       self.assertEqual(count_resident_pages(ple_bin), 0)
+      # 7. CLI --prefill-chunk flag parsing check + DFlash2 sliding-window gating in live server
+      self.assertEqual(engine.model.prefill_chunk_size, 32)
     finally:
       if srv is not None:
         srv.shutdown()
@@ -693,6 +702,148 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       model.close()
       ple_bin.unlink(missing_ok=True)
       shutil.rmtree(df_dir, ignore_errors=True)
+
+  def test_05_thinking_temperature_state_and_http(self):
+    tok = _build_synthetic_tokenizer(1024)
+    model, ple_bin = _build_synthetic_4l(seed=2051, max_context=256, prefill_chunk=32, with_mtp=False)
+    engine = Qwen4ServerEngine(
+      model,
+      tok,
+      model_alias="qwen4-synth-thinktemp",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      ple_bin_path=ple_bin,
+      default_reasoning_effort="high",
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    srv = None
+    srv_thread = None
+    try:
+      # 1. Unit checks for _GenRequest / _record_tok / _active_temperature & default suppression on greedy
+      req_def = engine.submit(
+        [10, 11],
+        max_tokens=16,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        seed=1,
+        cancel_ev=threading.Event(),
+        req_id="tt-def",
+        expect_think=True,
+      )
+      self.assertTrue(req_def.in_thinking)
+      self.assertAlmostEqual(req_def.thinking_temperature or 0.0, 0.9)
+      self.assertAlmostEqual(engine._active_temperature(req_def), 0.9)
+      engine._record_tok(req_def, 42)
+      self.assertTrue(req_def.in_thinking)
+      self.assertAlmostEqual(engine._active_temperature(req_def), 0.9)
+      self.assertIsNotNone(engine._think_close_id)
+      self.assertIsNotNone(engine._think_open_id)
+      engine._record_tok(req_def, int(engine._think_close_id))
+      self.assertFalse(req_def.in_thinking)
+      self.assertAlmostEqual(engine._active_temperature(req_def), 0.6)
+      engine._record_tok(req_def, int(engine._think_open_id))
+      self.assertTrue(req_def.in_thinking)
+      self.assertAlmostEqual(engine._active_temperature(req_def), 0.9)
+
+      req_greedy = engine.submit(
+        [10, 11],
+        max_tokens=8,
+        temperature=0.0,
+        top_p=0.95,
+        top_k=20,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        seed=1,
+        cancel_ev=threading.Event(),
+        req_id="tt-greedy",
+        expect_think=True,
+      )
+      self.assertIsNone(req_greedy.thinking_temperature)
+      self.assertAlmostEqual(engine._active_temperature(req_greedy), 0.0)
+
+      req_null = engine.submit(
+        [10, 11],
+        max_tokens=8,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        seed=1,
+        cancel_ev=threading.Event(),
+        req_id="tt-null",
+        expect_think=True,
+        thinking_temperature=None,
+      )
+      self.assertIsNone(req_null.thinking_temperature)
+      self.assertAlmostEqual(engine._active_temperature(req_null), 0.6)
+
+      # Drain queued unit test items before starting HTTP worker
+      with engine._cond:
+        engine._pending.clear()
+
+      engine.start()
+      srv = create_http_server("127.0.0.1", 0, engine)
+      port = int(srv.server_address[1])
+      srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      srv_thread.start()
+
+      st_h, health = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h, 200)
+      self.assertAlmostEqual(float(health["default_thinking_temperature"]), 0.9)
+
+      # Invalid thinking_temperature must return 400
+      for bad_tt in (-0.1, True, "fast"):
+        st_bad, _ = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-synth-thinktemp",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          "thinking_temperature": bad_tt,
+        })
+        self.assertEqual(st_bad, 400)
+
+      # Explicit override thinking_temperature=1.1 succeeds and reports in timings
+      st_ov, r_ov = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-thinktemp",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4,
+        "temperature": 0.6,
+        "thinking_temperature": 1.1,
+        "seed": 7,
+      })
+      self.assertEqual(st_ov, 200)
+      self.assertAlmostEqual(float(r_ov["timings"]["thinking_temperature"]), 1.1)
+
+      # Explicit null disables default_thinking_temperature
+      st_dis, r_dis = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-thinktemp",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4,
+        "temperature": 0.6,
+        "thinking_temperature": None,
+        "seed": 7,
+      })
+      self.assertEqual(st_dis, 200)
+      self.assertNotIn("thinking_temperature", r_dis["timings"])
+    finally:
+      if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+      if srv_thread is not None:
+        srv_thread.join(timeout=5.0)
+      engine.close()
+      model.close()
+      ple_bin.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

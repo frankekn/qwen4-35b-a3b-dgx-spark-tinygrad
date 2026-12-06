@@ -51,9 +51,11 @@ ALLOWLIST_PY = (
   "ple_nvme.py",
   "prefix_radix.py",
   "server_qwen4.py",
+  "vision_qwen4.py",
   "test_dflash2_qwen4.py",
   "test_hibana_ideas_qwen4.py",
   "test_server_qwen4.py",
+  "test_vision_qwen4.py",
 )
 
 ALLOWLIST_DOCS = (
@@ -73,6 +75,7 @@ REGRESSION_SUITES = (
   "test_dflash2_qwen4.py",
   "test_batch_multiway_qwen4.py",
   "test_server_qwen4.py",
+  "test_vision_qwen4.py",
 )
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")

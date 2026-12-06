@@ -53,6 +53,7 @@ from cuda_kernels_qwen4 import (
   cuda_dflash2_accept_block,
   cuda_embed_lookup,
   cuda_expand_hyper_x,
+  cuda_fp32_to_bf16,
   cuda_gather_last_row,
   cuda_gather_last_valid_row_batch,
   cuda_gdn_recurrence_commit,
@@ -87,7 +88,9 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_moe_grouped_gate_up_silu,
   cuda_nvfp4_moe_splitgu_bf16tc,
   cuda_nvfp4_moe_tiled_bf16tc_down,
+  cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in,
   cuda_nvfp4_moe_tiled_bf16tc_gu,
+  cuda_nvfp4_moe_tiled_bf16tc_gu_bf16,
   cuda_nvfp4_ple_decode,
   cuda_nvfp4_sep_gemv,
   cuda_ple_gate_and_norm,
@@ -2335,6 +2338,23 @@ class Qwen4TinygradModel:
       return out.reshape(B, T, D)
 
     if is_prefill_graph and M >= 128 and D % 128 == 0 and cfg.moe_intermediate_size % 128 == 0 and _supports_hw_fp4(self.device):
+      if D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
+        tile_m = 128 if M >= 512 else 64
+        sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pos_buf, E=E, K=K, M=M, tile_m=tile_m)
+        x_bf16 = cuda_fp32_to_bf16(x2, pos_buf=pos_buf)
+        mid_rank = cuda_nvfp4_moe_tiled_bf16tc_gu_bf16(
+          w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+          w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+          x_bf16, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
+        )
+        d = cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in(
+          w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+          mid_rank, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
+        )
+        out = cuda_moe_weighted_sum_add(
+          d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pos_buf,
+        )
+        return out.reshape(B, T, D)
       sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pos_buf, E=E, K=K, M=M, tile_m=64)
       mid_rank = cuda_nvfp4_moe_tiled_bf16tc_gu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,

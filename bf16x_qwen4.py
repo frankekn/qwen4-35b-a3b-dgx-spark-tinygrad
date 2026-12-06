@@ -1636,6 +1636,346 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_BF16X_HC_DOWN_INJ_PF_NT2_BODY = """
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ mix_mid,
+    {inj_param}
+    const uint2* __restrict__ sm_buf,
+    const unsigned int* __restrict__ exp_buf,
+    const unsigned int* __restrict__ hdr_buf,
+    const uint4* __restrict__ raw_buf,
+    const {x_ct}* __restrict__ x{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int O = {O};
+  constexpr int LR = {LR};
+  constexpr int HC = {HC};
+  constexpr int HAS_INJ = {has_inj};
+  constexpr int I = {I};
+  constexpr int KT = {KT};
+  constexpr int N8 = (O + 7) / 8;
+  constexpr int WM = {WM};
+  constexpr int WN = {WN};
+  constexpr int MT = {MT};
+  constexpr int ROWS = WM * MT * 16;
+  constexpr int N8_CTA = WN * 2;
+  constexpr int CHUNKS = KT / 2;
+  constexpr int THREADS = WM * WN * 32;
+  constexpr float INV_HC = 1.0f / float(HC);
+
+  int n8_block = blockIdx.x * N8_CTA;
+  int m0 = blockIdx.y * ROWS;
+  int m_eff = {m_eff_expr};
+  if (m0 >= m_eff) return;
+  int active_rows = m_eff - m0;
+  if (active_rows > ROWS) active_rows = ROWS;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp / WN;
+  int wn = warp - wm * WN;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int n8_0 = n8_block + wn * 2;
+  int n8_1 = n8_0 + 1;
+  bool v0 = (n8_0 < N8), v1 = (n8_1 < N8);
+  unsigned long long t0_0 = v0 ? ((unsigned long long)n8_0 * (unsigned long long)KT) : 0ULL;
+  unsigned long long t0_1 = v1 ? ((unsigned long long)n8_1 * (unsigned long long)KT) : 0ULL;
+
+  __shared__ __align__(16) __nv_bfloat16 sh_x[2][ROWS][72];
+
+  auto stage_x = [&](int buf, int c) {{
+    int k_base = c * 64;
+    {stage_x_body}
+  }};
+
+  auto load_hdr = [&](int c) -> unsigned int {{
+    if (lane >= 4 || c >= CHUNKS) return 0u;
+    int j = lane >> 1;
+    int t = lane & 1;
+    bool vj = (j == 0) ? v0 : v1;
+    unsigned long long tb = (j == 0) ? t0_0 : t0_1;
+    return vj ? hdr_buf[tb + (unsigned long long)(c * 2 + t)] : 0u;
+  }};
+
+  float acc[MT][2][4];
+  #pragma unroll
+  for (int mi = 0; mi < MT; ++mi)
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+
+  unsigned int hc = load_hdr(0);
+  unsigned int hn = load_hdr(1);
+  uint4 c00 = make_uint4(0, 0, 0, 0), c01 = make_uint4(0, 0, 0, 0);
+  uint4 c10 = make_uint4(0, 0, 0, 0), c11 = make_uint4(0, 0, 0, 0);
+  if (v0) {{
+    unsigned int h0 = __shfl_sync(0xffffffffu, hc, 0);
+    unsigned int h1 = __shfl_sync(0xffffffffu, hc, 1);
+    c00 = bf16x_ldg(h0, raw_buf + (unsigned long long)(h0 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + t0_0 * 32ULL + lane, exp_buf + t0_0 * 32ULL + lane);
+    c01 = bf16x_ldg(h1, raw_buf + (unsigned long long)(h1 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_0 + 1ULL) * 32ULL + lane, exp_buf + (t0_0 + 1ULL) * 32ULL + lane);
+  }}
+  if (v1) {{
+    unsigned int h0 = __shfl_sync(0xffffffffu, hc, 2);
+    unsigned int h1 = __shfl_sync(0xffffffffu, hc, 3);
+    c10 = bf16x_ldg(h0, raw_buf + (unsigned long long)(h0 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + t0_1 * 32ULL + lane, exp_buf + t0_1 * 32ULL + lane);
+    c11 = bf16x_ldg(h1, raw_buf + (unsigned long long)(h1 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_1 + 1ULL) * 32ULL + lane, exp_buf + (t0_1 + 1ULL) * 32ULL + lane);
+  }}
+  stage_x(0, 0);
+  __syncthreads();
+
+  for (int c = 0; c < CHUNKS; ++c) {{
+    int cur_buf = c & 1;
+    uint4 n00, n01, n10, n11;
+    if (c + 1 < CHUNKS) {{
+      unsigned long long off = (unsigned long long)((c + 1) * 2);
+      if (v0) {{
+        unsigned int h0 = __shfl_sync(0xffffffffu, hn, 0);
+        unsigned int h1 = __shfl_sync(0xffffffffu, hn, 1);
+        n00 = bf16x_ldg(h0, raw_buf + (unsigned long long)(h0 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_0 + off) * 32ULL + lane, exp_buf + (t0_0 + off) * 32ULL + lane);
+        n01 = bf16x_ldg(h1, raw_buf + (unsigned long long)(h1 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_0 + off + 1ULL) * 32ULL + lane, exp_buf + (t0_0 + off + 1ULL) * 32ULL + lane);
+      }}
+      if (v1) {{
+        unsigned int h0 = __shfl_sync(0xffffffffu, hn, 2);
+        unsigned int h1 = __shfl_sync(0xffffffffu, hn, 3);
+        n10 = bf16x_ldg(h0, raw_buf + (unsigned long long)(h0 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_1 + off) * 32ULL + lane, exp_buf + (t0_1 + off) * 32ULL + lane);
+        n11 = bf16x_ldg(h1, raw_buf + (unsigned long long)(h1 & 0x7FFFFFFFu) * 32ULL + lane, sm_buf + (t0_1 + off + 1ULL) * 32ULL + lane, exp_buf + (t0_1 + off + 1ULL) * 32ULL + lane);
+      }}
+      stage_x(cur_buf ^ 1, c + 1);
+    }}
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {{
+      if (v0) {{
+        unsigned int h = __shfl_sync(0xffffffffu, hc, t);
+        uint4 v = (t == 0) ? c00 : c01;
+        uint4 bw = ((int)h < 0) ? v : bf16x_dec(v.x, v.y, v.z, h);
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {{
+          int k_sub = t * 32 + s * 16;
+          unsigned int b0 = (s == 0) ? bw.x : bw.z, b1 = (s == 0) ? bw.y : bw.w;
+          #pragma unroll
+          for (int mi = 0; mi < MT; ++mi) {{
+            int r = (wm * MT + mi) * 16 + gq;
+            const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r][k_sub]);
+            const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r + 8][k_sub]);
+            tc_mma_m16n8k16(acc[mi][0], sx0[lt], sx1[lt], sx0[4 + lt], sx1[4 + lt], b0, b1);
+          }}
+        }}
+      }}
+      if (v1) {{
+        unsigned int h = __shfl_sync(0xffffffffu, hc, 2 + t);
+        uint4 v = (t == 0) ? c10 : c11;
+        uint4 bw = ((int)h < 0) ? v : bf16x_dec(v.x, v.y, v.z, h);
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {{
+          int k_sub = t * 32 + s * 16;
+          unsigned int b0 = (s == 0) ? bw.x : bw.z, b1 = (s == 0) ? bw.y : bw.w;
+          #pragma unroll
+          for (int mi = 0; mi < MT; ++mi) {{
+            int r = (wm * MT + mi) * 16 + gq;
+            const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r][k_sub]);
+            const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&sh_x[cur_buf][r + 8][k_sub]);
+            tc_mma_m16n8k16(acc[mi][1], sx0[lt], sx1[lt], sx0[4 + lt], sx1[4 + lt], b0, b1);
+          }}
+        }}
+      }}
+    }}
+    if (c + 1 < CHUNKS) {{
+      c00 = n00; c01 = n01; c10 = n10; c11 = n11;
+      hc = hn;
+      hn = load_hdr(c + 2);
+      __syncthreads();
+    }}
+  }}
+
+  #pragma unroll
+  for (int mi = 0; mi < MT; ++mi) {{
+    int gm0 = m0 + (wm * MT + mi) * 16 + gq;
+    int gm1 = gm0 + 8;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {{
+      if (!((j == 0) ? v0 : v1)) continue;
+      int c0 = (n8_0 + j) * 8 + 2 * lt;
+      int c1 = c0 + 1;
+      if (gm0 < m_eff) {{
+        if (c0 < O) {{
+          float sv = acc[mi][j][0] * INV_HC;
+          if (c0 < LR) mix_mid[(unsigned long long)gm0 * LR + c0] = sv / (1.0f + expf(-sv));
+          else if (HAS_INJ && c0 < LR + HC) {{ {inj_store_00} }}
+        }}
+        if (c1 < O) {{
+          float sv = acc[mi][j][1] * INV_HC;
+          if (c1 < LR) mix_mid[(unsigned long long)gm0 * LR + c1] = sv / (1.0f + expf(-sv));
+          else if (HAS_INJ && c1 < LR + HC) {{ {inj_store_01} }}
+        }}
+      }}
+      if (gm1 < m_eff) {{
+        if (c0 < O) {{
+          float sv = acc[mi][j][2] * INV_HC;
+          if (c0 < LR) mix_mid[(unsigned long long)gm1 * LR + c0] = sv / (1.0f + expf(-sv));
+          else if (HAS_INJ && c0 < LR + HC) {{ {inj_store_10} }}
+        }}
+        if (c1 < O) {{
+          float sv = acc[mi][j][3] * INV_HC;
+          if (c1 < LR) mix_mid[(unsigned long long)gm1 * LR + c1] = sv / (1.0f + expf(-sv));
+          else if (HAS_INJ && c1 < LR + HC) {{ {inj_store_11} }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_BF16X_HC_UP_MIX_64x128_BODY = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const uint2* __restrict__ sm_buf,
+    const unsigned int* __restrict__ exp_buf,
+    const unsigned int* __restrict__ hdr_buf,
+    const uint4* __restrict__ raw_buf,
+    const float* __restrict__ mix_mid,
+    const {xn_ct}* __restrict__ xn{pb_param}) {{
+  constexpr int M = {M};
+  constexpr int D = {D};
+  constexpr int HC = {HC};
+  constexpr int O = D * HC;
+  constexpr int I = {LR};
+  constexpr int KT = I / 32;
+  constexpr int N8 = O / 8;
+  constexpr int GN_TILES = (N8 + 15) / 16;
+  constexpr int GM_TILES = (M + 63) / 64;
+  constexpr int SWZ_N = 8;
+  constexpr int CHUNKS = KT / 2;
+  constexpr float INV_HC = 1.0f / float(HC);
+
+  int linear_id = blockIdx.y * GN_TILES + blockIdx.x;
+  int tiles_per_grp = SWZ_N * GM_TILES;
+  int grp = linear_id / tiles_per_grp;
+  int rem = linear_id - grp * tiles_per_grp;
+  int grp_n = (GN_TILES - grp * SWZ_N < SWZ_N) ? (GN_TILES - grp * SWZ_N) : SWZ_N;
+  int n8_block = (grp * SWZ_N + (rem % grp_n)) * 16;
+  int m0 = (rem / grp_n) * 64;
+  int m_eff = {m_eff_expr};
+  if (m0 >= m_eff) return;
+  int active_rows = m_eff - m0;
+  if (active_rows > 64) active_rows = 64;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int nb0 = n8_block + warp * 2;
+
+  __shared__ __align__(16) union {{
+    __nv_bfloat16 sh_x[2][64][72];
+    float sh_mw[32][33][4];
+  }} smem;
+
+  auto stage_x = [&](int buf, int c) {{
+    int k_base = c * 64;
+    int total = active_rows * 16;
+    for (int q = tid; q < total; q += 256) {{
+      int r = q >> 4;
+      int kc = (q & 15) * 4;
+      float4 xv = *reinterpret_cast<const float4*>(mix_mid + (unsigned long long)(m0 + r) * I + k_base + kc);
+      __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(&smem.sh_x[buf][r][kc]);
+      dst[0] = __floats2bfloat162_rn(xv.x, xv.y);
+      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);
+    }}
+  }};
+
+  float acc[4][2][4];
+  #pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.0f;
+
+  stage_x(0, 0);
+  __syncthreads();
+
+  for (int c = 0; c < CHUNKS; ++c) {{
+    int cur_buf = c & 1;
+    if (c + 1 < CHUNKS) stage_x(cur_buf ^ 1, c + 1);
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {{
+      int n8 = nb0 + j;
+      if (n8 >= N8) continue;
+      unsigned long long tbase = (unsigned long long)n8 * KT + (unsigned long long)(c * 2);
+      #pragma unroll
+      for (int t = 0; t < 2; ++t) {{
+        unsigned long long ti = tbase + t;
+        unsigned int h = hdr_buf[ti];
+        unsigned long long r_idx = (unsigned long long)(h & 0x7FFFFFFFu);
+        uint4 v = bf16x_ldg(h, raw_buf + r_idx * 32ULL + lane, sm_buf + ti * 32ULL + lane, exp_buf + ti * 32ULL + lane);
+        uint4 bw = ((int)h < 0) ? v : bf16x_dec(v.x, v.y, v.z, h);
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {{
+          int k_sub = t * 32 + s * 16;
+          unsigned int b0 = (s == 0) ? bw.x : bw.z;
+          unsigned int b1 = (s == 0) ? bw.y : bw.w;
+          #pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {{
+            int r = mi * 16 + gq;
+            const unsigned int* sx0 = reinterpret_cast<const unsigned int*>(&smem.sh_x[cur_buf][r][k_sub]);
+            const unsigned int* sx1 = reinterpret_cast<const unsigned int*>(&smem.sh_x[cur_buf][r + 8][k_sub]);
+            unsigned int a0 = sx0[lt], a1 = sx1[lt], a2 = sx0[4 + lt], a3 = sx1[4 + lt];
+            tc_mma_m16n8k16(acc[mi][j], a0, a1, a2, a3, b0, b1);
+          }}
+        }}
+      }}
+    }}
+    if (c + 1 < CHUNKS) __syncthreads();
+  }}
+
+  int s0 = (lt & 1) * 2;
+  int s1 = s0 + 1;
+  int d_coal = n8_block * 2 + lane;
+  #pragma unroll
+  for (int slab = 0; slab < 2; ++slab) {{
+    int slab_base = slab * 32;
+    int slab_rows = active_rows - slab_base;
+    if (slab_rows > 32) slab_rows = 32;
+    if (slab_rows > 0) {{
+      __syncthreads();
+      #pragma unroll
+      for (int lmi = 0; lmi < 2; ++lmi) {{
+        int mi = slab * 2 + lmi;
+        int lr0 = lmi * 16 + gq;
+        int lr1 = lr0 + 8;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {{
+          if (nb0 + j < N8) {{
+            int ld = warp * 4 + j * 2 + (lt >> 1);
+            smem.sh_mw[lr0][ld][s0] = 1.0f / (1.0f + expf(-acc[mi][j][0]));
+            smem.sh_mw[lr0][ld][s1] = 1.0f / (1.0f + expf(-acc[mi][j][1]));
+            smem.sh_mw[lr1][ld][s0] = 1.0f / (1.0f + expf(-acc[mi][j][2]));
+            smem.sh_mw[lr1][ld][s1] = 1.0f / (1.0f + expf(-acc[mi][j][3]));
+          }}
+        }}
+      }}
+      __syncthreads();
+      if (d_coal < D) {{
+        for (int r0 = warp; r0 < slab_rows; r0 += 8) {{
+          int gm = m0 + slab_base + r0;
+          unsigned long long xb = (unsigned long long)gm * O + d_coal;
+          float x0 = {xn_load_0};
+          float x1 = {xn_load_1};
+          float x2 = {xn_load_2};
+          float x3 = {xn_load_3};
+          float sum = smem.sh_mw[r0][lane][0] * x0
+                    + smem.sh_mw[r0][lane][1] * x1
+                    + smem.sh_mw[r0][lane][2] * x2
+                    + smem.sh_mw[r0][lane][3] * x3;
+          out[(unsigned long long)gm * D + d_coal] = sum * INV_HC;
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+
 def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bool, has_pb: bool,
                                 x_is_bf16: bool = False) -> tuple[str, str, int, int, int]:
   O = LR + (HC if has_inject else 0)
@@ -1654,11 +1994,16 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
     return name, src, 1, threads, 1
 
   if M >= 128 and I % 64 == 0:
-    # Tile across all 48 SMs (fixes the 1blk g0=1 bottleneck that launched only 8 CTAs at M=256, idling 40/48 SMs)
-    if M <= 512:
+    # Tile across all 48 SMs (fixes the 1blk g0=1 bottleneck; M>512 uses 32x64 NT=2 scalar-pf for half L2 xn traffic at 0B stack)
+    if M > 512 and O > 64:
+      WM, WN, MT, NT = 1, 4, 2, 2
+      pf_body = _BF16X_HC_DOWN_INJ_PF_NT2_BODY
+    elif M <= 512:
       WM, WN, MT, NT = 2, 2, 2, 1  # 64x16 tile, 128 threads, g0=ceildiv(N8,2)
+      pf_body = _BF16X_HC_DOWN_INJ_PF_BODY
     else:
       WM, WN, MT, NT = 1, 4, 2, 1  # 32x32 tile, 128 threads, g0=ceildiv(N8,4)
+      pf_body = _BF16X_HC_DOWN_INJ_PF_BODY
     threads = WM * WN * 32
     mt_total = WM * MT
     n8_cta = WN * NT
@@ -1694,7 +2039,7 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
         "      dst[1] = __floats2bfloat162_rn(xv.z, xv.w);\n"
         "    }"
       )
-    src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_PF_BODY.format(
+    src = _TC_MMA_HELPER + _BF16X_HELPER + pf_body.format(
       name=name, threads=threads, inj_param=inj_param, x_ct=x_ct, pb_param=pb_param, m_eff_expr=m_eff_expr,
       stage_x_body=stage_x_body, M=M, O=O, LR=LR, HC=HC, has_inj=int(has_inject), I=I, KT=KT,
       WM=WM, WN=WN, MT=MT, NT=NT,
@@ -1775,10 +2120,11 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
       xn_load_1 = "xn[xb + D]"
       xn_load_2 = "xn[xb + 2 * D]"
       xn_load_3 = "xn[xb + 3 * D]"
-    body, mt, warps, nt = (
-      (_BF16X_HC_UP_MIX_32x128_BODY, 2, 8, 2) if D % 32 == 0 else (_BF16X_HC_UP_MIX_64x64_BODY, 4, 4, 2)
+    body, mt, warps, nt, tag = (
+      (_BF16X_HC_UP_MIX_64x128_BODY, 4, 8, 2, "64x128")
+      if (M > 512 and D % 32 == 0)
+      else ((_BF16X_HC_UP_MIX_32x128_BODY, 2, 8, 2, "32x128") if D % 32 == 0 else (_BF16X_HC_UP_MIX_64x64_BODY, 4, 4, 2, "64"))
     )
-    tag = "32x128" if D % 32 == 0 else "64"
     name = f"q38_bf16x_hc_up_{tag}_{M}_{D}_{HC}_{LR}_{int(has_pb)}_{int(xn_is_bf16)}"
     src = _TC_MMA_HELPER + _BF16X_HELPER + body.format(
       name=name, pb_param=pb_param, m_eff_expr=m_eff_expr,
@@ -1868,5 +2214,5 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
     "bf16x_hc_up_mix_m1": s_up_1,
     "bf16x_hc_up_mix_m64": s_up_64,
     "bf16x_hc_up_mix_m256_64x64_bf16": s_up_256_bf16,
-    "bf16x_hc_up_mix_m1024_32x128_bf16": s_up_1024_bf16,
+    "bf16x_hc_up_mix_m1024_64x128_bf16": s_up_1024_bf16,
   }

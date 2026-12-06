@@ -50,9 +50,11 @@ Built by `pack_qwen4.py` (vision tower skipped unless `--include-vision` or appe
 
 ## 3. Kernel Suite Map
 
-`cuda_kernels_qwen4.py` (`16,925` LOC) paired with `bf16x_qwen4.py` (`1,872` LOC), `vision_qwen4.py` (`1,825` LOC), and `quant_sm121.py` (`350` LOC) executes across `sm_121a` CUDA/PTX kernels verified at `0B/0B` PTXAS register spills (`141/141` `test_m0_qwen4.py`, `25/25` `eval_gb10.py --mode static`, `26/26` Batched DFlash2, `6/6` `test_hibana_ideas_qwen4.py`, and 7 additional `v0.2.0` prefill/vision kernels audited via `nvcc --ptxas-options=-v`).
+`cuda_kernels_qwen4.py` (`20,140` LOC) paired with `bf16x_qwen4.py` (`2,218` LOC), `vision_qwen4.py` (`1,825` LOC), and `quant_sm121.py` (`350` LOC) executes across `sm_121a` CUDA/PTX kernels verified at `0B/0B` PTXAS register spills (`141/141` `test_m0_qwen4.py`, `25/25` `eval_gb10.py --mode static`, `26/26` Batched DFlash2, `6/6` `test_hibana_ideas_qwen4.py`, `175/175` `get_kernel_sources()` kernels, and 7 additional `v0.2.0` prefill/vision kernels audited via `nvcc --ptxas-options=-v`).
 
 In `v0.2.0`, prefill adds SM121 BF16 Tensor Core GEMMs (`build_bf16_gemm_exact_src` / `build_bf16_gemm_tc_src`), vectorized `bf16x_hc_up_32x128`, optimized `q4_nvfp4_moe_t64_bf16tc_gu/dn`, `gdn_chunk_state_tf32o`, `conv1d_silu_par`, `moe_wsum_add_1c`, and `quant_mxfp8_opt`, while Vision/MRoPE adds ViT attention/RoPE (`q4_vit_qkv_rope`, `q4_vit_flash_attn`) and per-slot `ROPE_SLOT_STRIDE` support in QSA RoPE kernels.
+
+In `v0.3.0`, opt-in lossless DFlash2 probability-guided tree verification (`--dflash2-tree`) adds QSA/PLE/GDN tree kernels and 5-column GDN tree commit metadata; `v0.4.0` accelerates deterministic large-`M` prefill with 4-query shared-union QSA (`_QSA_FLASH_PREFILL_GQA_TC_TQ4_TMPL` with in-smem bitonic sort and exact `sum8` softmax reduction), fast 256E tile sort (`_MOE_GROUP_SORT_TILES_FAST_TMPL`), BF16-activation `TILE_M=128` W4A16 MoE (`_NVFP4_MOE_TILED_BF16TC_GU_BF16_T128_TMPL` and deterministic zero-atomic `_NVFP4_MOE_TILED_BF16TC_DOWN_O128_T128_TMPL` with `L2::evict_first` `v8` loads), and `M>512` Hyper-Connection kernels (`_BF16X_HC_DOWN_INJ_PF_NT2_BODY`, `_BF16X_HC_UP_MIX_64x128_BODY`).
 
 | Module & Line Range | Section / Functional Group | Key Kernels & Responsibilities |
 |---|---|---|

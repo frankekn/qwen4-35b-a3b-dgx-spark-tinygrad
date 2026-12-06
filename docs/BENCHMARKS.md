@@ -72,6 +72,24 @@ Measured apples-to-apples on the full 40-layer model (`max_context=32768`, `pref
 
 End-to-end HTTP `9K` cold TTFT (`9,028` prompt tokens, `dropped_caches=true`, `PLE mincore=0`) improves from **`5.21 s`** (`v0.1.0`) to **`3.524 s`** (`-32.4%`; warm `9,023` tokens: `3.494 s`; short prompt TTFT: `0.087 s`). Enabled by SM121 BF16 Tensor Core GEMMs (`bf16_gemm_ex` / `bf16_gemm_tc`), vectorized `bf16x_hc_up_32x128`, optimized `q4_nvfp4_moe_t64_bf16tc_gu/dn`, `gdn_chunk_state_tf32o`, `conv1d_silu_par`, `moe_wsum_add_1c`, `quant_mxfp8_opt`, async ping-pong `prefill_slot_one_chunk`, DFlash2 sliding-window prefill gating with 4-slot `CUevent`-guarded pinned ring async `ingest_taps`, and double-buffered async `_MtpPrefillRunner` with MXFP8 `fc_embedding`/`fc_hidden` (7 newly audited kernels all at `0B/0B` PTXAS spills and `compute-sanitizer --tool memcheck` 0 errors).
 
+### D. `v0.4.0` Lossless `1K`/`9K` Prefill Optimization (`1.15x–1.26x` over `v0.3.0`, Deterministic `sm_121a`)
+
+Measured apples-to-apples on the full 40-layer model (`max_context=32768`, `prefill_chunk=1024`, lossless `fp16` QSA KV, `PLE mincore_pages = 0`) against `v0.3.0` (`98e2262`):
+
+| Benchmark Stage | `v0.3.0` Baseline | `v0.4.0` Integrated | Speedup |
+|---|---:|---:|---:|
+| **`real_1k` (`1,024` tok, `sp=0` median)** | `357.36 ms` (`2,865.5 tok/s`) | **`311.18 ms` (`3,290.7 tok/s`)** | **`1.15x` (`+14.8%`)** |
+| **`syn_1k` (`1,024` tok, `sp=0` median)** | `345.28 ms` (`2,965.7 tok/s`) | **`299.01 ms` (`3,424.6 tok/s`)** | **`1.15x` (`+15.5%`)** |
+| **`real_9k` (`9,150` tok, CUDA event sum)** | `3,694.25 ms` (`2,476.8 tok/s`) | **`2,934.82 ms` (`3,117.7 tok/s`)** | **`1.26x` (`+25.9%`, `-759.4 ms`)** |
+| **`real_9k` (`9,150` tok, wall median)** | `3,701.68 ms` | **`2,943.28 ms`** | **`1.26x` (`+25.8%`)** |
+| **`syn_9k` (`9,150` tok, CUDA event sum)** | `3,554.27 ms` (`2,574.4 tok/s`) | **`2,812.01 ms` (`3,253.9 tok/s`)** | **`1.26x` (`+26.4%`, `-742.3 ms`)** |
+| **`real_9k` sparse chunk `sp=2048` (`1,024` tok)** | `422.53 ms` | **`328.06 ms`** | **`1.29x` (`+28.8%`, `-94.5 ms`)** |
+| **`real_9k` sparse chunk `sp=8192` (`958` tok)** | `403.44 ms` | **`319.23 ms`** | **`1.26x` (`+26.4%`)** |
+
+Isolated `M=1024` component gains: QSA `TQ4` (`q4_qsa_fp_gqa_tc_tq4` with 4-query shared union, in-smem bitonic sort, and exact `sum8` softmax reduction) accelerates QSA prefill at `sp=0` `1.8632 -> 0.3574 ms` (`5.21x`), `sp=1024` `5.2772 -> 0.7851 ms` (`6.72x`), `sp=2048` `7.9344 -> 1.6293 ms` (`4.87x`), and `sp=4096` `7.9504 -> 1.8487 ms` (`4.30x`); deterministic W4A16 BF16-TC MoE (`moe_gsort_tiles_fast` + `q4_fp32_to_bf16` + `t128` `gu_bf16` + zero-atomic `down_o128_bf16in` + `moe_wsum_add`) improves MoE prefill `3.747 -> 2.854 ms/layer` (`1.31x`, `40L` est. `149.88 -> 114.16 ms`); and `M>512` Hyper-Connections (`bf16x_hc_di_pf` `NT=2` + `bf16x_hc_up_64x128`) trims `80x` HC calls `73.39 -> 70.00 ms`.
+
+Lossless determinism and parity: `real_1k` vs `v0.3.0` `cos=1.0, max_abs=0.0`; `chunk=256` vs `chunk=1024` (`2,560` tok) `cos=1.0, max_abs=0.0`; `real_9k` run-to-run `cos=1.0, max_abs=0.0`; `4/4` `greedy_400` (`prose`, `code`, `math`, `structured`) exact match; `eval_gb10.py --mode fast` PASS (`nontie_min_cos=0.999977`, `b1 fixed8/adaptive exact64/96=true`, `PLE mincore_pages=0`); and all `175/175` kernels in `get_kernel_sources()` compile on `sm_121a` with `0B/0B` PTXAS spills. Decode paths are intentionally untouched in `v0.4.0` (tree verification landed in `v0.3.0` via opt-in `--dflash2-tree`).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep

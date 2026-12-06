@@ -15464,8 +15464,10 @@ __device__ __forceinline__ int df2_filter_row(
     float c0 = 0.0f, c1 = 0.0f;
     (void)df2_warp_scan64(p0, p1, lane, c0, c1);
     float half_sum = __shfl_sync(0xffffffffu, c0, 31);
-    float prev0 = (lane == 0) ? 0.0f : __shfl_up_sync(0xffffffffu, c0, 1);
-    float prev1 = (lane == 0) ? half_sum : __shfl_up_sync(0xffffffffu, c1, 1);
+    float up0 = __shfl_up_sync(0xffffffffu, c0, 1);
+    float up1 = __shfl_up_sync(0xffffffffu, c1, 1);
+    float prev0 = (lane == 0) ? 0.0f : up0;
+    float prev1 = (lane == 0) ? half_sum : up1;
     bool kp0 = (j0 < k_use) && ((j0 == 0) || (prev0 < top_p && p0 > 0.0f));
     bool kp1 = (j1 < k_use) && (prev1 < top_p && p1 > 0.0f);
     p0 = kp0 ? p0 : 0.0f;

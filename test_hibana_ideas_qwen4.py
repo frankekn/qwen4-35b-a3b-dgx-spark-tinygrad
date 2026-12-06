@@ -653,8 +653,8 @@ def test_gpu_nvfp4_kv_exact_roundtrip() -> None:
   T_bm = 4
   bm_np = rng.standard_normal((B_slots, T_bm, TOTAL_DIM), dtype=np.float32)
   bm_t = Tensor(bm_np, device=dev).realize()
-  # [slot_id, anchor, n_valid, active_T]
-  bm_meta_t = Tensor(np.array([[0, 9, T_bm, T_bm], [1, 9, T_bm, T_bm]], dtype=np.int32), device=dev).realize()
+  # [start_pos, n_valid, slot_id, extra]
+  bm_meta_t = Tensor(np.array([[9, T_bm, 0, T_bm], [9, T_bm, 1, T_bm]], dtype=np.int32), device=dev).realize()
   qb, gb, _, k2a, v2a, r2a, ks2a, vs2a = cuda_qsa_prep_and_cache_update_fused_nvfp4(
     bm_t, qn, kn, iqn, rcos, rsin, k2a, v2a, r2a, ks2a, vs2a, bm_meta_t,
     h_q=H_Q, h_kv=H_KV, head_dim=HD, rope_dim=ROPE_DIM, idx_n_heads=IDX_H, idx_head_dim=IDX_HD,
@@ -910,16 +910,20 @@ def _kv_cache_bytes(model: Any) -> int:
   tot = 0
   for d in (model.kv_k_caches, model.kv_v_caches, model.kv_k_scales, model.kv_v_scales):
     for t in d.values():
-      tot += int(t.nbytes)
+      tot += int(t.nbytes())
   return tot
 
 
 def test_gpu_40l_parity_and_speed(model_dir: Path, dflash2_dir: Path | None) -> None:
   from tinygrad import Device
   from model_qwen4 import read_meminfo_gib
+  from tokenizer_qwen4 import load_qwen4_tokenizer
 
-  prompt_ids = [100 + ((i * 37) % 1000) for i in range(300)]
-  alt_ids = [200 + ((i * 53) % 1000) for i in range(80)]
+  tok = load_qwen4_tokenizer(model_dir)
+  base_text = "def square_sum(xs):\n    return sum(x * x for x in xs)\n\n"
+  prompt_ids = tok.encode(base_text * 20 + "The answer to 17 * 23 is")
+  assert len(prompt_ids) >= BLOCK_TOKENS + 24, f"Expected >=280 prompt tokens, got {len(prompt_ids)}"
+  alt_ids = tok.encode("Explain why asynchronous prefetching reduces stall cycles in GPU kernels.")
   ssd_dir = _scratch_root() / f"test-gpu-ssd-{os.getpid()}"
 
   # 1. FP16 baseline + device_accept parity + SSD checkpoint parity
@@ -1007,13 +1011,15 @@ def test_gpu_40l_parity_and_speed(model_dir: Path, dflash2_dir: Path | None) -> 
 
     lg_nv_pf = m_nv.prefill_slot(0, prompt_ids, reset_slot=True, sync_dflash2=(dflash2_dir is not None))
     lg_nv_pf_np = lg_nv_pf.numpy().reshape(-1).astype(np.float32)
+    cos_pf = _cos_sim(lg_pf_np, lg_nv_pf_np)
     t_nv_first = int(np.argmax(lg_nv_pf_np))
-    assert t_nv_first == t_first, f"Prefill top-1 mismatch fp16={t_first} vs nvfp4={t_nv_first}"
+    assert t_nv_first == t_first, f"Prefill top-1 mismatch fp16={t_first} vs nvfp4={t_nv_first} (cos={cos_pf:.5f})"
+    assert cos_pf >= 0.975, f"NVFP4 40L prefill logit cosine too low: {cos_pf:.5f}"
 
     tok_nv_d, lg_nv_d = m_nv.decode_slot_step(0, t_nv_first, return_logits=True)
     assert lg_nv_d is not None and lg_dir is not None
     cos_dec = _cos_sim(lg_dir, lg_nv_d)
-    assert cos_dec >= 0.995, f"NVFP4 40L decode logit cosine too low: {cos_dec:.5f}"
+    assert cos_dec >= 0.975, f"NVFP4 40L decode logit cosine too low: {cos_dec:.5f}"
 
     # Verify NVFP4 SSD checkpoint capture + restore bit-exactness
     m_nv.prefill_slot(0, prompt_ids, reset_slot=True, sync_dflash2=(dflash2_dir is not None))

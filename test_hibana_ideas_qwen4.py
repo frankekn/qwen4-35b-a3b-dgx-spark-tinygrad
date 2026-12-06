@@ -37,7 +37,7 @@ from quant_sm121 import (
 
 
 def _scratch_root() -> Path:
-  root = Path.home() / ".local" / "state" / "qwen4-teamwork"
+  root = Path.home() / ".local" / "state" / "qwen4-eval"
   root.mkdir(parents=True, exist_ok=True)
   return root
 

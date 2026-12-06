@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .test_scratch/
 logs/
+prefix_ssd/
+models/
 *.cubin
 *.ptx
 *.safetensors

@@ -1,4 +1,4 @@
-"""Clean-room single-GPU Evaluator for zero-loss /teamwork optimization campaigns."""
+"""Clean-room single-GPU static hygiene, PTXAS 0-spill, and 40L benchmark evaluator."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,10 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+  sys.path.insert(0, str(REPO_ROOT))
 
 import numpy as np
 from tinygrad import Device
@@ -38,8 +42,6 @@ from model_qwen4 import load_qwen4_packed
 from ple_nvme import count_resident_pages
 from tokenizer_qwen4 import load_qwen4_tokenizer
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
 ALLOWLIST_PY = (
   "bf16x_qwen4.py",
   "cuda_kernels_qwen4.py",
@@ -47,15 +49,23 @@ ALLOWLIST_PY = (
   "model_qwen4.py",
   "dflash2_qwen4.py",
   "ple_nvme.py",
+  "prefix_radix.py",
   "server_qwen4.py",
   "test_dflash2_qwen4.py",
+  "test_hibana_ideas_qwen4.py",
   "test_server_qwen4.py",
 )
 
 ALLOWLIST_DOCS = (
   "README.md",
+  "docs/ARCHITECTURE.md",
   "docs/BENCHMARKS.md",
-  "docs/TEAMWORK_OPT_CONTRACT.md",
+)
+
+LOCALIZED_DOCS = (
+  "README.zh-TW.md",
+  "README.zh-CN.md",
+  "README.ja.md",
 )
 
 REGRESSION_SUITES = (
@@ -117,7 +127,7 @@ PY_PROMPT = (
 
 
 def default_state_dir() -> Path:
-  return Path.home() / ".local" / "state" / "qwen4-teamwork"
+  return Path.home() / ".local" / "state" / "qwen4-eval"
 
 
 @contextlib.contextmanager
@@ -178,14 +188,25 @@ def check_syntax_and_hygiene() -> dict[str, Any]:
       py_compile.compile(str(fp), doraise=True)
     except py_compile.PyCompileError as e:
       syntax_errors.append(f"{rel}: {e}")
-  for rel in (*ALLOWLIST_PY, *ALLOWLIST_DOCS, "scripts/teamwork_eval.py"):
+  for rel in (*ALLOWLIST_PY, *ALLOWLIST_DOCS, "scripts/eval_gb10.py"):
     fp = REPO_ROOT / rel
     if not fp.exists():
+      syntax_errors.append(f"missing: {rel}")
       continue
     text = fp.read_text(encoding="utf-8")
     for lineno, line in enumerate(text.splitlines(), 1):
-      if CJK_RE.search(line):
+      if CJK_RE.search(line) and not (rel == "README.md" and "README.zh-TW.md" in line):
         hygiene_hits.append(f"{rel}:{lineno}: CJK")
+      for pat in FORBIDDEN_PATTERNS:
+        if pat in line:
+          hygiene_hits.append(f"{rel}:{lineno}: forbidden_path({pat})")
+  for rel in LOCALIZED_DOCS:
+    fp = REPO_ROOT / rel
+    if not fp.exists():
+      syntax_errors.append(f"missing: {rel}")
+      continue
+    text = fp.read_text(encoding="utf-8")
+    for lineno, line in enumerate(text.splitlines(), 1):
       for pat in FORBIDDEN_PATTERNS:
         if pat in line:
           hygiene_hits.append(f"{rel}:{lineno}: forbidden_path({pat})")
@@ -436,7 +457,7 @@ def run_regression_suites() -> dict[str, Any]:
 
 
 def main() -> int:
-  ap = argparse.ArgumentParser(description="Clean-room single-GPU Evaluator for Qwen4 /teamwork optimization.")
+  ap = argparse.ArgumentParser(description="Clean-room single-GPU static hygiene, PTXAS audit, and 40L benchmark evaluator for Qwen4-35B-A3B.")
   ap.add_argument("--mode", choices=("static", "fast", "mid"), default="static")
   ap.add_argument("--arch", default=os.environ.get("QWEN4_NVCC_ARCH", "sm_121a"))
   ap.add_argument("--model-dir", default=os.environ.get("QWEN4_MODEL_DIR", ""))

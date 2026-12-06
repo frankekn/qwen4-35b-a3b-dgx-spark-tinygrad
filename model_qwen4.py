@@ -248,54 +248,6 @@ def sample_logits(
   return int(idx[int(rng.choice(idx.size, p=probs))])
 
 
-def _leviathan_accept_or_resample(
-  idx_k: np.ndarray,
-  probs_k: np.ndarray,
-  d_id: int,
-  q_d: float,
-  q_ids: np.ndarray | None,
-  q_probs: np.ndarray | None,
-  rng: np.random.Generator,
-) -> tuple[bool, int]:
-  """Exact lossless speculative rejection sampling: accept d_id with min(1, p(d)/q(d)),
-  otherwise sample correction from norm(max(0, p - q)).
-
-  When q_ids/q_probs are None (greedy draft, q(d)=1), reduces cleanly to accept with p(d),
-  else resample from p \\ {d}.
-  """
-  pos_arr = np.flatnonzero(idx_k == d_id)
-  p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
-  if q_ids is None or q_probs is None or q_d <= 0.0:
-    if float(rng.random()) < p_d:
-      return True, d_id
-    rem = probs_k.copy()
-    if pos_arr.size > 0:
-      rem[pos_arr[0]] = 0.0
-      s_rem = float(np.sum(rem))
-      if s_rem > 1e-12:
-        rem /= s_rem
-      else:
-        rem[pos_arr[0]] = 1.0
-    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
-
-  acc_prob = min(1.0, p_d / q_d)
-  if float(rng.random()) < acc_prob:
-    return True, d_id
-  rem = probs_k.astype(np.float64, copy=True)
-  # For any token x outside idx_k, p(x) == 0 so max(0, p(x) - q(x)) == 0 identically.
-  for qid, qp in zip(q_ids.tolist(), q_probs.tolist()):
-    if qp <= 0.0:
-      continue
-    m = np.flatnonzero(idx_k == qid)
-    if m.size > 0:
-      rem[m[0]] = max(0.0, rem[m[0]] - float(qp))
-  s_rem = float(np.sum(rem))
-  if s_rem > 1e-12:
-    rem /= s_rem
-    return False, int(idx_k[int(rng.choice(idx_k.size, p=rem))])
-  return True, d_id
-
-
 def _filtered_distribution_from_topk(
   top_vals: np.ndarray,
   top_idx: np.ndarray,
@@ -396,15 +348,17 @@ def _filtered_lists_from_topk(
   return i_list, probs
 
 
-def _verify_dflash2_topk_block(
-  drafts: np.ndarray, topv: np.ndarray, topi: np.ndarray,
-  q_ids: np.ndarray | None, q_probs: np.ndarray | None,
-  temperature: float, top_p: float, top_k: int, min_p: float, rng: np.random.Generator,
+def _verify_dflash2_block_dist_fn(
+  drafts: np.ndarray,
+  get_target_dist: Callable[[int], tuple[list[int], list[float]]],
+  q_ids: np.ndarray | None,
+  q_probs: np.ndarray | None,
+  rng: np.random.Generator,
 ) -> tuple[list[int], int]:
-  """Sun et al., Block Verification (Algorithm 2), over the target and proposal supports."""
+  """Sun et al., Block Verification (Algorithm 2), using a lazy per-position target distribution."""
   d_list = drafts.tolist()
   depth = len(d_list)
-  rows: list[tuple[list[int], list[float], dict[int, int]] | None] = [None] * depth
+  rows: list[tuple[list[int], list[float], dict[int, int] | None] | None] = [None] * depth
   weights = [1.0]
   w_cur = 1.0
 
@@ -419,7 +373,7 @@ def _verify_dflash2_topk_block(
     if w_cur <= 0.0:
       weights.append(0.0)
       continue
-    ids_k, p_k = _filtered_lists_from_topk(topv[k], topi[k], temperature, top_p, top_k, min_p)
+    ids_k, p_k = get_target_dist(k)
     rows[k] = (ids_k, p_k, None)
     tok = d_list[k]
     try:
@@ -435,7 +389,7 @@ def _verify_dflash2_topk_block(
     weights.append(w_cur)
 
   if rng.binomial(1, weights[-1]):
-    ids_out, probs_out = _filtered_lists_from_topk(topv[depth], topi[depth], temperature, top_p, top_k, min_p)
+    ids_out, probs_out = get_target_dist(depth)
     keep = depth
   else:
     ids_out = [0]
@@ -446,7 +400,7 @@ def _verify_dflash2_topk_block(
         continue
       row_k = rows[keep]
       if row_k is None:
-        ids_k, p_k = _filtered_lists_from_topk(topv[keep], topi[keep], temperature, top_p, top_k, min_p)
+        ids_k, p_k = get_target_dist(keep)
         pos_map = {tid: j for j, tid in enumerate(ids_k)}
       else:
         ids_k, p_k, pos_map = row_k
@@ -471,6 +425,19 @@ def _verify_dflash2_topk_block(
 
   next_token = int(rng.choice(ids_out, p=probs_out))
   return [*d_list[:keep], next_token], keep
+
+
+def _verify_dflash2_topk_block(
+  drafts: np.ndarray, topv: np.ndarray, topi: np.ndarray,
+  q_ids: np.ndarray | None, q_probs: np.ndarray | None,
+  temperature: float, top_p: float, top_k: int, min_p: float, rng: np.random.Generator,
+) -> tuple[list[int], int]:
+  """Sun et al., Block Verification (Algorithm 2), over GPU top-K target supports."""
+  return _verify_dflash2_block_dist_fn(
+    drafts,
+    lambda j: _filtered_lists_from_topk(topv[j], topi[j], temperature, top_p, top_k, min_p),
+    q_ids, q_probs, rng,
+  )
 
 
 def _certify_penalized_topk(
@@ -591,6 +558,93 @@ def _try_verify_dflash2_penalized_cert(
     if j < v_depth:
       cur_seen.add(int(drafts[j]))
   return _verify_dflash2_topk_block(drafts, cert_tv, cert_ti, q_ids, q_probs, temperature, top_p, top_k, min_p, rng)
+
+
+def _verify_dflash2_penalized_or_full_block(
+  drafts: np.ndarray,
+  topv: np.ndarray,
+  topi: np.ndarray,
+  read_full_logits: Callable[[], np.ndarray],
+  q_ids: np.ndarray | None,
+  q_probs: np.ndarray | None,
+  temperature: float,
+  top_p: float,
+  top_k: int,
+  min_p: float,
+  rep_pen: float,
+  pres_pen: float,
+  seen_tokens: set[int] | frozenset[int] | None,
+  top_k_out: int,
+  rng: np.random.Generator | None,
+) -> tuple[list[int], int]:
+  """Verify DFlash2 drafts with uniform Block Verification across certified GPU top-K and full-vocab fallback.
+
+  Certification only decides whether target probabilities for position j come from topv/topi
+  or a lazy full-vocab read; every draft realization uses the identical verification rule so
+  later draft tokens cannot shift the first-token acceptance marginal.
+  """
+  d_list = drafts.tolist()
+  v_depth = len(d_list)
+  has_penalty = (seen_tokens is not None) and (rep_pen != 1.0 or pres_pen != 0.0)
+  can_cert_dir = (rep_pen >= 1.0 and pres_pen >= 0.0 and top_k_out >= 1)
+
+  def _seen_at(pos: int) -> set[int] | None:
+    if seen_tokens is None:
+      return None
+    if pos == 0:
+      return set(seen_tokens)
+    s_j = set(seen_tokens)
+    s_j.update(d_list[:pos])
+    return s_j
+
+  if temperature <= 0.0:
+    def _greedy_tok(pos: int) -> int:
+      seen_j = _seen_at(pos)
+      if not has_penalty or not seen_j:
+        if top_k_out >= 1 and int(topi[pos, 0]) >= 0:
+          return int(topi[pos, 0])
+      elif can_cert_dir:
+        res = _certify_penalized_topk(
+          topv[pos], topi[pos], top_k=1, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=seen_j,
+        )
+        if res is not None:
+          return int(res[1][0])
+      logits_j = _apply_penalties(read_full_logits()[pos], rep_pen, pres_pen, seen_j)
+      return int(np.argmax(logits_j))
+
+    n_acc = 0
+    emitted: list[int] = []
+    for k in range(v_depth):
+      t_pred = _greedy_tok(k)
+      emitted.append(t_pred)
+      if t_pred == int(d_list[k]):
+        n_acc += 1
+      else:
+        return emitted, n_acc
+    emitted.append(_greedy_tok(v_depth))
+    return emitted, n_acc
+
+  use_rng = np.random.default_rng() if rng is None else rng
+
+  def _get_target_dist(pos: int) -> tuple[list[int], list[float]]:
+    if 1 <= top_k <= top_k_out:
+      if not has_penalty:
+        return _filtered_lists_from_topk(topv[pos], topi[pos], temperature, top_p, top_k, min_p)
+      if can_cert_dir:
+        cert = _certify_penalized_topk(
+          topv[pos], topi[pos], top_k=top_k, repetition_penalty=rep_pen, presence_penalty=pres_pen,
+          seen_tokens=_seen_at(pos),
+        )
+        if cert is not None:
+          return _filtered_lists_from_topk(cert[0], cert[1], temperature, top_p, top_k, min_p)
+    idx_f, probs_f = _filtered_distribution(
+      read_full_logits()[pos],
+      temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+      repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=_seen_at(pos),
+    )
+    return idx_f.tolist(), probs_f.tolist()
+
+  return _verify_dflash2_block_dist_fn(drafts, _get_target_dist, q_ids, q_probs, use_rng)
 
 
 def sample_from_topk(
@@ -5265,50 +5319,21 @@ class Qwen4TinygradModel:
         cprobs_np[0] if cprobs_np is not None else None, temperature, top_p, top_k, min_p, rng,
       )
     else:
-      cert_res = _try_verify_dflash2_penalized_cert(
-        cand_arr[0, 1:], topv[0], topi[0],
+      v_logits_full_box: list[np.ndarray | None] = [None]
+
+      def _read_single_full() -> np.ndarray:
+        if v_logits_full_box[0] is None:
+          arr = v_runner.read_vlogits() if v_runner is not None else lg_eager
+          assert arr is not None
+          v_logits_full_box[0] = arr
+        return v_logits_full_box[0][0]
+
+      emitted, n_acc = _verify_dflash2_penalized_or_full_block(
+        cand_arr[0, 1:], topv[0], topi[0], _read_single_full,
         cids_np[0] if (temperature > 0.0 and cids_np is not None) else None,
         cprobs_np[0] if (temperature > 0.0 and cprobs_np is not None) else None,
         temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
       )
-      if cert_res is not None:
-        emitted, n_acc = cert_res
-      else:
-        v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
-        assert v_logits_full is not None
-        if rng is None:
-          rng = np.random.default_rng()
-        local_seen = set(seen_tokens) if seen_tokens is not None else None
-        n_acc = 0
-        emitted = []
-        rejected = False
-        for k in range(v_depth):
-          d_id = int(cand_arr[0, k + 1])
-          idx_k, probs_k = _filtered_distribution(
-            v_logits_full[0, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
-          )
-          accepted, tok_out = _leviathan_accept_or_resample(
-            idx_k, probs_k, d_id,
-            float(chances_np[0, k + 1]) if (temperature > 0.0 and chances_np is not None) else 0.0,
-            cids_np[0, k] if (temperature > 0.0 and cids_np is not None) else None,
-            cprobs_np[0, k] if (temperature > 0.0 and cprobs_np is not None) else None,
-            rng,
-          )
-          emitted.append(tok_out)
-          if accepted:
-            n_acc += 1
-            if local_seen is not None:
-              local_seen.add(tok_out)
-          else:
-            rejected = True
-            break
-        if not rejected:
-          bonus = sample_logits(
-            v_logits_full[0, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-            repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
-          )
-          emitted.append(bonus)
 
     n_keep = n_acc + 1
     self.token_histories[slot].extend(int(cand_arr[0, j]) for j in range(n_keep))
@@ -5647,6 +5672,14 @@ class Qwen4TinygradModel:
     self._gdn_cache_bank = 1 - cur_bank
 
     v_logits_full: np.ndarray | None = None
+
+    def _read_batch_full() -> np.ndarray:
+      nonlocal v_logits_full
+      if v_logits_full is None:
+        v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
+        assert v_logits_full is not None
+      return v_logits_full
+
     emitted_by_slot: dict[int, list[int]] = {}
     acc_by_slot: dict[int, int] = {}
     padded_nkeeps = [0] * b_eff
@@ -5685,51 +5718,12 @@ class Qwen4TinygradModel:
           cprobs_np[r] if use_q else None, temperature, top_p, top_k, min_p, rng,
         )
       else:
-        cert_res = _try_verify_dflash2_penalized_cert(
-          cand_arr[r, 1:], topv[r], topi[r],
+        emitted, n_acc = _verify_dflash2_penalized_or_full_block(
+          cand_arr[r, 1:], topv[r], topi[r], lambda r_idx=r: _read_batch_full()[r_idx],
           cids_np[r] if use_q else None,
           cprobs_np[r] if use_q else None,
           temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
         )
-        if cert_res is not None:
-          emitted, n_acc = cert_res
-        else:
-          if v_logits_full is None:
-            v_logits_full = v_runner.read_vlogits() if v_runner is not None else lg_eager
-            assert v_logits_full is not None
-          if rng is None:
-            rng = np.random.default_rng()
-          local_seen = set(seen_tokens) if seen_tokens is not None else None
-          n_acc = 0
-          emitted = []
-          rejected = False
-          for k in range(v_depth):
-            d_id = int(cand_arr[r, k + 1])
-            idx_k, probs_k = _filtered_distribution(
-              v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-              repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
-            )
-            accepted, tok_out = _leviathan_accept_or_resample(
-              idx_k, probs_k, d_id,
-              float(chances_np[r, k + 1]) if use_q else 0.0,
-              cids_np[r, k] if use_q else None,
-              cprobs_np[r, k] if use_q else None,
-              rng,
-            )
-            emitted.append(tok_out)
-            if accepted:
-              n_acc += 1
-              if local_seen is not None:
-                local_seen.add(tok_out)
-            else:
-              rejected = True
-              break
-          if not rejected:
-            bonus = sample_logits(
-              v_logits_full[r, v_depth], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
-              repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
-            )
-            emitted.append(bonus)
 
       anchor = padded_anchors[r]
       n_keep = n_acc + 1

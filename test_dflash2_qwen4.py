@@ -1414,6 +1414,264 @@ class TestDFlash2Qwen4(unittest.TestCase):
     self.assertEqual(acc_g, 0)
     self.assertEqual(em_g, [1])
 
+  def test_05c_penalized_block_verify_unbiased_across_cert_fallback(self):
+    from model_qwen4 import (
+      _verify_dflash2_penalized_or_full_block,
+      _apply_penalties,
+      DFlash2Qwen4Drafter,
+    )
+
+    V = 64
+    base_logits = np.full((4, V), -20.0, dtype=np.float32)
+    # Pos 0: exact 50/50 target between tok 10 and tok 11 (floor_val in top_k_out=8 is 1.0)
+    base_logits[0, 10] = 10.0
+    base_logits[0, 11] = 10.0
+    base_logits[0, 20:26] = np.linspace(2.0, 1.0, 6, dtype=np.float32)
+    # Pos 1: exact 50/50 target between tok 12 and tok 13 (matches q_1 so mass_1 == 0)
+    base_logits[1, 12] = 10.0
+    base_logits[1, 13] = 10.0
+    base_logits[1, 20:26] = np.linspace(2.0, 1.0, 6, dtype=np.float32)
+    # Pos 2: exact 50/50 target between tok 14 and tok 15 (matches q_2 so mass_2 == 0; draft tok 16 has p_2(16)=0 -> w_3=0)
+    base_logits[2, 14] = 10.0
+    base_logits[2, 15] = 10.0
+    base_logits[2, 20:26] = np.linspace(2.0, 1.0, 6, dtype=np.float32)
+    # Pos 3 (bonus): tok 13=10.0, tok 17=9.0, floor=8.0 -> draft B [10, 13, 16] puts 13 in seen_3 -> drops 10-2=8.0<=8.0 -> uncertifies!
+    base_logits[3, 13] = 10.0
+    base_logits[3, 17] = 9.0
+    base_logits[3, 20:26] = np.linspace(8.0, 7.5, 6, dtype=np.float32)
+
+    top_k_out = 8
+    topi_b = np.argsort(-base_logits, axis=-1, kind="stable")[:, :top_k_out].astype(np.int32)
+    topv_b = np.take_along_axis(base_logits, topi_b, axis=-1).astype(np.float32)
+
+    q_ids = np.array([
+      [10, 11, 20, 21],
+      [12, 13, 20, 21],
+      [14, 15, 20, 21],
+    ], dtype=np.int32)
+    q_probs = np.array([
+      [0.5, 0.5, 0.0, 0.0],
+      [0.5, 0.5, 0.0, 0.0],
+      [0.5, 0.5, 0.0, 0.0],
+    ], dtype=np.float32)
+
+    # Draft A [10, 12, 16] certifies at all 4 positions; Draft B [10, 13, 16] abstains cert at pos 3.
+    # On buggy main, Draft A ran Block Verification (P(10)=0.5) while Draft B fell back to per-token Leviathan (P(10)=1.0),
+    # yielding ~75% combined bias for the identical target distribution.
+    draft_a = np.array([10, 12, 16], dtype=np.int32)
+    draft_b = np.array([10, 13, 16], dtype=np.int32)
+
+    rng = np.random.default_rng(202612061)
+    read_calls = [0]
+
+    def _read_full():
+      read_calls[0] += 1
+      return base_logits
+
+    # 1. Direct unit test of the counterexample (used to be ~75% vs 50% true target marginal)
+    cnt_a10 = 0
+    cnt_b10 = 0
+    for _ in range(4096):
+      em_a, _ = _verify_dflash2_penalized_or_full_block(
+        draft_a, topv_b, topi_b, _read_full, q_ids, q_probs,
+        temperature=1.0, top_p=1.0, top_k=2, min_p=0.0,
+        rep_pen=1.0, pres_pen=2.0, seen_tokens={9}, top_k_out=top_k_out, rng=rng,
+      )
+      em_b, _ = _verify_dflash2_penalized_or_full_block(
+        draft_b, topv_b, topi_b, _read_full, q_ids, q_probs,
+        temperature=1.0, top_p=1.0, top_k=2, min_p=0.0,
+        rep_pen=1.0, pres_pen=2.0, seen_tokens={9}, top_k_out=top_k_out, rng=rng,
+      )
+      cnt_a10 += int(em_a[0] == 10)
+      cnt_b10 += int(em_b[0] == 10)
+
+    rate_all = (cnt_a10 + cnt_b10) / 8192.0
+    self.assertLess(abs(cnt_a10 / 4096.0 - 0.5), 0.03, f"certified draft A biased: {cnt_a10}/4096")
+    self.assertLess(abs(cnt_b10 / 4096.0 - 0.5), 0.03, f"fallback draft B biased: {cnt_b10}/4096")
+    self.assertLess(abs(rate_all - 0.5), 0.025, f"combined marginal biased: {cnt_a10+cnt_b10}/8192")
+    self.assertEqual(read_calls[0], 0, "Certified / early-zero-weight positions must not read full logits")
+
+    # 2. Force lazy fallback read on an uncertified visited position (pos 0 abstains because logits[0] has tok 10=12.0 seen)
+    fb_logits = base_logits.copy()
+    fb_logits[0, 10] = 12.0
+    fb_logits[0, 11] = 12.0
+    fb_logits[0, 20:26] = 10.0  # floor_val=10.0; penalized 10 & 11 become 10.0 <= floor -> must abstain & call _read_fb_full()
+    fb_topi = np.argsort(-fb_logits, axis=-1, kind="stable")[:, :top_k_out].astype(np.int32)
+    fb_topv = np.take_along_axis(fb_logits, fb_topi, axis=-1).astype(np.float32)
+    fb_calls = [0]
+
+    def _read_fb_full():
+      fb_calls[0] += 1
+      return fb_logits
+
+    cnt_c10 = 0
+    for _ in range(1024):
+      em_c, _ = _verify_dflash2_penalized_or_full_block(
+        draft_a, fb_topv, fb_topi, _read_fb_full, q_ids, q_probs,
+        temperature=1.0, top_p=1.0, top_k=2, min_p=0.0,
+        rep_pen=1.0, pres_pen=2.0, seen_tokens={10, 11}, top_k_out=top_k_out, rng=rng,
+      )
+      cnt_c10 += int(em_c[0] == 10)
+    self.assertGreater(fb_calls[0], 0, "Uncertified visited position must read full logits lazily")
+    self.assertLess(abs(cnt_c10 / 1024.0 - 0.5), 0.05)
+
+    # 3. Greedy penalized verification must match full-vocab argmax(_apply_penalties)
+    em_g, acc_g = _verify_dflash2_penalized_or_full_block(
+      np.array([10, 12, 16], dtype=np.int32), topv_b, topi_b, _read_full, None, None,
+      temperature=0.0, top_p=1.0, top_k=2, min_p=0.0,
+      rep_pen=1.0, pres_pen=5.0, seen_tokens={10, 12}, top_k_out=top_k_out, rng=None,
+    )
+    self.assertEqual(acc_g, 0)
+    self.assertEqual(em_g, [int(np.argmax(_apply_penalties(base_logits[0], 1.0, 5.0, {10, 12})))])
+
+    # 4. Exercise real dflash2_decode_step() & dflash2_decode_batch_step() production paths (lines 5268 & 5688)
+    # Pos 1 uncertifies when draft_b puts tok 13 -> Wait: force pos 1 abstention by setting logits[1] floor close to tok 14,
+    # and make logits[2] uncertify ONLY for draft B [10, 13, 16] vs draft A [10, 12, 16], matching the counterexample.
+    class _StubVRunner:
+      def __init__(self, lg_arr: np.ndarray, tv_arr: np.ndarray, ti_arr: np.ndarray):
+        self.lg_arr = lg_arr
+        self.tv_arr = tv_arr
+        self.ti_arr = ti_arr
+        self.top_k_out = top_k_out
+        self.read_calls = 0
+
+      def step(self, *_a, **_kw):
+        b = self.lg_arr.shape[0]
+        return self.tv_arr[:b], self.ti_arr[:b], None, {"ple_overlap_s": 0.0, "verify_post_s": 0.0}
+
+      def read_vlogits(self):
+        self.read_calls += 1
+        return self.lg_arr
+
+    class _StubDF:
+      block_size = 8
+      depth = 7
+      num_taps = 5
+      tap_layer_map = (0,)
+      def __init__(self):
+        self.next_walks: np.ndarray = np.zeros((1, 4), dtype=np.int32)
+        self.next_chances: np.ndarray = np.ones((1, 4), dtype=np.float32)
+        self.next_cids: np.ndarray = np.zeros((1, 3, 4), dtype=np.int32)
+        self.next_cprobs: np.ndarray = np.zeros((1, 3, 4), dtype=np.float32)
+
+      def draft_blocks(self, slot_ids, *_a, return_proposal=False, **_kw):
+        n = len(slot_ids)
+        if return_proposal:
+          return self.next_walks[:n], self.next_chances[:n], self.next_cids[:n], self.next_cprobs[:n]
+        return self.next_walks[:n]
+
+      def ingest_taps(self, *_a, **_kw):
+        pass
+
+      def ingest_taps_batch(self, *_a, **_kw):
+        pass
+
+    for batch_mode in (False, True):
+      b_dim = 2 if batch_mode else 1
+      lg_b = np.broadcast_to(base_logits[None, :, :], (b_dim, 4, V)).copy()
+      tv_b = np.broadcast_to(topv_b[None, :, :], (b_dim, 4, top_k_out)).copy()
+      ti_b = np.broadcast_to(topi_b[None, :, :], (b_dim, 4, top_k_out)).copy()
+      vrunner = _StubVRunner(lg_b, tv_b, ti_b)
+      df_stub = _StubDF()
+      df_stub.next_chances = np.full((b_dim, 4), 0.5, dtype=np.float32)
+      df_stub.next_cids = np.broadcast_to(q_ids[None, :, :], (b_dim, 3, 4)).copy()
+      df_stub.next_cprobs = np.broadcast_to(q_probs[None, :, :], (b_dim, 3, 4)).copy()
+
+      m_stub = object.__new__(Qwen4TinygradModel)
+      m_stub.cfg = Qwen4Config(max_context=128, vocab_size=V)
+      m_stub.dflash2 = df_stub
+      m_stub.batch_size = 2
+      m_stub.t_v = 4
+      m_stub.use_cuda_graph = True
+      m_stub.use_device_accept = False
+      m_stub.ple_storage = None
+      m_stub.ple_meta = None
+      m_stub.num_ple_heads = 1
+      m_stub.ple_row_bytes = 4
+      m_stub._gdn_step_caches = {}
+      m_stub._gdn_pending = {}
+      m_stub._gdn_cache_bank = 0
+      m_stub._prepare_gdn_verify_meta = lambda *_a, **_kw: (np.zeros((1,), dtype=np.int32), 0)
+      m_stub._lookup_ple_raw = lambda *_a, **_kw: None
+      m_stub._ensure_dflash2_verify_runner = lambda *_a, **_kw: (vrunner, object(), object())
+
+      m_rng = np.random.default_rng(202612062 + int(batch_mode))
+      hits = [0, 0]
+      n_trials = 2048
+      for ti in range(n_trials * 2):
+        # Reset slot state each trial so step sees identical target logits[0..3]
+        m_stub.token_histories = [[1], [1]]
+        m_stub.seq_positions = [5, 5]
+        m_stub.seq_pos = 5
+        m_stub._mtp_slots = [0, 0]
+        m_stub._mtp_active_slots = [False, False]
+        m_stub._dflash2_active_slots = [True, True]
+        m_stub._mtp_base_positions = [0, 0]
+        m_stub._mtp_prev_emitted_slots = [[], []]
+        m_stub._slot_mtp_synced_pos = [-1, -1]
+        is_b = ti % 2
+        w_row = [1, 10, 13, 16] if is_b else [1, 10, 12, 16]
+        df_stub.next_walks = np.broadcast_to(np.array([w_row], dtype=np.int32), (b_dim, 4)).copy()
+        p_slot = {
+          "temperature": 1.0, "top_p": 1.0, "top_k": 2, "min_p": 0.0,
+          "repetition_penalty": 1.0, "presence_penalty": 2.0, "seen_tokens": {9}, "rng": m_rng,
+        }
+        if batch_mode:
+          em_map, _, _ = m_stub.dflash2_decode_batch_step(
+            [0, 1], [1, 1], cur_tv=4, params_by_slot={0: p_slot, 1: p_slot},
+          )
+          tok0 = em_map[0][0]
+        else:
+          em_s, _, _ = m_stub.dflash2_decode_step(0, 1, cur_tv=4, params=p_slot)
+          tok0 = em_s[0]
+        hits[is_b] += int(tok0 == 10)
+
+      r_a = hits[0] / n_trials
+      r_b = hits[1] / n_trials
+      r_tot = sum(hits) / (2 * n_trials)
+      self.assertLess(abs(r_a - 0.5), 0.035, f"batch={batch_mode} cert draft rate={r_a}")
+      self.assertLess(abs(r_b - 0.5), 0.035, f"batch={batch_mode} fallback draft rate={r_b}")
+      self.assertLess(abs(r_tot - 0.5), 0.03, f"batch={batch_mode} total rate={r_tot}")
+
+      # 4b. Force lazy read_vlogits() inside decode_step / decode_batch_step when seen_tokens={12, 13} abstains pos 1
+      fb_lg_1 = np.full((4, V), -20.0, dtype=np.float32)
+      fb_lg_1[0] = base_logits[0]
+      fb_lg_1[1, 12] = 12.0
+      fb_lg_1[1, 13] = 12.0
+      fb_lg_1[1, 20:26] = 10.0  # 12 - 2 == floor(10.0) -> pos 1 uncertifies when seen={12, 13} while 12 < 13 < 20..25 keeps 50/50!
+      fb_lg_1[2] = base_logits[2]
+      fb_lg_1[3] = base_logits[3]
+      fb_ti_1 = np.argsort(-fb_lg_1, axis=-1, kind="stable")[:, :top_k_out].astype(np.int32)
+      fb_tv_1 = np.take_along_axis(fb_lg_1, fb_ti_1, axis=-1).astype(np.float32)
+      vrunner.lg_arr = np.broadcast_to(fb_lg_1[None, :, :], (b_dim, 4, V)).copy()
+      vrunner.tv_arr = np.broadcast_to(fb_tv_1[None, :, :], (b_dim, 4, top_k_out)).copy()
+      vrunner.ti_arr = np.broadcast_to(fb_ti_1[None, :, :], (b_dim, 4, top_k_out)).copy()
+      vrunner.read_calls = 0
+      df_stub.next_walks = np.broadcast_to(np.array([[1, 10, 12, 16]], dtype=np.int32), (b_dim, 4)).copy()
+      p_fb = {
+        "temperature": 1.0, "top_p": 1.0, "top_k": 2, "min_p": 0.0,
+        "repetition_penalty": 1.0, "presence_penalty": 2.0, "seen_tokens": {12, 13}, "rng": m_rng,
+      }
+      fb_hits = 0
+      for _ in range(512):
+        m_stub.token_histories = [[1], [1]]
+        m_stub.seq_positions = [5, 5]
+        m_stub.seq_pos = 5
+        m_stub._mtp_slots = [0, 0]
+        m_stub._mtp_active_slots = [False, False]
+        m_stub._dflash2_active_slots = [True, True]
+        if batch_mode:
+          em_map, _, _ = m_stub.dflash2_decode_batch_step(
+            [0, 1], [1, 1], cur_tv=4, params_by_slot={0: p_fb, 1: p_fb},
+          )
+          fb_hits += int(em_map[0][0] == 10)
+        else:
+          em_s, _, _ = m_stub.dflash2_decode_step(0, 1, cur_tv=4, params=p_fb)
+          fb_hits += int(em_s[0] == 10)
+      self.assertGreater(vrunner.read_calls, 0, f"batch={batch_mode} must lazily read_vlogits() on uncertified pos 1")
+      self.assertLess(abs(fb_hits / 512.0 - 0.5), 0.06, f"batch={batch_mode} fallback marginal={fb_hits}/512")
+
+
   def test_06_b4_acceleration_kernels_parity(self):
     rng = np.random.default_rng(202612056)
 

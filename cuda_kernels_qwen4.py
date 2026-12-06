@@ -14475,6 +14475,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int BA_STRIDE = {ba_stride};
   constexpr int B_OFF = {b_off};
   constexpr int A_OFF = {a_off};
+  constexpr int PREV_STRIDE = {prev_stride};
+  constexpr int HAS_PATH = {has_path};
   constexpr int CACHE_STRIDE = H_K * 128 + H_V * 128 + 2 * H_V;
   constexpr unsigned long long SLOT_STRIDE4 = (unsigned long long)H_V * 128 * 32;
 
@@ -14502,10 +14504,11 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     return;
   }}
 
-  int prev_sp = prev_commit_meta[r * 4 + 0];
-  int prev_n_keep = prev_commit_meta[r * 4 + 1];
-  int prev_r = prev_commit_meta[r * 4 + 2];
-  int bank_pack = prev_commit_meta[r * 4 + 3];
+  int prev_sp = prev_commit_meta[r * PREV_STRIDE + 0];
+  int prev_n_keep = prev_commit_meta[r * PREV_STRIDE + 1];
+  int prev_r = prev_commit_meta[r * PREV_STRIDE + 2];
+  int bank_pack = prev_commit_meta[r * PREV_STRIDE + 3];
+  int prev_path_pack = (HAS_PATH != 0) ? prev_commit_meta[r * PREV_STRIDE + 4] : -1;
   int prev_bank = bank_pack & 1;
   int cur_bank = (bank_pack >> 1) & 1;
   bool has_prev = (prev_sp >= 0 && prev_n_keep > 0);
@@ -14523,7 +14526,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   if (has_prev) {{
     if (prev_n_keep > CACHE_TV) prev_n_keep = CACHE_TV;
     for (int pt = 0; pt < prev_n_keep; ++pt) {{
-      unsigned long long pbase = ((((unsigned long long)prev_r * 2ULL + prev_bank) * CACHE_TV) + pt) * CACHE_STRIDE;
+      int pt_src = (HAS_PATH != 0 && prev_path_pack >= 0) ? ((prev_path_pack >> (3 * pt)) & 7) : pt;
+      unsigned long long pbase = ((((unsigned long long)prev_r * 2ULL + prev_bank) * CACHE_TV) + pt_src) * CACHE_STRIDE;
       float4 p_kv = *reinterpret_cast<const float4*>(step_cache + pbase + hk * 128 + lane * 4);
       float p_bt = step_cache[pbase + H_K * 128 + H_V * 128 + hv];
       float p_decay = step_cache[pbase + H_K * 128 + H_V * 128 + H_V + hv];
@@ -14639,6 +14643,8 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int H_K = {H_K};
   constexpr int H_V = {H_V};
   constexpr int BANKED = {BANKED};
+  constexpr int COMMIT_STRIDE = {commit_stride};
+  constexpr int HAS_PATH = {has_path};
   constexpr int GROUP = H_V / H_K;
   constexpr int CACHE_STRIDE = H_K * 128 + H_V * 128 + 2 * H_V;
   constexpr unsigned long long SLOT_STRIDE4 = (unsigned long long)H_V * 128 * 32;
@@ -14651,18 +14657,20 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   int lane = threadIdx.x & 31;
   int vc = blockIdx.y * 8 + warp_id;
 
-  int sp = commit_meta[r * 4 + 0];
-  int n_keep = commit_meta[r * 4 + 1];
-  int slot = commit_meta[r * 4 + 2];
+  int sp = commit_meta[r * COMMIT_STRIDE + 0];
+  int n_keep = commit_meta[r * COMMIT_STRIDE + 1];
+  int slot = commit_meta[r * COMMIT_STRIDE + 2];
   if (sp < 0 || n_keep <= 0) return;
   if (n_keep > CACHE_TV) n_keep = CACHE_TV;
 
   int src_r = r;
   int bank = 0;
+  int path_pack = -1;
   if constexpr (BANKED != 0) {{
-    int w3 = commit_meta[r * 4 + 3];
+    int w3 = commit_meta[r * COMMIT_STRIDE + 3];
     src_r = w3 & 0xFFFF;
     bank = (w3 >> 16) & 1;
+    if constexpr (HAS_PATH != 0) path_pack = commit_meta[r * COMMIT_STRIDE + 4];
   }}
 
   bool is_reset = (sp == 0);
@@ -14671,8 +14679,9 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   float4 sv = is_reset ? make_float4(0.f, 0.f, 0.f, 0.f) : st4[(unsigned long long)slot * SLOT_STRIDE4 + inner_off4];
 
   for (int t = 0; t < n_keep; ++t) {{
+    int t_src = (HAS_PATH != 0 && path_pack >= 0) ? ((path_pack >> (3 * t)) & 7) : t;
     unsigned long long cbase = (BANKED != 0)
-      ? ((((unsigned long long)src_r * 2ULL + bank) * CACHE_TV) + t) * CACHE_STRIDE
+      ? ((((unsigned long long)src_r * 2ULL + bank) * CACHE_TV) + t_src) * CACHE_STRIDE
       : ((unsigned long long)r * CACHE_TV + t) * CACHE_STRIDE;
     float4 kv_vec = *reinterpret_cast<const float4*>(step_cache + cbase + hk * 128 + lane * 4);
     float vt = step_cache[cbase + H_K * 128 + hv * 128 + vc];
@@ -14710,21 +14719,29 @@ def build_gdn_recurrence_verify_ro_src(T_v: int, cache_tv: int, H_K: int, H_V: i
 
 
 def build_gdn_recurrence_verify_ro_fused_src(T_v: int, cache_tv: int, H_K: int, H_V: int,
-                                             ba_stride: int, b_off: int, a_off: int) -> tuple[str, str]:
+                                             ba_stride: int, b_off: int, a_off: int,
+                                             prev_stride: int = 4) -> tuple[str, str]:
+  ps = int(prev_stride)
+  assert ps in (4, 5)
   vc_pw = 2 if T_v <= 4 else 4
-  name = f"q4_gdn_ver_ro_f_{T_v}_c{cache_tv}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}_vc{vc_pw}"
+  ptag = f"_p{ps}" if ps != 4 else ""
+  name = f"q4_gdn_ver_ro_f_{T_v}_c{cache_tv}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}_vc{vc_pw}{ptag}"
   src = _COMMON_DECODE_HELPERS + _GDN_RECURRENCE_VERIFY_RO_FUSED_TMPL.format(
     name=name, T_V=T_v, CACHE_TV=cache_tv, H_K=H_K, H_V=H_V, VC_PW=vc_pw,
-    ba_stride=ba_stride, b_off=b_off, a_off=a_off,
+    ba_stride=ba_stride, b_off=b_off, a_off=a_off, prev_stride=ps, has_path=(1 if ps >= 5 else 0),
   )
   return name, src
 
 
-def build_gdn_recurrence_commit_src(cache_tv: int, H_K: int, H_V: int, banked: bool = False) -> tuple[str, str]:
-  tag = "_bk" if banked else ""
+def build_gdn_recurrence_commit_src(cache_tv: int, H_K: int, H_V: int, banked: bool = False,
+                                    commit_stride: int = 4) -> tuple[str, str]:
+  cs = int(commit_stride)
+  assert cs in (4, 5)
+  tag = ("_bk" if banked else "") + (f"_p{cs}" if cs != 4 else "")
   name = f"q4_gdn_commit_c{cache_tv}_{H_K}_{H_V}{tag}"
   src = _GDN_RECURRENCE_COMMIT_TMPL.format(
     name=name, CACHE_TV=cache_tv, H_K=H_K, H_V=H_V, BANKED=(1 if banked else 0),
+    commit_stride=cs, has_path=(1 if (banked and cs >= 5) else 0),
   )
   return name, src
 
@@ -14747,9 +14764,13 @@ def cuda_gdn_recurrence_verify_ro_fused(
   assert int(step_cache.shape[0]) >= B and int(step_cache.shape[3]) == cache_stride
   assert tuple(int(d) for d in state_base.shape[1:]) == (h_v, 128, 128)
   stride_use = h_v if ba_stride is None else int(ba_stride)
+  prev_stride = int(prev_commit_meta.shape[1]) if prev_commit_meta.ndim >= 2 else 4
+  assert prev_stride in (4, 5)
 
   vc_pw = 2 if T_v <= 4 else 4
-  name, src = build_gdn_recurrence_verify_ro_fused_src(T_v, cache_tv, h_k, h_v, stride_use, b_offset, a_offset)
+  name, src = build_gdn_recurrence_verify_ro_fused_src(
+    T_v, cache_tv, h_k, h_v, stride_use, b_offset, a_offset, prev_stride=prev_stride,
+  )
   lib = _compile_cuda_fp4(dev, name, src)
 
   c_c = _as_contig(conv_out, dtypes.float32)
@@ -14830,8 +14851,10 @@ def cuda_gdn_recurrence_commit(
     cache_tv = int(step_cache.shape[1])
     assert int(step_cache.shape[0]) >= B and int(step_cache.shape[2]) == cache_stride
   assert tuple(int(d) for d in state_base.shape[1:]) == (h_v, 128, 128)
+  commit_stride = int(commit_meta.shape[1]) if commit_meta.ndim >= 2 else 4
+  assert commit_stride in (4, 5)
 
-  name, src = build_gdn_recurrence_commit_src(cache_tv, h_k, h_v, banked=banked)
+  name, src = build_gdn_recurrence_commit_src(cache_tv, h_k, h_v, banked=banked, commit_stride=commit_stride)
   lib = _compile_cuda_fp4(dev, name, src)
   est = Estimates(ops=B * cache_tv * h_v * 128 * 128 * 2, mem=B * h_v * 128 * 128 * 8)
 
@@ -16679,6 +16702,1774 @@ def cuda_dflash2_accept_block(
   return res[0], res[1]
 
 
+# ==============================================================================
+# Lossless Probability-Guided Tree Verification Kernels (DFlash2 + GDN + PLE + QSA)
+# ==============================================================================
+
+_DFLASH2_TREE_SELECT_TMPL = """
+#include <cuda_bf16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ tree_toks,
+    int* __restrict__ tree_meta,
+    const int* __restrict__ anchors,
+    const int* __restrict__ cand,
+    const float* __restrict__ g,
+    const __nv_bfloat16* __restrict__ pred,
+    const __nv_bfloat16* __restrict__ succ,
+    const int* __restrict__ keys) {{
+  constexpr int DEPTH = 7;
+  constexpr int BLOCK = 8;
+  constexpr int RANK = 256;
+  constexpr int TOP = 16;
+  constexpr int HAS_CAP = {has_cap};
+  constexpr float CAP = {cap}f;
+  constexpr int KEYS_STRIDE = {keys_stride};
+
+  __shared__ float pg[RANK];
+  __shared__ float sc[TOP];
+  __shared__ float cand_lp[DEPTH][TOP];
+  __shared__ int cand_tok[DEPTH][TOP];
+  __shared__ int cand_used[DEPTH][TOP];
+  __shared__ int node_tok[BLOCK];
+  __shared__ int node_parent[BLOCK];
+  __shared__ int node_depth[BLOCK];
+  __shared__ int node_mask[BLOCK];
+  __shared__ int node_anc_pack[BLOCK];
+  __shared__ float node_logp[BLOCK];
+  __shared__ float red_lp[8];
+  __shared__ int red_u[8];
+  __shared__ int red_c[8];
+
+  const int s = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+  const int anchor = anchors[s];
+  if (anchor < 0) {{
+    if (tid < BLOCK) tree_toks[s * BLOCK + tid] = 0;
+    if (tid < BLOCK * 4) tree_meta[s * BLOCK * 4 + tid] = 0;
+    return;
+  }}
+
+  float inv_t = __int_as_float(keys[s * KEYS_STRIDE + 2]);
+  if (!(inv_t > 0.0f)) inv_t = 1.0f;
+  if (tid == 0) {{
+    node_tok[0] = anchor;
+    node_parent[0] = -1;
+    node_depth[0] = 0;
+    node_mask[0] = 1;
+    node_anc_pack[0] = 0;
+    node_logp[0] = 0.0f;
+  }}
+
+  for (int step = 0; step < DEPTH; ++step) {{
+    __syncthreads();
+    int cur_depth = node_depth[step];
+    if (cur_depth < DEPTH) {{
+      int prev = node_tok[step];
+      int r = s * DEPTH + cur_depth;
+      pg[tid] = __bfloat162float(pred[(unsigned long long)prev * RANK + tid]) * g[(unsigned long long)r * RANK + tid];
+      __syncthreads();
+      for (int k = 0; k < 2; ++k) {{
+        const int c = w * 2 + k;
+        const int id = cand[(unsigned long long)r * 2 * TOP + c];
+        const __nv_bfloat16* S_ptr = succ + (unsigned long long)id * RANK;
+        float d = 0.f;
+        for (int i = lane; i < RANK; i += 32) d += pg[i] * __bfloat162float(S_ptr[i]);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        if (lane == 0) sc[c] = __int_as_float(cand[(unsigned long long)r * 2 * TOP + TOP + c]) + d;
+      }}
+      __syncthreads();
+      if (tid < TOP) {{
+        float sv_c = HAS_CAP ? (CAP * tanhf(sc[tid] / CAP)) : sc[tid];
+        float s_val = sv_c * inv_t;
+        float max_s = s_val;
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) max_s = fmaxf(max_s, __shfl_xor_sync(0xffffu, max_s, o));
+        float ex = expf(s_val - max_s);
+        float z = ex;
+        #pragma unroll
+        for (int o = 8; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffu, z, o);
+        cand_lp[step][tid] = node_logp[step] + (s_val - max_s) - logf(z);
+        cand_tok[step][tid] = cand[(unsigned long long)r * 2 * TOP + tid];
+        cand_used[step][tid] = 0;
+      }}
+    }} else {{
+      if (tid < TOP) {{
+        cand_lp[step][tid] = -3.402823466e+38f;
+        cand_tok[step][tid] = 0;
+        cand_used[step][tid] = 1;
+      }}
+    }}
+    __syncthreads();
+
+    float my_lp = -3.402823466e+38f;
+    int my_u = 1024;
+    int my_c = 1024;
+    int total_cand = (step + 1) * TOP;
+    if (tid < total_cand) {{
+      int u = tid >> 4;
+      int c = tid & 15;
+      if (cand_used[u][c] == 0) {{
+        my_lp = cand_lp[u][c];
+        my_u = u;
+        my_c = c;
+      }}
+    }}
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {{
+      float olp = __shfl_xor_sync(0xffffffffu, my_lp, o);
+      int ou = __shfl_xor_sync(0xffffffffu, my_u, o);
+      int oc = __shfl_xor_sync(0xffffffffu, my_c, o);
+      if (olp > my_lp || (olp == my_lp && (oc < my_c || (oc == my_c && ou < my_u)))) {{
+        my_lp = olp;
+        my_u = ou;
+        my_c = oc;
+      }}
+    }}
+    if (lane == 0) {{
+      red_lp[w] = my_lp;
+      red_u[w] = my_u;
+      red_c[w] = my_c;
+    }}
+    __syncthreads();
+    if (tid == 0) {{
+      float blp = red_lp[0];
+      int bu = red_u[0];
+      int bc = red_c[0];
+      #pragma unroll
+      for (int ww = 1; ww < 8; ++ww) {{
+        float olp = red_lp[ww];
+        int ou = red_u[ww];
+        int oc = red_c[ww];
+        if (olp > blp || (olp == blp && (oc < bc || (oc == bc && ou < bu)))) {{
+          blp = olp;
+          bu = ou;
+          bc = oc;
+        }}
+      }}
+      cand_used[bu][bc] = 1;
+      int next_k = step + 1;
+      int nd = node_depth[bu] + 1;
+      node_tok[next_k] = cand_tok[bu][bc];
+      node_parent[next_k] = bu;
+      node_depth[next_k] = nd;
+      node_mask[next_k] = node_mask[bu] | (1 << next_k);
+      node_anc_pack[next_k] = node_anc_pack[bu] | (next_k << (3 * nd));
+      node_logp[next_k] = blp;
+    }}
+  }}
+  __syncthreads();
+  if (tid < BLOCK) {{
+    tree_toks[s * BLOCK + tid] = node_tok[tid];
+    tree_meta[s * BLOCK * 4 + tid * 4 + 0] = node_parent[tid];
+    tree_meta[s * BLOCK * 4 + tid * 4 + 1] = node_depth[tid];
+    tree_meta[s * BLOCK * 4 + tid * 4 + 2] = node_mask[tid];
+    tree_meta[s * BLOCK * 4 + tid * 4 + 3] = node_anc_pack[tid];
+  }}
+}}
+"""
+
+
+def build_dflash2_top16_tree_srcs(
+    v_pad: int, vocab_size: int, cap: float = 0.0, keys_stride: int = 7,
+) -> tuple[str, str, str, str, str, str]:
+  chunks = ceildiv(vocab_size, 4096)
+  ks = int(keys_stride)
+  assert chunks <= 64 and ks in (4, 7)
+  np_name = f"q4_df2_top16_p_{v_pad}_{vocab_size}"
+  sp = _DFLASH2_TOP16_PART_TMPL.format(name=np_name, v_pad=v_pad, v_real=vocab_size)
+  nm_name = f"q4_df2_top16_m_{chunks}"
+  sm = _DFLASH2_TOP16_MERGE_TMPL.format(name=nm_name, chunks=chunks)
+  has_cap = int(cap > 0.0)
+  cap_v = float(cap) if has_cap else 1.0
+  ns_name = f"q4_df2_tree_sel_cap{int(cap_v) if has_cap else 0}_ks{ks}"
+  ss = _DFLASH2_TREE_SELECT_TMPL.format(
+    name=ns_name, has_cap=has_cap, cap=repr(cap_v), keys_stride=ks,
+  )
+  return np_name, sp, nm_name, sm, ns_name, ss
+
+
+def cuda_dflash2_top16_tree_select(
+    logits_f32: Tensor, g_f32: Tensor, anchors_i32: Tensor,
+    pred_bf16: Tensor, succ_bf16: Tensor, keys_i32: Tensor,
+    vocab_size: int = 248320, cap: float = 0.0,
+    tree_toks_buf: Tensor | None = None, tree_meta_buf: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+  """Build probability-guided T_v=8 tree in topological order per request slot."""
+  R, v_pad = int(logits_f32.shape[0]), int(logits_f32.shape[1])
+  keys_stride = int(keys_i32.shape[1])
+  assert R % 7 == 0 and int(g_f32.shape[0]) == R and int(g_f32.shape[1]) == 256
+  assert keys_stride in (4, 7)
+  S = R // 7
+  chunks = ceildiv(vocab_size, 4096)
+  dev = logits_f32.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  np_name, sp, nm_name, sm, ns_name, ss = build_dflash2_top16_tree_srcs(v_pad, vocab_size, cap, keys_stride=keys_stride)
+  lib_p = _compile_cuda(dev, np_name, sp)
+  lib_m = _compile_cuda(dev, nm_name, sm)
+  lib_s = _compile_cuda(dev, ns_name, ss)
+
+  lg_c = _as_contig(logits_f32, dtypes.float32)
+  g_c = _as_contig(g_f32, dtypes.float32)
+  pv = Tensor.empty((R, chunks, 16), dtype=dtypes.float32, device=dev)
+  pi = Tensor.empty((R, chunks, 16), dtype=dtypes.int32, device=dev)
+  est_p = Estimates(ops=R * vocab_size * 16, mem=R * vocab_size * 4)
+
+  def fxn_p(pvu: UOp, piu: UOp, lgu: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(R, "gidx0")
+    gidx1 = UOp.special(chunks, "gidx1")
+    sink = UOp.sink(pvu.base, piu.base, lgu.base, lidx, gidx0, gidx1, arg=KernelInfo(name=np_name, estimates=est_p))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sp), UOp(Ops.BINARY, arg=lib_p)))
+
+  res_p = pv.custom_kernel(pi, lg_c, fxn=fxn_p)
+  cand = Tensor.empty((R, 32), dtype=dtypes.int32, device=dev)
+  est_m = Estimates(ops=R * chunks * 256, mem=R * chunks * 128)
+
+  def fxn_m(cu: UOp, pvu: UOp, piu: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(R, "gidx0")
+    sink = UOp.sink(cu.base, pvu.base, piu.base, lidx, gidx0, arg=KernelInfo(name=nm_name, estimates=est_m))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sm), UOp(Ops.BINARY, arg=lib_m)))
+
+  cand_out = cand.custom_kernel(res_p[0], res_p[1], fxn=fxn_m)[0]
+  ttb = tree_toks_buf if tree_toks_buf is not None else Tensor.empty((S, 8), dtype=dtypes.int32, device=dev)
+  tmb = tree_meta_buf if tree_meta_buf is not None else Tensor.empty((S, 8, 4), dtype=dtypes.int32, device=dev)
+  est_s = Estimates(ops=S * 7 * 16 * 512, mem=S * 7 * 16 * 512)
+
+  def fxn_s(ttu: UOp, tmu: UOp, au: UOp, cu: UOp, gu: UOp, pu: UOp, su: UOp, ku: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(S, "gidx0")
+    sink = UOp.sink(ttu.base, tmu.base, au.base, cu.base, gu.base, pu.base, su.base, ku.base,
+                    lidx, gidx0, arg=KernelInfo(name=ns_name, estimates=est_s))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=ss), UOp(Ops.BINARY, arg=lib_s)))
+
+  res_s = ttb.custom_kernel(tmb, anchors_i32, cand_out, g_c, pred_bf16, succ_bf16, keys_i32, fxn=fxn_s)
+  return res_s[0], res_s[1]
+
+
+_CAUSAL_CONV1D_SILU_VERIFY_TREE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ state_slots,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int* __restrict__ meta_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int T_V = {T_V};
+  constexpr int STATE_TV = {STATE_TV};
+  constexpr int MAX_B = {MAX_B};
+  constexpr int C = {C};
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int S_LEN = (K - 1) * D;
+
+  __shared__ float sh_hist[S_LEN][256];
+  __shared__ float sh_x[T_V][256];
+
+  int tx = threadIdx.x;
+  int c = blockIdx.x * 256 + tx;
+  int r = blockIdx.y;
+  if (c >= C) return;
+
+  int sp = meta_buf[r * 4 + 0];
+  int nv = meta_buf[r * 4 + 1];
+  int slot = meta_buf[r * 4 + 2];
+  int prev_t = meta_buf[r * 4 + 3];
+  if (sp < 0 || nv <= 0) {{
+    #pragma unroll
+    for (int t = 0; t < T_V; ++t) out[((unsigned long long)r * T_V + t) * C + c] = 0.0f;
+    return;
+  }}
+  bool is_reset = (sp == 0);
+  if (prev_t < 0 || prev_t >= STATE_TV) prev_t = 0;
+  int phys_prev = (prev_t == 0) ? slot : (MAX_B + slot * (STATE_TV - 1) + (prev_t - 1));
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    sh_hist[i][tx] = is_reset ? 0.0f : state_slots[((unsigned long long)phys_prev * S_LEN + i) * C + c];
+  }}
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    sh_x[t][tx] = x[((unsigned long long)r * T_V + t) * X_STRIDE + c];
+  }}
+
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    int dep = tree_meta[(r * T_V + t) * 4 + 1];
+    int anc_pack = tree_meta[(r * T_V + t) * 4 + 3];
+    float cur = sh_x[t][tx];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      int m = (K - 1 - j) * D;
+      float prev_v = (m <= dep)
+        ? sh_x[(anc_pack >> (3 * (dep - m))) & 7][tx]
+        : sh_hist[S_LEN - (m - dep)][tx];
+      acc = fmaf(w[j], prev_v, acc);
+    }}
+    out[((unsigned long long)r * T_V + t) * C + c] = acc / (1.0f + expf(-acc));
+
+    int phys_dst = (t == 0) ? slot : (MAX_B + slot * (STATE_TV - 1) + (t - 1));
+    #pragma unroll
+    for (int i = 0; i < S_LEN - 1; ++i) {{
+      int m = (S_LEN - 1) - i;
+      float hv = (m <= dep)
+        ? sh_x[(anc_pack >> (3 * (dep - m))) & 7][tx]
+        : sh_hist[S_LEN - (m - dep)][tx];
+      state_slots[((unsigned long long)phys_dst * S_LEN + i) * C + c] = hv;
+    }}
+    state_slots[((unsigned long long)phys_dst * S_LEN + (S_LEN - 1)) * C + c] = cur;
+  }}
+}}
+"""
+
+
+def build_causal_conv1d_silu_verify_tree_src(T_v: int, max_batch: int, C: int, K: int, D: int, x_stride: int,
+                                             state_t_v: int | None = None) -> tuple[str, str]:
+  stv = T_v if state_t_v is None else int(state_t_v)
+  name = f"q4_conv1d_tree_{T_v}_s{stv}_b{max_batch}_{C}_{K}_{D}_{x_stride}"
+  src = _CAUSAL_CONV1D_SILU_VERIFY_TREE_TMPL.format(
+    name=name, T_V=T_v, STATE_TV=stv, MAX_B=max_batch, C=C, K=K, D=D, x_stride=x_stride,
+  )
+  return name, src
+
+
+def cuda_causal_conv1d_silu_verify_tree(
+    x: Tensor, weight: Tensor, state_slots: Tensor, meta_buf: Tensor, tree_meta: Tensor,
+    max_batch: int, dilation: int = 1, x_stride: int | None = None,
+    state_t_v: int | None = None,
+) -> tuple[Tensor, Tensor]:
+  """Tree-topology conv1d+SiLU writing per-node rollback conv state for T_v=8 tree verify."""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_v = int(x.shape[0]), int(x.shape[1])
+  stv = T_v if state_t_v is None else int(state_t_v)
+  C, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  xs = int(x.shape[2]) if x_stride is None else int(x_stride)
+  assert xs >= C and T_v == 8 and stv >= T_v and int(state_slots.shape[0]) >= max_batch * stv
+  assert tuple(int(d) for d in state_slots.shape[1:]) == (s_len, C)
+  assert int(meta_buf.numel()) >= B * 4 and int(tree_meta.numel()) >= B * T_v * 4
+
+  name, src = build_causal_conv1d_silu_verify_tree_src(T_v, max_batch, C, K, dilation, xs, state_t_v=stv)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  out = Tensor.empty((B, T_v, C), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T_v * C * K * 2, mem=B * (T_v + T_v * s_len) * C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(state_slots, x_c, w_c, meta_buf, tree_meta, fxn=fxn)
+  return res[0], res[1]
+
+
+_GDN_RECURRENCE_VERIFY_RO_FUSED_TREE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ step_cache,
+    float* __restrict__ state_base,
+    const float* __restrict__ conv_out,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_raw,
+    const float* __restrict__ neg_exp_a,
+    const float* __restrict__ dt_bias,
+    const int* __restrict__ meta_buf,
+    const int* __restrict__ prev_commit_meta,
+    const int* __restrict__ tree_meta) {{
+  constexpr int T_V = 8;
+  constexpr int CACHE_TV = {CACHE_TV};
+  constexpr int H_K = {H_K};
+  constexpr int H_V = {H_V};
+  constexpr int GROUP = H_V / H_K;
+  constexpr int CONV_DIM = H_K * 256 + H_V * 128;
+  constexpr int CONV_DIM4 = CONV_DIM / 4;
+  constexpr int BA_STRIDE = {ba_stride};
+  constexpr int B_OFF = {b_off};
+  constexpr int A_OFF = {a_off};
+  constexpr int PREV_STRIDE = {prev_stride};
+  constexpr int CACHE_STRIDE = H_K * 128 + H_V * 128 + 2 * H_V;
+  constexpr unsigned long long SLOT_STRIDE4 = (unsigned long long)H_V * 128 * 32;
+
+  int bh = blockIdx.x;
+  int r = bh / H_V;
+  int hv = bh - r * H_V;
+  int hk = hv / GROUP;
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int vc = blockIdx.y * 8 + warp_id;
+
+  int sp = meta_buf[r * 4 + 0];
+  int nv = meta_buf[r * 4 + 1];
+  int slot = meta_buf[r * 4 + 2];
+  if (sp < 0 || nv <= 0) {{
+    if (lane == 0) {{
+      #pragma unroll
+      for (int t = 0; t < T_V; ++t) {{
+        out[(((unsigned long long)r * T_V + t) * H_V + hv) * 128 + vc] = 0.0f;
+      }}
+    }}
+    return;
+  }}
+
+  int prev_sp = prev_commit_meta[r * PREV_STRIDE + 0];
+  int prev_n_keep = prev_commit_meta[r * PREV_STRIDE + 1];
+  int prev_r = prev_commit_meta[r * PREV_STRIDE + 2];
+  int bank_pack = prev_commit_meta[r * PREV_STRIDE + 3];
+  int prev_path_pack = (PREV_STRIDE >= 5) ? prev_commit_meta[r * PREV_STRIDE + 4] : -1;
+  int prev_bank = bank_pack & 1;
+  int cur_bank = (bank_pack >> 1) & 1;
+  bool has_prev = (prev_sp >= 0 && prev_n_keep > 0);
+  bool is_reset_init = has_prev ? (prev_sp == 0) : (sp == 0);
+  unsigned long long pol = evict_first_policy();
+
+  float4* st4 = reinterpret_cast<float4*>(state_base);
+  unsigned long long inner_off4 = ((unsigned long long)hv * 128 + vc) * 32 + lane;
+  float4 base_sv = is_reset_init ? make_float4(0.f, 0.f, 0.f, 0.f) : ld_evict_f4(st4 + (unsigned long long)slot * SLOT_STRIDE4 + inner_off4, pol);
+
+  if (has_prev) {{
+    if (prev_n_keep > CACHE_TV) prev_n_keep = CACHE_TV;
+    for (int pt = 0; pt < prev_n_keep; ++pt) {{
+      int pt_src = (prev_path_pack >= 0) ? ((prev_path_pack >> (3 * pt)) & 7) : pt;
+      unsigned long long pbase = ((((unsigned long long)prev_r * 2ULL + prev_bank) * CACHE_TV) + pt_src) * CACHE_STRIDE;
+      float4 p_kv = *reinterpret_cast<const float4*>(step_cache + pbase + hk * 128 + lane * 4);
+      float p_bt = step_cache[pbase + H_K * 128 + H_V * 128 + hv];
+      float p_decay = step_cache[pbase + H_K * 128 + H_V * 128 + H_V + hv];
+      float p_vt = step_cache[pbase + H_K * 128 + hv * 128 + vc];
+
+      base_sv.x *= p_decay; base_sv.y *= p_decay; base_sv.z *= p_decay; base_sv.w *= p_decay;
+      float p_kv_part = base_sv.x * p_kv.x;
+      p_kv_part = fmaf(base_sv.y, p_kv.y, p_kv_part);
+      p_kv_part = fmaf(base_sv.z, p_kv.z, p_kv_part);
+      p_kv_part = fmaf(base_sv.w, p_kv.w, p_kv_part);
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) p_kv_part += __shfl_down_sync(0xffffffffu, p_kv_part, off);
+      float p_kv_mem = __shfl_sync(0xffffffffu, p_kv_part, 0);
+
+      float p_delta = (p_vt - p_kv_mem) * p_bt;
+      base_sv.x = fmaf(p_kv.x, p_delta, base_sv.x);
+      base_sv.y = fmaf(p_kv.y, p_delta, base_sv.y);
+      base_sv.z = fmaf(p_kv.z, p_delta, base_sv.z);
+      base_sv.w = fmaf(p_kv.w, p_delta, base_sv.w);
+    }}
+    st4[(unsigned long long)slot * SLOT_STRIDE4 + inner_off4] = base_sv;
+  }}
+
+  float neg_a_val = neg_exp_a[hv];
+  float dt_b_val = dt_bias[hv];
+  const float4* conv4 = reinterpret_cast<const float4*>(conv_out);
+  bool write_k = (blockIdx.y == 0 && warp_id == 0 && (hv == hk * GROUP));
+  bool write_bd = (blockIdx.y == 0 && warp_id == 0 && lane == 0);
+
+  // Explicit scalar register states for parents 0..6 guarantee zero PTXAS local-memory spills.
+  float4 sv0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 sv1 = sv0, sv2 = sv0, sv3 = sv0, sv4 = sv0, sv5 = sv0, sv6 = sv0;
+
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    int parent = tree_meta[(r * T_V + t) * 4 + 0];
+    float4 sv = (parent < 0) ? base_sv :
+      ((parent == 0) ? sv0 : ((parent == 1) ? sv1 : ((parent == 2) ? sv2 :
+      ((parent == 3) ? sv3 : ((parent == 4) ? sv4 : ((parent == 5) ? sv5 : sv6))))));
+
+    unsigned long long bt_idx = (unsigned long long)r * T_V + t;
+    unsigned long long hv_idx = bt_idx * H_V + hv;
+    const float4* row4 = conv4 + bt_idx * CONV_DIM4;
+
+    float4 qv_vec = row4[hk * 32 + lane];
+    float4 kv_vec = row4[(H_K + hk) * 32 + lane];
+    float qss = fmaf(qv_vec.x, qv_vec.x, fmaf(qv_vec.y, qv_vec.y, fmaf(qv_vec.z, qv_vec.z, qv_vec.w * qv_vec.w)));
+    float kss = fmaf(kv_vec.x, kv_vec.x, fmaf(kv_vec.y, kv_vec.y, fmaf(kv_vec.z, kv_vec.z, kv_vec.w * kv_vec.w)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      qss += __shfl_xor_sync(0xffffffffu, qss, off);
+      kss += __shfl_xor_sync(0xffffffffu, kss, off);
+    }}
+    float qs = rsqrtf(qss + 1e-6f) * 0.08838834764831845f;
+    float ks = rsqrtf(kss + 1e-6f);
+    qv_vec.x *= qs; qv_vec.y *= qs; qv_vec.z *= qs; qv_vec.w *= qs;
+    kv_vec.x *= ks; kv_vec.y *= ks; kv_vec.z *= ks; kv_vec.w *= ks;
+
+    float b_val = b_raw[bt_idx * BA_STRIDE + B_OFF + hv];
+    float a_val = a_raw[bt_idx * BA_STRIDE + A_OFF + hv];
+    float bt = 1.0f / (1.0f + expf(-b_val));
+    float xa = a_val + dt_b_val;
+    float sp_v = (xa > 20.0f) ? xa : log1pf(expf(xa));
+    float decay = expf(neg_a_val * sp_v);
+
+    unsigned long long cbase = ((((unsigned long long)r * 2ULL + cur_bank) * CACHE_TV) + t) * CACHE_STRIDE;
+    if (write_k) {{
+      *reinterpret_cast<float4*>(step_cache + cbase + hk * 128 + lane * 4) = kv_vec;
+    }}
+    if (write_bd) {{
+      step_cache[cbase + H_K * 128 + H_V * 128 + hv] = bt;
+      step_cache[cbase + H_K * 128 + H_V * 128 + H_V + hv] = decay;
+    }}
+
+    float vt = conv_out[bt_idx * CONV_DIM + (H_K * 256) + hv * 128 + vc];
+    if (lane == 0) step_cache[cbase + H_K * 128 + hv * 128 + vc] = vt;
+
+    sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
+    float kv_part = sv.x * kv_vec.x;
+    kv_part = fmaf(sv.y, kv_vec.y, kv_part);
+    kv_part = fmaf(sv.z, kv_vec.z, kv_part);
+    kv_part = fmaf(sv.w, kv_vec.w, kv_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) kv_part += __shfl_down_sync(0xffffffffu, kv_part, off);
+    float kv_mem = __shfl_sync(0xffffffffu, kv_part, 0);
+
+    float delta = (vt - kv_mem) * bt;
+    sv.x = fmaf(kv_vec.x, delta, sv.x);
+    sv.y = fmaf(kv_vec.y, delta, sv.y);
+    sv.z = fmaf(kv_vec.z, delta, sv.z);
+    sv.w = fmaf(kv_vec.w, delta, sv.w);
+
+    float o_part = sv.x * qv_vec.x;
+    o_part = fmaf(sv.y, qv_vec.y, o_part);
+    o_part = fmaf(sv.z, qv_vec.z, o_part);
+    o_part = fmaf(sv.w, qv_vec.w, o_part);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) o_part += __shfl_down_sync(0xffffffffu, o_part, off);
+    if (lane == 0) out[hv_idx * 128 + vc] = o_part;
+
+    if (t == 0) sv0 = sv;
+    else if (t == 1) sv1 = sv;
+    else if (t == 2) sv2 = sv;
+    else if (t == 3) sv3 = sv;
+    else if (t == 4) sv4 = sv;
+    else if (t == 5) sv5 = sv;
+    else if (t == 6) sv6 = sv;
+  }}
+}}
+"""
+
+
+def build_gdn_recurrence_verify_ro_fused_tree_src(cache_tv: int, H_K: int, H_V: int,
+                                                  ba_stride: int, b_off: int, a_off: int,
+                                                  prev_stride: int = 5) -> tuple[str, str]:
+  ps = int(prev_stride)
+  assert ps in (4, 5)
+  name = f"q4_gdn_ver_ro_tree_c{cache_tv}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}_p{ps}"
+  src = _COMMON_DECODE_HELPERS + _GDN_RECURRENCE_VERIFY_RO_FUSED_TREE_TMPL.format(
+    name=name, CACHE_TV=cache_tv, H_K=H_K, H_V=H_V,
+    ba_stride=ba_stride, b_off=b_off, a_off=a_off, prev_stride=ps,
+  )
+  return name, src
+
+
+def cuda_gdn_recurrence_verify_ro_fused_tree(
+    conv_out: Tensor, b_raw: Tensor, a_raw: Tensor,
+    neg_exp_a: Tensor, dt_bias: Tensor,
+    state_base: Tensor, step_cache: Tensor, meta_buf: Tensor, prev_commit_meta: Tensor, tree_meta: Tensor,
+    h_k: int, h_v: int,
+    ba_stride: int | None = None, b_offset: int = 0, a_offset: int = 0,
+) -> tuple[Tensor, Tensor, Tensor]:
+  """Fused deferred-commit + T_v=8 tree GDN verify using 2-bank step_cache and register-cached states."""
+  dev = conv_out.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_v, C = (int(d) for d in conv_out.shape)
+  assert T_v == 8 and step_cache.ndim == 4 and int(step_cache.shape[1]) == 2
+  cache_tv = int(step_cache.shape[2])
+  cache_stride = h_k * 128 + h_v * 128 + 2 * h_v
+  assert C == h_k * 256 + h_v * 128 and h_v % h_k == 0 and h_v % 2 == 0 and cache_tv >= T_v
+  assert int(step_cache.shape[0]) >= B and int(step_cache.shape[3]) == cache_stride
+  assert tuple(int(d) for d in state_base.shape[1:]) == (h_v, 128, 128)
+  stride_use = h_v if ba_stride is None else int(ba_stride)
+  prev_stride = int(prev_commit_meta.shape[1]) if prev_commit_meta.ndim >= 2 else 4
+  assert prev_stride in (4, 5) and int(tree_meta.numel()) >= B * T_v * 4
+
+  name, src = build_gdn_recurrence_verify_ro_fused_tree_src(
+    cache_tv, h_k, h_v, stride_use, b_offset, a_offset, prev_stride=prev_stride,
+  )
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  c_c = _as_contig(conv_out, dtypes.float32)
+  b_c = _as_contig(b_raw, dtypes.float32)
+  a_c = b_c if a_raw is b_raw else _as_contig(a_raw, dtypes.float32)
+  na_c = _as_contig(neg_exp_a, dtypes.float32)
+  dt_c = _as_contig(dt_bias, dtypes.float32)
+  out = Tensor.empty((B, T_v, h_v, 128), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=B * (T_v + 4) * h_v * 128 * 128 * 4, mem=B * h_v * 128 * 128 * 8 + B * T_v * cache_stride * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(B * h_v, "gidx0")
+    gidx1 = UOp.special(16, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(step_cache, state_base, c_c, b_c, a_c, na_c, dt_c, meta_buf, prev_commit_meta, tree_meta, fxn=fxn)
+  return res[0], res[1], res[2]
+
+
+_QSA_PREP_CACHE_FUSED_TREE_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    float* __restrict__ iq_out,
+    __half* __restrict__ kv_k_cache,
+    __half* __restrict__ kv_v_cache,
+    __half* __restrict__ tree_ikv_buf,
+    const float* __restrict__ qkvi,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ idx_q_norm,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int T = {T};
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int HD = {HD};
+  constexpr int ROPE_DIM = {ROPE_DIM};
+  constexpr int ROPE_HALF = ROPE_DIM / 2;
+  constexpr unsigned long long ROPE_SLOT_STRIDE = {ROPE_SLOT_STRIDE}ULL;
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int QG_DIM = H_Q * 2 * HD;
+  constexpr int KV_DIM = H_KV * HD;
+  constexpr int IDX_DIM = (IDX_H + 1) * IDX_HD;
+  constexpr int TOTAL_DIM = QG_DIM + 2 * KV_DIM + IDX_DIM;
+  constexpr int THREADS = {threads};
+  constexpr int HD_WARPS = HD / 32;
+  constexpr float EPS = {eps}f;
+
+  int bid = blockIdx.x;
+  int bt = blockIdx.y;
+  int b = bt / T;
+  int t = bt - b * T;
+  int d = threadIdx.x;
+  int warp = d >> 5;
+  int lane = d & 31;
+
+  int sp = pos_buf[b * 4 + 0];
+  int nv = pos_buf[b * 4 + 1];
+  int b_st = pos_buf[b * 4 + 2];
+  if (sp < 0 || t >= nv) return;
+  int dep = tree_meta[(bt * 4) + 1];
+  int kv_pos = sp + t;
+  int rope_pos = sp + dep;
+
+  const float* row = qkvi + (unsigned long long)bt * TOTAL_DIM;
+  __shared__ float sh_v[THREADS];
+  __shared__ float sh_ss[8];
+
+  if (bid < H_Q) {{
+    int h = bid;
+    if (d < HD) {{
+      float qv = row[h * (2 * HD) + d];
+      float gv = row[h * (2 * HD) + HD + d];
+      gate_out[((unsigned long long)bt * H_Q + h) * HD + d] = gv;
+      float ss = qv * qv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = qv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * q_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      q_out[((unsigned long long)bt * H_Q + h) * HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV) {{
+    int hkv = bid - H_Q;
+    if (d < HD) {{
+      unsigned long long dst_off = (((unsigned long long)b_st * H_KV + hkv) * MAX_CTX + kv_pos) * HD + d;
+      kv_v_cache[dst_off] = __float2half(row[QG_DIM + KV_DIM + hkv * HD + d]);
+      float kv = row[QG_DIM + hkv * HD + d];
+      float ss = kv * kv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = kv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * k_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      unsigned long long dst_off = (((unsigned long long)b_st * H_KV + hkv) * MAX_CTX + kv_pos) * HD + d;
+      kv_k_cache[dst_off] = __float2half(out_v);
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV + IDX_H) {{
+    int ih = bid - H_Q - H_KV;
+    constexpr int IDX_WARPS = IDX_HD / 32;
+    if (d < IDX_HD) {{
+      float iv = row[QG_DIM + 2 * KV_DIM + ih * IDX_HD + d];
+      float ss = iv * iv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = iv;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < IDX_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(IDX_HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < IDX_HD) sh_v[d] = sh_v[d] * sh_ss[0] * idx_q_norm[d];
+    __syncthreads();
+    if (d < IDX_HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      iq_out[((unsigned long long)bt * IDX_H + ih) * IDX_HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (d < IDX_HD) {{
+    float ikv = row[QG_DIM + 2 * KV_DIM + IDX_H * IDX_HD + d];
+    tree_ikv_buf[(unsigned long long)bt * IDX_HD + d] = __float2half(ikv);
+  }}
+}}
+"""
+
+
+_QSA_PREP_CACHE_FUSED_NVFP4_TREE_TMPL = """
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    float* __restrict__ iq_out,
+    unsigned char* __restrict__ kv_k_cache,
+    unsigned char* __restrict__ kv_v_cache,
+    __half* __restrict__ tree_ikv_buf,
+    unsigned char* __restrict__ kv_k_scales,
+    unsigned char* __restrict__ kv_v_scales,
+    const float* __restrict__ qkvi,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ idx_q_norm,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int T = {T};
+  constexpr int H_Q = {H_Q};
+  constexpr int H_KV = {H_KV};
+  constexpr int HD = {HD};
+  constexpr int ROPE_DIM = {ROPE_DIM};
+  constexpr int ROPE_HALF = ROPE_DIM / 2;
+  constexpr unsigned long long ROPE_SLOT_STRIDE = {ROPE_SLOT_STRIDE}ULL;
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  constexpr int QG_DIM = H_Q * 2 * HD;
+  constexpr int KV_DIM = H_KV * HD;
+  constexpr int IDX_DIM = (IDX_H + 1) * IDX_HD;
+  constexpr int TOTAL_DIM = QG_DIM + 2 * KV_DIM + IDX_DIM;
+  constexpr int THREADS = {threads};
+  constexpr int HD_WARPS = HD / 32;
+  constexpr float EPS = {eps}f;
+
+  int bid = blockIdx.x;
+  int bt = blockIdx.y;
+  int b = bt / T;
+  int t = bt - b * T;
+  int d = threadIdx.x;
+  int warp = d >> 5;
+  int lane = d & 31;
+
+  int sp = pos_buf[b * 4 + 0];
+  int nv = pos_buf[b * 4 + 1];
+  int b_st = pos_buf[b * 4 + 2];
+  if (sp < 0 || t >= nv) return;
+  int dep = tree_meta[(bt * 4) + 1];
+  int kv_pos = sp + t;
+  int rope_pos = sp + dep;
+
+  const float* row = qkvi + (unsigned long long)bt * TOTAL_DIM;
+  __shared__ float sh_v[THREADS];
+  __shared__ float sh_ss[8];
+
+  if (bid < H_Q) {{
+    int h = bid;
+    if (d < HD) {{
+      float qv = row[h * (2 * HD) + d];
+      float gv = row[h * (2 * HD) + HD + d];
+      gate_out[((unsigned long long)bt * H_Q + h) * HD + d] = gv;
+      float ss = qv * qv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = qv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * q_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      q_out[((unsigned long long)bt * H_Q + h) * HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV) {{
+    int hkv = bid - H_Q;
+    float kv = 0.0f;
+    if (d < HD) {{
+      float vv = row[QG_DIM + KV_DIM + hkv * HD + d];
+      unsigned int v_pair = 0u;
+      unsigned char v_sc = qsa_nvfp4_quant_16(vv, d & 15, v_pair);
+      unsigned long long base_tok = ((unsigned long long)b_st * H_KV + hkv) * MAX_CTX + kv_pos;
+      if ((d & 1) == 0) kv_v_cache[base_tok * (HD / 2) + (d >> 1)] = static_cast<unsigned char>(v_pair);
+      if ((d & 15) == 0) kv_v_scales[base_tok * (HD / 16) + (d >> 4)] = v_sc;
+
+      kv = row[QG_DIM + hkv * HD + d];
+      float ss = kv * kv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = kv;
+    }} else if (lane == 0) {{
+      sh_ss[warp] = 0.0f;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < HD_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < HD) sh_v[d] = sh_v[d] * sh_ss[0] * k_norm[d];
+    __syncthreads();
+    if (d < HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      unsigned int k_pair = 0u;
+      unsigned char k_sc = qsa_nvfp4_quant_16(out_v, d & 15, k_pair);
+      unsigned long long base_tok = ((unsigned long long)b_st * H_KV + hkv) * MAX_CTX + kv_pos;
+      if ((d & 1) == 0) kv_k_cache[base_tok * (HD / 2) + (d >> 1)] = static_cast<unsigned char>(k_pair);
+      if ((d & 15) == 0) kv_k_scales[base_tok * (HD / 16) + (d >> 4)] = k_sc;
+    }}
+    return;
+  }}
+
+  if (bid < H_Q + H_KV + IDX_H) {{
+    int ih = bid - H_Q - H_KV;
+    constexpr int IDX_WARPS = IDX_HD / 32;
+    if (d < IDX_HD) {{
+      float iv = row[QG_DIM + 2 * KV_DIM + ih * IDX_HD + d];
+      float ss = iv * iv;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+      if (lane == 0) sh_ss[warp] = ss;
+      sh_v[d] = iv;
+    }}
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < IDX_WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(IDX_HD)) + EPS);
+    }}
+    __syncthreads();
+    if (d < IDX_HD) sh_v[d] = sh_v[d] * sh_ss[0] * idx_q_norm[d];
+    __syncthreads();
+    if (d < IDX_HD) {{
+      float out_v = sh_v[d];
+      if (d < ROPE_DIM) {{
+        float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+        unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)rope_pos * ROPE_DIM + d;
+        out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+      }}
+      iq_out[((unsigned long long)bt * IDX_H + ih) * IDX_HD + d] = out_v;
+    }}
+    return;
+  }}
+
+  if (d < IDX_HD) {{
+    float ikv = row[QG_DIM + 2 * KV_DIM + IDX_H * IDX_HD + d];
+    tree_ikv_buf[(unsigned long long)bt * IDX_HD + d] = __float2half(ikv);
+  }}
+}}
+"""
+
+
+def build_qsa_prep_cache_fused_tree_src(T: int, H_Q: int, H_KV: int, HD: int, ROPE_DIM: int,
+                                        IDX_H: int, IDX_HD: int, MAX_CTX: int, eps: float,
+                                        kv_format: str = "fp16",
+                                        rope_slot_stride: int = 0) -> tuple[str, str]:
+  assert kv_format in ("fp16", "nvfp4")
+  if kv_format == "nvfp4":
+    assert HD % 32 == 0 and IDX_HD % 32 == 0
+  threads = max(HD, IDX_HD)
+  fmt_tag = "_nvfp4" if kv_format == "nvfp4" else ""
+  rs_tag = f"_rs{int(rope_slot_stride)}" if int(rope_slot_stride) > 0 else ""
+  name = f"q4_qsa_prep_tree{fmt_tag}_{T}_{H_Q}_{H_KV}_{HD}_{ROPE_DIM}_{IDX_H}_{IDX_HD}_{MAX_CTX}{rs_tag}"
+  tmpl = _QSA_PREP_CACHE_FUSED_NVFP4_TREE_TMPL if kv_format == "nvfp4" else _QSA_PREP_CACHE_FUSED_TREE_TMPL
+  src = tmpl.format(
+    name=name, T=T, H_Q=H_Q, H_KV=H_KV, HD=HD, ROPE_DIM=ROPE_DIM,
+    ROPE_SLOT_STRIDE=int(rope_slot_stride),
+    IDX_H=IDX_H, IDX_HD=IDX_HD, MAX_CTX=MAX_CTX, threads=threads, eps=repr(float(eps)),
+  )
+  if kv_format == "nvfp4":
+    src = _QSA_NVFP4_HELPERS + src
+  return name, src
+
+
+def cuda_qsa_prep_and_cache_update_fused_tree(
+    fused_qkvi: Tensor, q_norm: Tensor, k_norm: Tensor, idx_q_norm: Tensor,
+    rope_cos: Tensor, rope_sin: Tensor,
+    kv_k_cache: Tensor, kv_v_cache: Tensor, tree_ikv_buf: Tensor,
+    pos_buf: Tensor, tree_meta: Tensor,
+    h_q: int, h_kv: int, head_dim: int, rope_dim: int,
+    idx_n_heads: int, idx_head_dim: int, eps: float = 1e-6,
+    kv_k_scales: Tensor | None = None, kv_v_scales: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
+  """Tree QSA Q/K/IQ prep + KV write at (sp+t) with speculative idx K staged in tree_ikv_buf."""
+  dev = fused_qkvi.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B = int(fused_qkvi.shape[0])
+  T = int(fused_qkvi.shape[1])
+  max_ctx = int(kv_k_cache.shape[2])
+  rope_slot_stride = (int(rope_cos.shape[1]) * int(rope_cos.shape[2])) if rope_cos.ndim == 3 else 0
+  nvfp4 = (kv_k_scales is not None or kv_v_scales is not None)
+  kv_fmt = "nvfp4" if nvfp4 else "fp16"
+  if nvfp4:
+    assert kv_k_scales is not None and kv_v_scales is not None
+  compile_fn = _compile_cuda_fp4 if nvfp4 else _compile_cuda
+  name, src = build_qsa_prep_cache_fused_tree_src(
+    T, h_q, h_kv, head_dim, rope_dim, idx_n_heads, idx_head_dim, max_ctx, eps,
+    kv_format=kv_fmt, rope_slot_stride=rope_slot_stride,
+  )
+  lib = compile_fn(dev, name, src)
+  threads = max(head_dim, idx_head_dim)
+  qkvi_c = _as_contig(fused_qkvi, dtypes.float32)
+  qn_c = _as_contig(q_norm, dtypes.float32)
+  kn_c = _as_contig(k_norm, dtypes.float32)
+  iqn_c = _as_contig(idx_q_norm, dtypes.float32)
+  rc_c = _as_contig(rope_cos, dtypes.float32)
+  rs_c = _as_contig(rope_sin, dtypes.float32)
+
+  q_out = Tensor.empty((B, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+  gate_out = Tensor.empty((B, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+  iq_out = Tensor.empty((B, T, idx_n_heads * idx_head_dim), dtype=dtypes.float32, device=dev)
+  extra_s: list[Tensor] = [kv_k_scales, kv_v_scales] if (nvfp4 and kv_k_scales is not None and kv_v_scales is not None) else []
+  est = Estimates(ops=B * T * threads * 32, mem=B * T * threads * 32)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(threads, "lidx0")
+    gidx0 = UOp.special(h_q + h_kv + idx_n_heads + 1, "gidx0")
+    gidx1 = UOp.special(B * T, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = q_out.custom_kernel(
+    gate_out, iq_out, kv_k_cache, kv_v_cache, tree_ikv_buf, *extra_s,
+    qkvi_c, qn_c, kn_c, iqn_c, rc_c, rs_c, pos_buf, tree_meta, fxn=fxn,
+  )
+  if nvfp4:
+    return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]
+  return res[0], res[1], res[2], res[3], res[4], res[5], None, None
+
+
+_QSA_IDX_SCORE_TREE_COMM_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ idx_scores,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int DPL = IDX_HD / 32;
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int bt = blockIdx.y;
+  int r = bt / T_PER_REQ;
+  int dt = bt - r * T_PER_REQ;
+  int sp = pos_buf[r * 4 + 0];
+  int nv = pos_buf[r * 4 + 1];
+  int b_st = pos_buf[r * 4 + 2];
+  if (sp < 0 || dt >= nv) return;
+  int dep = tree_meta[bt * 4 + 1];
+  int end_pos = sp + dep + 1;
+  if (end_pos <= BUDGET) return;
+  int n_blocks = sp / CR;
+
+  int warp = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int stride = gridDim.x * 4;
+  int blk0 = blockIdx.x * 4 + warp;
+  if (blk0 >= n_blocks) return;
+
+  const float* iq_b = iq + (unsigned long long)bt * IDX_H * IDX_HD;
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * IDX_HD;
+  float* sc_row = idx_scores + (unsigned long long)bt * MAX_BLKS;
+
+#if {IS_DPL4_H4}
+  float4 q0 = reinterpret_cast<const float4*>(iq_b + 0ULL * IDX_HD)[lane];
+  float4 q1 = reinterpret_cast<const float4*>(iq_b + 1ULL * IDX_HD)[lane];
+  float4 q2 = reinterpret_cast<const float4*>(iq_b + 2ULL * IDX_HD)[lane];
+  float4 q3 = reinterpret_cast<const float4*>(iq_b + 3ULL * IDX_HD)[lane];
+  for (int blk = blk0; blk < n_blocks; blk += stride) {{
+    uint2 k_pack = reinterpret_cast<const uint2*>(k_slot + (unsigned long long)blk * IDX_HD)[lane];
+    float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.x));
+    float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.y));
+    float k0 = kf0.x, k1 = kf0.y, k2 = kf1.x, k3 = kf1.y;
+    float d0 = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)));
+    float d1 = fmaf(q1.x, k0, fmaf(q1.y, k1, fmaf(q1.z, k2, q1.w * k3)));
+    float d2 = fmaf(q2.x, k0, fmaf(q2.y, k1, fmaf(q2.z, k2, q2.w * k3)));
+    float d3 = fmaf(q3.x, k0, fmaf(q3.y, k1, fmaf(q3.z, k2, q3.w * k3)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+      d0 += __shfl_down_sync(0xffffffffu, d0, off);
+      d1 += __shfl_down_sync(0xffffffffu, d1, off);
+      d2 += __shfl_down_sync(0xffffffffu, d2, off);
+      d3 += __shfl_down_sync(0xffffffffu, d3, off);
+    }}
+    if (lane == 0) {{
+      sc_row[blk] = (fmaxf(0.0f, d0) + fmaxf(0.0f, d1) + fmaxf(0.0f, d2) + fmaxf(0.0f, d3)) * INV_SQRT;
+    }}
+  }}
+#else
+  for (int blk = blk0; blk < n_blocks; blk += stride) {{
+    const __half* kb = k_slot + (unsigned long long)blk * IDX_HD;
+    float k_reg[DPL];
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j) k_reg[j] = __half2float(kb[lane + j * 32]);
+    float total = 0.0f;
+    #pragma unroll
+    for (int ih = 0; ih < IDX_H; ++ih) {{
+      const float* qh = iq_b + (unsigned long long)ih * IDX_HD;
+      float dot = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < DPL; ++j) dot = fmaf(qh[lane + j * 32], k_reg[j], dot);
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+      if (lane == 0) total += fmaxf(0.0f, dot) * INV_SQRT;
+    }}
+    if (lane == 0) sc_row[blk] = total;
+  }}
+#endif
+}}
+"""
+
+
+_QSA_IDX_SCORE_TREE_EXTRA_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ idx_scores,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_ring,
+    const __half* __restrict__ tree_ikv_buf,
+    const float* __restrict__ idx_k_norm,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    const int* __restrict__ pos_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int IDX_H = {IDX_H};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int ROPE_DIM = {ROPE_DIM};
+  constexpr int ROPE_HALF = ROPE_DIM / 2;
+  constexpr unsigned long long ROPE_SLOT_STRIDE = {ROPE_SLOT_STRIDE}ULL;
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int RING_SIZE = {RING_SIZE};
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int WARPS = IDX_HD / 32;
+  constexpr float EPS = {eps}f;
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int bt = blockIdx.y;
+  int r = bt / T_PER_REQ;
+  int dt = bt - r * T_PER_REQ;
+  int sp = pos_buf[r * 4 + 0];
+  int nv = pos_buf[r * 4 + 1];
+  int b_st = pos_buf[r * 4 + 2];
+  if (sp < 0 || dt >= nv) return;
+  int dep = tree_meta[bt * 4 + 1];
+  int anc_pack = tree_meta[bt * 4 + 3];
+  int end_pos = sp + dep + 1;
+  if (end_pos <= BUDGET) return;
+  int blk = (sp / CR) + blockIdx.x;
+  if (blk >= (end_pos / CR)) return;
+
+  int d = threadIdx.x;
+  int warp = d >> 5;
+  int lane = d & 31;
+
+  float avg = 0.0f;
+  #pragma unroll
+  for (int j = 0; j < CR; ++j) {{
+    int p = blk * CR + j;
+    if (p < sp) {{
+      int rp = p % RING_SIZE;
+      avg += __half2float(idx_k_ring[((unsigned long long)b_st * RING_SIZE + rp) * IDX_HD + d]);
+    }} else {{
+      int src_t = (anc_pack >> (3 * (p - sp))) & 7;
+      avg += __half2float(tree_ikv_buf[((unsigned long long)r * T_PER_REQ + src_t) * IDX_HD + d]);
+    }}
+  }}
+  avg *= (1.0f / float(CR));
+
+  __shared__ float sh_v[IDX_HD];
+  __shared__ float sh_ss[8];
+  float ss = avg * avg;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) sh_ss[warp] = ss;
+  sh_v[d] = avg;
+  __syncthreads();
+  if (warp == 0) {{
+    float v = (lane < WARPS) ? sh_ss[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) sh_ss[0] = rsqrtf(v * (1.0f / float(IDX_HD)) + EPS);
+  }}
+  __syncthreads();
+  sh_v[d] = sh_v[d] * sh_ss[0] * idx_k_norm[d];
+  __syncthreads();
+
+  float out_v = sh_v[d];
+  if (d < ROPE_DIM) {{
+    int pos = blk * CR;
+    unsigned long long rope_off = (unsigned long long)b_st * ROPE_SLOT_STRIDE + (unsigned long long)pos * ROPE_DIM + d;
+    float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
+    out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
+  }}
+  sh_v[d] = __half2float(__float2half(out_v));
+  __syncthreads();
+
+  const float* iq_b = iq + (unsigned long long)bt * IDX_H * IDX_HD;
+  float kv = sh_v[d];
+  float total = 0.0f;
+  #pragma unroll
+  for (int ih = 0; ih < IDX_H; ++ih) {{
+    float dot = iq_b[(unsigned long long)ih * IDX_HD + d] * kv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (lane == 0) sh_ss[warp] = dot;
+    __syncthreads();
+    if (warp == 0) {{
+      float v = (lane < WARPS) ? sh_ss[lane] : 0.0f;
+      #pragma unroll
+      for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+      if (lane == 0) total += fmaxf(0.0f, v) * INV_SQRT;
+    }}
+    __syncthreads();
+  }}
+  if (d == 0) {{
+    idx_scores[(unsigned long long)bt * MAX_BLKS + blk] = total;
+  }}
+}}
+"""
+
+
+def build_qsa_idx_score_tree_srcs(BUDGET: int, CR: int, IDX_H: int, IDX_HD: int, ROPE_DIM: int,
+                                  MAX_BLKS: int, RING_SIZE: int, eps: float, T_per_req: int = 8,
+                                  rope_slot_stride: int = 0) -> tuple[str, str, str, str]:
+  is_dpl4_h4 = 1 if (IDX_HD == 128 and IDX_H == 4) else 0
+  rs_tag = f"_rs{int(rope_slot_stride)}" if int(rope_slot_stride) > 0 else ""
+  name_c = f"q4_qsa_idx_score_tc_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{MAX_BLKS}_t{T_per_req}"
+  src_c = _QSA_IDX_SCORE_TREE_COMM_TMPL.format(
+    name=name_c, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, MAX_BLKS=MAX_BLKS,
+    T_PER_REQ=T_per_req, IS_DPL4_H4=is_dpl4_h4, inv_sqrt=repr(float(IDX_HD ** -0.5)),
+  )
+  name_e = f"q4_qsa_idx_score_ex_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{ROPE_DIM}_{MAX_BLKS}_r{RING_SIZE}_t{T_per_req}{rs_tag}"
+  src_e = _QSA_IDX_SCORE_TREE_EXTRA_TMPL.format(
+    name=name_e, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, ROPE_DIM=ROPE_DIM,
+    ROPE_SLOT_STRIDE=int(rope_slot_stride), MAX_BLKS=MAX_BLKS, RING_SIZE=RING_SIZE,
+    T_PER_REQ=T_per_req, eps=repr(float(eps)), inv_sqrt=repr(float(IDX_HD ** -0.5)),
+  )
+  return name_c, src_c, name_e, src_e
+
+
+def build_qsa_idx_radix_topk_tree_src(BUDGET: int, CR: int, MAX_BLKS: int, T_per_req: int = 8) -> tuple[str, str]:
+  name = f"q4_qsa_idx_topk_tr_{BUDGET}_{CR}_{MAX_BLKS}_t{T_per_req}"
+  pos_setup = (
+    "int t = t_local;\n"
+    f"  int r = t / {T_per_req};\n"
+    f"  int dt = t - r * {T_per_req};\n"
+    "  int sp = pos_buf[r * 4 + 0];\n"
+    "  int nv = pos_buf[r * 4 + 1];\n"
+    "  if (sp < 0 || dt >= nv) {\n"
+    "    if (tid == 0) {\n"
+    "      sel_meta[(unsigned long long)t * 2 + 0] = -2;\n"
+    "      sel_meta[(unsigned long long)t * 2 + 1] = 0;\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
+    "  int dep = tree_meta[(unsigned long long)t * 4 + 1];\n"
+    "  int end_pos = sp + dep + 1;"
+  )
+  src = _QSA_IDX_RADIX_TOPK_TMPL.replace(
+    "const int* __restrict__ pos_buf) {{",
+    "const int* __restrict__ pos_buf,\n    const int* __restrict__ tree_meta) {{",
+  ).format(
+    name=name, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, T_SUB_OFF=0, pos_setup=pos_setup,
+  )
+  return name, src
+
+
+def cuda_qsa_indexer_topk_tree(
+    iq: Tensor, idx_k_blk_cache: Tensor, idx_k_ring: Tensor, tree_ikv_buf: Tensor,
+    idx_k_norm: Tensor, rope_cos: Tensor, rope_sin: Tensor,
+    pos_buf: Tensor, tree_meta: Tensor,
+    indexer_budget: int, compress_ratio: int, idx_n_heads: int, idx_head_dim: int,
+    rope_dim: int, eps: float = 1e-6,
+) -> tuple[Tensor, Tensor]:
+  """Tree QSA Indexer scoring committed blocks + dynamic speculative tree blocks + Radix Top-K."""
+  dev = iq.device
+  assert isinstance(dev, str) and dev.startswith("CUDA") and idx_head_dim == 128
+  B = int(iq.shape[0])
+  T = int(iq.shape[1])
+  BT = B * T
+  max_blocks = int(idx_k_blk_cache.shape[1])
+  ring_size = int(idx_k_ring.shape[1])
+  block_topk = indexer_budget // compress_ratio
+  rope_slot_stride = (int(rope_cos.shape[1]) * int(rope_cos.shape[2])) if rope_cos.ndim == 3 else 0
+  assert int(pos_buf.numel()) >= B * 4 and int(tree_meta.numel()) >= BT * 4
+
+  iq_c = _as_contig(iq, dtypes.float32)
+  ikn_c = _as_contig(idx_k_norm, dtypes.float32)
+  rc_c = _as_contig(rope_cos, dtypes.float32)
+  rs_c = _as_contig(rope_sin, dtypes.float32)
+  idx_scores_buf = Tensor.empty((BT, max_blocks), dtype=dtypes.float32, device=dev)
+  sel_blocks_buf = Tensor.empty((BT, block_topk), dtype=dtypes.int32, device=dev)
+  sel_meta_buf = Tensor.empty((BT, 2), dtype=dtypes.int32, device=dev)
+
+  name_c, src_c, name_e, src_e = build_qsa_idx_score_tree_srcs(
+    indexer_budget, compress_ratio, idx_n_heads, idx_head_dim, rope_dim,
+    max_blocks, ring_size, eps, T_per_req=T, rope_slot_stride=rope_slot_stride,
+  )
+  lib_c = _compile_cuda(dev, name_c, src_c)
+  lib_e = _compile_cuda(dev, name_e, src_e)
+  g0_cap = 256 if BT <= 2 else (128 if BT <= 6 else 64)
+  g0_c = min(ceildiv(max_blocks, 4), g0_cap)
+  est_c = Estimates(ops=BT * max_blocks * idx_n_heads * idx_head_dim * 2, mem=BT * max_blocks * idx_head_dim * 2)
+
+  def fxn_c(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0_c, "gidx0")
+    gidx1 = UOp.special(BT, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_c, estimates=est_c))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_c), UOp(Ops.BINARY, arg=lib_c)))
+
+  scores_after = idx_scores_buf.custom_kernel(iq_c, idx_k_blk_cache, pos_buf, tree_meta, fxn=fxn_c)[0]
+
+  extra_blks = ceildiv(T + compress_ratio - 1, compress_ratio)
+  est_e = Estimates(ops=BT * extra_blks * idx_n_heads * idx_head_dim * 4, mem=BT * extra_blks * idx_head_dim * 4)
+
+  def fxn_e(*uops: UOp) -> UOp:
+    lidx = UOp.special(idx_head_dim, "lidx0")
+    gidx0 = UOp.special(extra_blks, "gidx0")
+    gidx1 = UOp.special(BT, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_e, estimates=est_e))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_e), UOp(Ops.BINARY, arg=lib_e)))
+
+  scores_after2 = scores_after.custom_kernel(
+    iq_c, idx_k_ring, tree_ikv_buf, ikn_c, rc_c, rs_c, pos_buf, tree_meta, fxn=fxn_e,
+  )[0]
+
+  name_t, src_t = build_qsa_idx_radix_topk_tree_src(indexer_budget, compress_ratio, max_blocks, T_per_req=T)
+  lib_t = _compile_cuda(dev, name_t, src_t)
+  est_t = Estimates(ops=BT * max_blocks * 12, mem=BT * max_blocks * 16)
+
+  def fxn_t(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(1, "gidx0")
+    gidx1 = UOp.special(BT, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_t, estimates=est_t))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_t), UOp(Ops.BINARY, arg=lib_t)))
+
+  res_t = sel_blocks_buf.custom_kernel(sel_meta_buf, scores_after2, pos_buf, tree_meta, fxn=fxn_t)
+  return res_t[0], res_t[1]
+
+
+def build_qsa_flash_decode_gqa_tree_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, SPLIT_K: int = 24,
+                                        BLOCK_TOPK: int = 512, T_per_req: int = 8,
+                                        kv_format: str = "fp16") -> tuple[str, str, str, str, int]:
+  assert kv_format in ("fp16", "nvfp4") and HD == 256 and H_Q % H_KV == 0 and 1 <= (H_Q // H_KV) <= 16
+  GQA = H_Q // H_KV
+  threads = GQA * 32
+  fmt_tag = "_nvfp4" if kv_format == "nvfp4" else ""
+  n1 = f"q4_qsa_fd_s1_tr{fmt_tag}_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_sk{SPLIT_K}_t{T_per_req}"
+  pos_setup = (
+    f"int r = b / {T_per_req};\n"
+    f"  int dt = b - r * {T_per_req};\n"
+    "  int sp = pos_buf[r * 4 + 0];\n"
+    "  int nv = pos_buf[r * 4 + 1];\n"
+    "  if (sp < 0 || dt >= nv) {\n"
+    "    if (lane == 0) {\n"
+    "      part_ml[((unsigned long long)hq * SPLIT_K + sk) * 2 + 0] = -3.402823466e+38f;\n"
+    "      part_ml[((unsigned long long)hq * SPLIT_K + sk) * 2 + 1] = 0.0f;\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
+    "  int dep = tree_meta[(unsigned long long)b * 4 + 1];\n"
+    "  int anc_pack = tree_meta[(unsigned long long)b * 4 + 3];\n"
+    "  int end_pos = sp + dep + 1;\n"
+    "  int b_st = pos_buf[r * 4 + 2];"
+  )
+  base_tmpl = _QSA_FLASH_DECODE_GQA_NVFP4_S1_TMPL if kv_format == "nvfp4" else _QSA_FLASH_DECODE_GQA_S1_TMPL
+  old_p = "int p = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sb[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));"
+  new_p = (
+    "int p_log = (n_sel < 0) ? idx : ((idx < n_sel * CR) ? (sb[idx / CR] * CR + (idx % CR)) : (tail_start + idx - n_sel * CR));\n"
+    "        int p = (p_log < sp) ? p_log : (sp + ((anc_pack >> (3 * (p_log - sp))) & 7));"
+  )
+  tree_tmpl = base_tmpl.replace(
+    "const int* __restrict__ pos_buf) {{",
+    "const int* __restrict__ pos_buf,\n    const int* __restrict__ tree_meta) {{",
+  ).replace(old_p, new_p)
+  s1 = tree_tmpl.format(
+    name=n1, H_KV=H_KV, GQA=GQA, HD=HD, MAX_CTX=MAX_CTX, CR=CR, SPLIT_K=SPLIT_K,
+    BLOCK_TOPK=BLOCK_TOPK, threads=threads, inv_sqrt=repr(float(HD ** -0.5)), pos_setup=pos_setup,
+  )
+  if kv_format == "nvfp4":
+    s1 = _QSA_NVFP4_HELPERS + s1
+  n2 = f"q38_qsa_fd_s2_{H_Q}_{HD}_sk{SPLIT_K}"
+  s2 = _QSA_FLASH_DECODE_GQA_S2_TMPL.format(name=n2, HD=HD, SPLIT_K=SPLIT_K)
+  return n1, s1, n2, s2, threads
+
+
+def build_qsa_flash_attn_tree_src(H_Q: int, H_KV: int, HD: int, MAX_CTX: int, CR: int, BLOCK_TOPK: int,
+                                  T_per_req: int = 8, kv_format: str = "fp16") -> tuple[str, str]:
+  assert kv_format in ("fp16", "nvfp4")
+  fmt_tag = "_nvfp4" if kv_format == "nvfp4" else ""
+  name = f"q4_qsa_flash_tr{fmt_tag}_{H_Q}_{H_KV}_{HD}_{MAX_CTX}_{CR}_{BLOCK_TOPK}_t{T_per_req}"
+  pos_setup = (
+    f"int r = t / {T_per_req};\n"
+    f"  int dt = t - r * {T_per_req};\n"
+    "  int sp = pos_buf[r * 4 + 0];\n"
+    "  int nv = pos_buf[r * 4 + 1];\n"
+    "  if (sp < 0 || dt >= nv) {\n"
+    "    if (tid < HD) out[((unsigned long long)t * H_Q + hq) * HD + tid] = 0.0f;\n"
+    "    return;\n"
+    "  }\n"
+    "  int dep = tree_meta[(unsigned long long)t * 4 + 1];\n"
+    "  int anc_pack = tree_meta[(unsigned long long)t * 4 + 3];\n"
+    "  int end_pos = sp + dep + 1;\n"
+    "  int b_st = pos_buf[r * 4 + 2];"
+  )
+  base_tmpl = _QSA_FLASH_ATTN_NVFP4_TMPL if kv_format == "nvfp4" else _QSA_FLASH_ATTN_TMPL
+  old_p = (
+    "    int p;\n"
+    "    if (n_sel < 0) {{\n"
+    "      p = idx;\n"
+    "    }} else if (idx < n_sel * CR) {{\n"
+    "      p = sb[idx / CR] * CR + (idx % CR);\n"
+    "    }} else {{\n"
+    "      p = tail_start + (idx - n_sel * CR);\n"
+    "    }}"
+  )
+  new_p = (
+    "    int p_log;\n"
+    "    if (n_sel < 0) {{\n"
+    "      p_log = idx;\n"
+    "    }} else if (idx < n_sel * CR) {{\n"
+    "      p_log = sb[idx / CR] * CR + (idx % CR);\n"
+    "    }} else {{\n"
+    "      p_log = tail_start + (idx - n_sel * CR);\n"
+    "    }}\n"
+    "    int p = (p_log < sp) ? p_log : (sp + ((anc_pack >> (3 * (p_log - sp))) & 7));"
+  )
+  tree_tmpl = base_tmpl.replace(
+    "const int* __restrict__ pos_buf) {{",
+    "const int* __restrict__ pos_buf,\n    const int* __restrict__ tree_meta) {{",
+  ).replace(old_p, new_p)
+  src = tree_tmpl.format(
+    name=name, H_Q=H_Q, H_KV=H_KV, HD=HD, MAX_CTX=MAX_CTX, CR=CR, BLOCK_TOPK=BLOCK_TOPK,
+    inv_sqrt=repr(float(HD ** -0.5)), pos_setup=pos_setup,
+  )
+  if kv_format == "nvfp4":
+    src = _QSA_NVFP4_HELPERS + src
+  return name, src
+
+
+def cuda_qsa_flash_attn_tree(
+    q: Tensor, gate: Tensor,
+    kv_k_after: Tensor, kv_v_after: Tensor,
+    sel_blocks_after: Tensor, sel_meta_after: Tensor,
+    pos_buf: Tensor, tree_meta: Tensor,
+    h_q: int, h_kv: int, head_dim: int, compress_ratio: int, block_topk: int,
+    kv_k_scales: Tensor | None = None, kv_v_scales: Tensor | None = None,
+) -> Tensor:
+  """Tree QSA FlashAttention remapping speculative tokens along each node's ancestor path."""
+  dev = q.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T = int(q.shape[0]), int(q.shape[1])
+  BT = B * T
+  max_ctx = int(kv_k_after.shape[2])
+  nvfp4 = (kv_k_scales is not None or kv_v_scales is not None)
+  kv_fmt = "nvfp4" if nvfp4 else "fp16"
+  kv_args = (kv_k_after, kv_v_after, kv_k_scales, kv_v_scales) if (nvfp4 and kv_k_scales is not None and kv_v_scales is not None) else (kv_k_after, kv_v_after)
+  compile_fn = _compile_cuda_fp4 if nvfp4 else _compile_cuda
+  q_c = _as_contig(q, dtypes.float32)
+  g_c = _as_contig(gate, dtypes.float32)
+
+  if head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
+    split_k = 24 if BT <= 8 else (6 if BT <= 12 else 4)
+    n1, s1, n2, s2, threads1 = build_qsa_flash_decode_gqa_tree_src(
+      h_q, h_kv, head_dim, max_ctx, compress_ratio, split_k,
+      BLOCK_TOPK=block_topk, T_per_req=T, kv_format=kv_fmt,
+    )
+    lib1 = compile_fn(dev, n1, s1)
+    lib2 = _compile_cuda(dev, n2, s2)
+    part_out = Tensor.empty((BT * h_q, split_k, head_dim), dtype=dtypes.float32, device=dev)
+    part_ml = Tensor.empty((BT * h_q, split_k, 2), dtype=dtypes.float32, device=dev)
+    est1 = Estimates(ops=BT * h_q * 2048 * head_dim * 4, mem=BT * h_kv * 2048 * head_dim * 4)
+
+    def fxn1(*uops: UOp) -> UOp:
+      lidx = UOp.special(threads1, "lidx0")
+      gidx0 = UOp.special(BT * h_kv, "gidx0")
+      gidx1 = UOp.special(split_k, "gidx1")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=n1, estimates=est1))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s1), UOp(Ops.BINARY, arg=lib1)))
+
+    res1 = part_out.custom_kernel(
+      part_ml, q_c, *kv_args, sel_blocks_after, sel_meta_after, pos_buf, tree_meta, fxn=fxn1,
+    )
+    out = Tensor.empty((B, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+    est2 = Estimates(ops=BT * h_q * split_k * head_dim * 2, mem=BT * h_q * split_k * head_dim * 4)
+
+    def fxn2(*uops: UOp) -> UOp:
+      lidx = UOp.special(head_dim, "lidx0")
+      gidx0 = UOp.special(BT * h_q, "gidx0")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=n2, estimates=est2))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s2), UOp(Ops.BINARY, arg=lib2)))
+
+    return out.custom_kernel(res1[0], res1[1], g_c, fxn=fxn2)[0]
+
+  name, src = build_qsa_flash_attn_tree_src(
+    h_q, h_kv, head_dim, max_ctx, compress_ratio, block_topk, T_per_req=T, kv_format=kv_fmt,
+  )
+  lib = compile_fn(dev, name, src)
+  out = Tensor.empty((B, T, h_q * head_dim), dtype=dtypes.float32, device=dev)
+  est = Estimates(ops=BT * h_q * 2048 * head_dim * 4, mem=BT * h_kv * 2048 * head_dim * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(h_q, "gidx0")
+    gidx1 = UOp.special(BT, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(
+    q_c, g_c, *kv_args, sel_blocks_after, sel_meta_after, pos_buf, tree_meta, fxn=fxn,
+  )[0]
+
+
+_QSA_TREE_COMMIT_KV_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    __half* __restrict__ kv_k_cache,
+    __half* __restrict__ kv_v_cache,
+    const int* __restrict__ commit_meta) {{
+  constexpr int H_KV = {H_KV};
+  constexpr int HD = {HD};
+  constexpr int MAX_CTX = {MAX_CTX};
+  int r = blockIdx.y;
+  int hkv = blockIdx.x;
+  int d = threadIdx.x;
+  if (d >= HD) return;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int slot = commit_meta[r * 4 + 2];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 1 || path_pack < 0) return;
+
+  unsigned long long base = ((unsigned long long)slot * H_KV + hkv) * MAX_CTX * HD;
+  for (int k = 1; k < n_keep; ++k) {{
+    int src = (path_pack >> (3 * k)) & 7;
+    if (src != k) {{
+      unsigned long long dst_i = base + (unsigned long long)(sp + k) * HD + d;
+      unsigned long long src_i = base + (unsigned long long)(sp + src) * HD + d;
+      kv_k_cache[dst_i] = kv_k_cache[src_i];
+      kv_v_cache[dst_i] = kv_v_cache[src_i];
+    }}
+  }}
+}}
+"""
+
+
+_QSA_TREE_COMMIT_KV_NVFP4_TMPL = """
+extern "C" __global__ void __launch_bounds__({threads}) {name}(
+    unsigned char* __restrict__ kv_k_cache,
+    unsigned char* __restrict__ kv_v_cache,
+    unsigned char* __restrict__ kv_k_scales,
+    unsigned char* __restrict__ kv_v_scales,
+    const int* __restrict__ commit_meta) {{
+  constexpr int H_KV = {H_KV};
+  constexpr int HD_HALF = {HD_HALF};
+  constexpr int HD_SC = {HD_SC};
+  constexpr int MAX_CTX = {MAX_CTX};
+  int r = blockIdx.y;
+  int hkv = blockIdx.x;
+  int d = threadIdx.x;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int slot = commit_meta[r * 4 + 2];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 1 || path_pack < 0) return;
+
+  unsigned long long base_v = ((unsigned long long)slot * H_KV + hkv) * MAX_CTX * HD_HALF;
+  unsigned long long base_s = ((unsigned long long)slot * H_KV + hkv) * MAX_CTX * HD_SC;
+  for (int k = 1; k < n_keep; ++k) {{
+    int src = (path_pack >> (3 * k)) & 7;
+    if (src != k) {{
+      if (d < HD_HALF) {{
+        unsigned long long dst_i = base_v + (unsigned long long)(sp + k) * HD_HALF + d;
+        unsigned long long src_i = base_v + (unsigned long long)(sp + src) * HD_HALF + d;
+        kv_k_cache[dst_i] = kv_k_cache[src_i];
+        kv_v_cache[dst_i] = kv_v_cache[src_i];
+      }}
+      if (d < HD_SC) {{
+        unsigned long long dst_s = base_s + (unsigned long long)(sp + k) * HD_SC + d;
+        unsigned long long src_s = base_s + (unsigned long long)(sp + src) * HD_SC + d;
+        kv_k_scales[dst_s] = kv_k_scales[src_s];
+        kv_v_scales[dst_s] = kv_v_scales[src_s];
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_QSA_TREE_COMMIT_RING_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__({IDX_HD}) {name}(
+    __half* __restrict__ idx_k_ring,
+    const __half* __restrict__ tree_ikv_buf,
+    const int* __restrict__ commit_meta) {{
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int IDX_HD = {IDX_HD};
+  constexpr int RING_SIZE = {RING_SIZE};
+  int r = blockIdx.x;
+  int d = threadIdx.x;
+  if (d >= IDX_HD) return;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int slot = commit_meta[r * 4 + 2];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 0) return;
+
+  for (int k = 0; k < n_keep; ++k) {{
+    int src = (path_pack >= 0) ? ((path_pack >> (3 * k)) & 7) : k;
+    int rp = (sp + k) % RING_SIZE;
+    idx_k_ring[((unsigned long long)slot * RING_SIZE + rp) * IDX_HD + d] =
+      tree_ikv_buf[((unsigned long long)r * T_PER_REQ + src) * IDX_HD + d];
+  }}
+}}
+"""
+
+
+_TAPS_TREE_COMMIT_TMPL = """
+#include <cuda_bf16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    __nv_bfloat16* __restrict__ v_taps_bf16,
+    const int* __restrict__ commit_meta) {{
+  constexpr int T_V = {T_V};
+  constexpr int N_TAPS = {N_TAPS};
+  constexpr int H = {H};
+  constexpr int ROW_ELEMS = N_TAPS * H;
+  constexpr int ROW_U4 = ROW_ELEMS / 8;
+
+  int r = blockIdx.y;
+  int u = blockIdx.x * 256 + threadIdx.x;
+  if (u >= ROW_U4) return;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 1 || path_pack < 0) return;
+
+  uint4* base4 = reinterpret_cast<uint4*>(v_taps_bf16 + (unsigned long long)r * T_V * ROW_ELEMS);
+  for (int k = 1; k < n_keep; ++k) {{
+    int src = (path_pack >> (3 * k)) & 7;
+    if (src != k) {{
+      base4[(unsigned long long)k * ROW_U4 + u] = base4[(unsigned long long)src * ROW_U4 + u];
+    }}
+  }}
+}}
+"""
+
+
+def build_qsa_tree_commit_kv_src(H_KV: int, HD: int, MAX_CTX: int, kv_format: str = "fp16") -> tuple[str, str, int]:
+  assert kv_format in ("fp16", "nvfp4")
+  if kv_format == "nvfp4":
+    threads = max(HD // 2, HD // 16)
+    name = f"q4_qsa_tr_cm_kv_nvfp4_{H_KV}_{HD}_{MAX_CTX}"
+    src = _QSA_TREE_COMMIT_KV_NVFP4_TMPL.format(
+      name=name, H_KV=H_KV, HD_HALF=HD // 2, HD_SC=HD // 16, MAX_CTX=MAX_CTX, threads=threads,
+    )
+    return name, src, threads
+  name = f"q4_qsa_tr_cm_kv_{H_KV}_{HD}_{MAX_CTX}"
+  src = _QSA_TREE_COMMIT_KV_TMPL.format(name=name, H_KV=H_KV, HD=HD, MAX_CTX=MAX_CTX, threads=HD)
+  return name, src, HD
+
+
+def build_qsa_tree_commit_ring_src(T_per_req: int, IDX_HD: int, RING_SIZE: int) -> tuple[str, str]:
+  name = f"q4_qsa_tr_cm_ring_{T_per_req}_{IDX_HD}_r{RING_SIZE}"
+  src = _QSA_TREE_COMMIT_RING_TMPL.format(name=name, T_PER_REQ=T_per_req, IDX_HD=IDX_HD, RING_SIZE=RING_SIZE)
+  return name, src
+
+
+def build_taps_tree_commit_src(T_v: int, N_TAPS: int, H: int) -> tuple[str, str]:
+  assert (N_TAPS * H) % 8 == 0
+  name = f"q4_taps_tr_cm_{T_v}_{N_TAPS}_{H}"
+  src = _TAPS_TREE_COMMIT_TMPL.format(name=name, T_V=T_v, N_TAPS=N_TAPS, H=H)
+  return name, src
+
+
+def cuda_qsa_tree_commit_kv(
+    kv_k_cache: Tensor, kv_v_cache: Tensor, commit_meta: Tensor,
+    kv_k_scales: Tensor | None = None, kv_v_scales: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+  """Compact winning tree path KV entries into canonical linear [sp .. sp+n_keep-1] positions in place."""
+  dev = kv_k_cache.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B = int(commit_meta.shape[0])
+  H_KV = int(kv_k_cache.shape[1])
+  MAX_CTX = int(kv_k_cache.shape[2])
+  nvfp4 = (kv_k_scales is not None or kv_v_scales is not None)
+  HD = (int(kv_k_cache.shape[3]) * 2) if nvfp4 else int(kv_k_cache.shape[3])
+  kv_fmt = "nvfp4" if nvfp4 else "fp16"
+  name, src, threads = build_qsa_tree_commit_kv_src(H_KV, HD, MAX_CTX, kv_format=kv_fmt)
+  lib = _compile_cuda(dev, name, src)
+  est = Estimates(ops=B * H_KV * 8 * HD, mem=B * H_KV * 8 * HD * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(threads, "lidx0")
+    gidx0 = UOp.special(H_KV, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  if nvfp4:
+    assert kv_k_scales is not None and kv_v_scales is not None
+    res = kv_k_cache.custom_kernel(kv_v_cache, kv_k_scales, kv_v_scales, commit_meta, fxn=fxn)
+    return res[0], res[1], res[2], res[3]
+  res = kv_k_cache.custom_kernel(kv_v_cache, commit_meta, fxn=fxn)
+  return res[0], res[1], None, None
+
+
+def cuda_qsa_tree_commit_idx_ring(
+    idx_k_ring: Tensor, tree_ikv_buf: Tensor, commit_meta: Tensor,
+) -> Tensor:
+  """Copy winning tree path's idx K vectors into idx_k_ring slots."""
+  dev = idx_k_ring.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B = int(commit_meta.shape[0])
+  RING_SIZE, IDX_HD = int(idx_k_ring.shape[1]), int(idx_k_ring.shape[2])
+  T_per_req = int(tree_ikv_buf.shape[1])
+  name, src = build_qsa_tree_commit_ring_src(T_per_req, IDX_HD, RING_SIZE)
+  lib = _compile_cuda(dev, name, src)
+  est = Estimates(ops=B * 8 * IDX_HD, mem=B * 8 * IDX_HD * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(IDX_HD, "lidx0")
+    gidx0 = UOp.special(B, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return idx_k_ring.custom_kernel(tree_ikv_buf, commit_meta, fxn=fxn)[0]
+
+
+def cuda_taps_tree_commit(v_taps_bf16: Tensor, commit_meta: Tensor) -> Tensor:
+  """Compact winning tree path's DFlash2 tap vectors in v_taps_bf16 in place for device ingest."""
+  dev = v_taps_bf16.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_v, n_taps, H = (int(d) for d in v_taps_bf16.shape)
+  assert int(commit_meta.shape[0]) == B and int(commit_meta.shape[1]) >= 4
+  name, src = build_taps_tree_commit_src(T_v, n_taps, H)
+  lib = _compile_cuda(dev, name, src)
+  row_u4 = (n_taps * H) // 8
+  g0 = ceildiv(row_u4, 256)
+  est = Estimates(ops=B * T_v * n_taps * H, mem=B * T_v * n_taps * H * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return v_taps_bf16.custom_kernel(commit_meta, fxn=fxn)[0]
+
+
 def get_kernel_sources() -> dict[str, str]:
   """Return all representative Qwen4-35B-A3B kernel sources for nvcc -arch=sm_121a --ptxas-options=-v spill auditing."""
   _, s_nv_single = build_nvfp4_sep_gemv_src(512, 2048, 1, False, True)
@@ -16920,6 +18711,24 @@ def get_kernel_sources() -> dict[str, str]:
     "conv1d_silu_par_1024": build_causal_conv1d_silu_inplace_src(1, 1024, 8192, 4, 1, 12352, use_slot_id=True)[1],
     "gdn_cprep_wy_smemq_64": build_gdn_chunkwise_srcs(64, 16, 32, 12352, 12288, 12320, use_slot_id=True)[1],
     "gdn_cstate_tf32_opt_64": build_gdn_chunkwise_srcs(64, 16, 32, 12352, 12288, 12320, use_slot_id=True)[3],
+    "df2_tree_sel_cap0_ks7": build_dflash2_top16_tree_srcs(248320, 248320, 0.0, keys_stride=7)[5],
+    "df2_conv1d_tree_d1_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 1, 12352)[1],
+    "df2_conv1d_tree_d3_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 3, 8192)[1],
+    "df2_gdn_ver_ro_tree_c8_p5": build_gdn_recurrence_verify_ro_fused_tree_src(8, 16, 32, 12352, 12288, 12320, prev_stride=5)[1],
+    "df2_gdn_commit_bk_p5": build_gdn_recurrence_commit_src(8, 16, 32, banked=True, commit_stride=5)[1],
+    "df2_qsa_prep_tree_fp16": build_qsa_prep_cache_fused_tree_src(8, 16, 2, 256, 64, 4, 128, 262144, 1e-6, kv_format="fp16")[1],
+    "df2_qsa_prep_tree_nvfp4": build_qsa_prep_cache_fused_tree_src(8, 16, 2, 256, 64, 4, 128, 262144, 1e-6, kv_format="nvfp4")[1],
+    "df2_qsa_idx_score_comm_tree": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 65536, 1040, 1e-6, T_per_req=8)[1],
+    "df2_qsa_idx_score_extra_tree": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 65536, 1040, 1e-6, T_per_req=8)[3],
+    "df2_qsa_idx_topk_tree": build_qsa_idx_radix_topk_tree_src(2048, 4, 65536, T_per_req=8)[1],
+    "df2_qsa_fd_s1_tree_fp16": build_qsa_flash_decode_gqa_tree_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=8, kv_format="fp16")[1],
+    "df2_qsa_fd_s1_tree_nvfp4": build_qsa_flash_decode_gqa_tree_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=8, kv_format="nvfp4")[1],
+    "df2_qsa_flash_tree_fp16": build_qsa_flash_attn_tree_src(16, 2, 256, 262144, 4, 512, T_per_req=8, kv_format="fp16")[1],
+    "df2_qsa_flash_tree_nvfp4": build_qsa_flash_attn_tree_src(16, 2, 256, 262144, 4, 512, T_per_req=8, kv_format="nvfp4")[1],
+    "df2_qsa_tr_cm_kv_fp16": build_qsa_tree_commit_kv_src(2, 256, 262144, kv_format="fp16")[1],
+    "df2_qsa_tr_cm_kv_nvfp4": build_qsa_tree_commit_kv_src(2, 256, 262144, kv_format="nvfp4")[1],
+    "df2_qsa_tr_cm_ring": build_qsa_tree_commit_ring_src(8, 128, 1040)[1],
+    "df2_taps_tr_cm": build_taps_tree_commit_src(8, 5, 2048)[1],
   }
   out.update(get_bf16x_kernel_sources())
   return out

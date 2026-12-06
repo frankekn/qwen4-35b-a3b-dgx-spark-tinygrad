@@ -1918,6 +1918,65 @@ def batch_row_ids(batch_tokens: Sequence[Sequence[int]], batch_histories: Sequen
   return np.asarray(rows, dtype=np.int64)
 
 
+def batch_tree_row_ids(
+  batch_tokens: Sequence[Sequence[int]],
+  batch_parents: Sequence[Sequence[int]],
+  batch_histories: Sequence[Sequence[int]],
+  eos: int,
+  multipliers: Sequence[int],
+  sizes: Sequence[int],
+  offsets: Sequence[int],
+) -> np.ndarray:
+  """Exact 64-bit signed rolling n-gram hash per tree node following parent ancestry."""
+  if len(batch_tokens) != len(batch_histories) or len(batch_tokens) != len(batch_parents):
+    raise ValueError("batch_tokens, batch_parents, and batch_histories batch sizes differ")
+  B = len(batch_tokens)
+  H = len(sizes)
+  if B == 0:
+    return np.empty((0, 0, H), dtype=np.int64)
+  T = len(batch_tokens[0])
+  n_prev = len(multipliers) - 1
+  heads_per_order = H // n_prev
+  out_np = np.empty((B, T, H), dtype=np.int64)
+  m0 = int(multipliers[0])
+  mults = [int(multipliers[o + 1]) for o in range(n_prev)]
+  sizes_i = [int(s) for s in sizes]
+  offs_i = [int(o) for o in offsets]
+  eos_i = int(eos)
+
+  for b in range(B):
+    toks = batch_tokens[b]
+    pars = batch_parents[b]
+    hist_prev = [eos_i] * n_prev
+    for htok in batch_histories[b][-n_prev:]:
+      ht_i = int(htok)
+      hist_prev = [eos_i] * n_prev if ht_i == eos_i else [ht_i, *hist_prev[:-1]]
+
+    for t in range(len(toks)):
+      tok = int(toks[t])
+      anc: list[int] = []
+      p = int(pars[t])
+      while p >= 0 and len(anc) < n_prev:
+        anc.append(int(toks[p]))
+        p = int(pars[p])
+      win = anc + hist_prev
+      prev_toks = [eos_i] * n_prev
+      for order in range(n_prev):
+        v = int(win[order])
+        if v == eos_i:
+          break
+        prev_toks[order] = v
+
+      mixed = tok * m0
+      for order in range(n_prev):
+        mixed ^= prev_toks[order] * mults[order]
+        signed = ((mixed + (1 << 63)) % (1 << 64)) - (1 << 63)
+        base_h = order * heads_per_order
+        for h in range(base_h, base_h + heads_per_order):
+          out_np[b, t, h] = offs_i[h] + (signed % sizes_i[h])
+  return out_np
+
+
 class _DirectFileReader:
   """O_DIRECT + aligned pread bypassing Linux OS page cache."""
 

@@ -16,6 +16,7 @@ from tinygrad import Device, Tensor, dtypes
 from bf16x_qwen4 import cuda_bf16x_hc_down_inj, pack_bf16_to_bf16x
 from cuda_kernels_qwen4 import (
   cuda_bf16_linear,
+  cuda_causal_conv1d_silu_verify_tree,
   cuda_dflash2_attn,
   cuda_dflash2_block_qkv,
   cuda_dflash2_conv,
@@ -23,9 +24,11 @@ from cuda_kernels_qwen4 import (
   cuda_dflash2_ctx_kv_batch,
   cuda_dflash2_swiglu,
   cuda_dflash2_top16_select,
+  cuda_dflash2_top16_tree_select,
   cuda_gdn_recurrence_commit,
   cuda_gdn_recurrence_verify_ro,
   cuda_gdn_recurrence_verify_ro_fused,
+  cuda_gdn_recurrence_verify_ro_fused_tree,
   cuda_moe_group_sort_compact,
   cuda_moe_group_sort_tiles,
   cuda_moe_weighted_sum_add,
@@ -43,8 +46,17 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_smallm_bf16tc_gemm,
   cuda_nvfp4_smallm_gemm,
   cuda_qsa_flash_attn,
+  cuda_qsa_flash_attn_tree,
   cuda_qsa_indexer_topk,
+  cuda_qsa_indexer_topk_tree,
+  cuda_qsa_prep_and_cache_update_fused,
+  cuda_qsa_prep_and_cache_update_fused_nvfp4,
+  cuda_qsa_prep_and_cache_update_fused_tree,
+  cuda_qsa_tree_commit_idx_ring,
+  cuda_qsa_tree_commit_kv,
+  cuda_qsa_update_idx_blocks,
   cuda_router_topk,
+  cuda_taps_tree_commit,
   cuda_write_tap_slice_bf16,
 )
 from dflash2_qwen4 import DFlash2Qwen4Drafter
@@ -58,8 +70,15 @@ from model_qwen4 import (
   Qwen4Config,
   Qwen4TinygradModel,
   _leviathan_accept_or_resample,
+  _verify_dflash2_tree_step,
 )
-from ple_nvme import PLE_CACHE_ENTRY_OVERHEAD_BYTES, PLEStorage, count_resident_pages
+from ple_nvme import (
+  PLE_CACHE_ENTRY_OVERHEAD_BYTES,
+  PLEStorage,
+  batch_row_ids,
+  batch_tree_row_ids,
+  count_resident_pages,
+)
 from quant_sm121 import dequant_mxfp8, dequant_nvfp4, quantize_mxfp8_np, quantize_nvfp4_cuda, quantize_nvfp4_np
 import test_model_qwen4 as tm
 import test_mtp_qwen4 as tmtp
@@ -2000,6 +2019,707 @@ class TestDFlash2Qwen4(unittest.TestCase):
       tracemalloc.stop()
       ple_st.close()
     self.assertLessEqual(cur_b, int(budget * 1.25), f"PLE cache traced memory {cur_b} exceeded budget {budget}")
+
+  def test_09_tree_kernels_fp64_parity(self):
+    rng = np.random.default_rng(202612061)
+
+    def _build_tree_meta(parents: list[int]) -> tuple[np.ndarray, list[list[int]]]:
+      tmeta = np.zeros((8, 4), dtype=np.int32)
+      paths: list[list[int]] = []
+      for t in range(8):
+        p = int(parents[t])
+        assert (t == 0 and p == -1) or (0 <= p < t)
+        path = [0] if t == 0 else [*paths[p], t]
+        paths.append(path)
+        mask = 0
+        pack = 0
+        for d, nd in enumerate(path):
+          mask |= (1 << nd)
+          pack |= ((nd & 7) << (3 * d))
+        tmeta[t, 0] = p
+        tmeta[t, 1] = len(path) - 1
+        tmeta[t, 2] = mask
+        tmeta[t, 3] = pack
+      return tmeta, paths
+
+    # 1. cuda_dflash2_top16_tree_select vs FP64 reference greedy expansion
+    S_t, V_t, rank_t = 2, 4096, 256
+    logits_np = (rng.standard_normal((S_t * 7, V_t)) * 0.4).astype(np.float32)
+    g_np = (rng.standard_normal((S_t * 7, rank_t)) * 0.3).astype(np.float32)
+    pred_f32 = (rng.standard_normal((V_t, rank_t)) * 0.25).astype(np.float32)
+    succ_f32 = (rng.standard_normal((V_t, rank_t)) * 0.25).astype(np.float32)
+    pred_f64 = _bf16_round_f64(pred_f32)
+    succ_f64 = _bf16_round_f64(succ_f32)
+    pred_t = Tensor(_f32_to_bf16_u16(pred_f32), dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+    succ_t = Tensor(_f32_to_bf16_u16(succ_f32), dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+    anc_np = np.array([42, 137], dtype=np.int32)
+    for tree_temp in (1.0, 0.6):
+      inv_t_bits = int(np.array([1.0 / tree_temp], dtype=np.float32).view(np.int32)[0])
+      keys_np = np.array([[11, 22, inv_t_bits, 0, 0, 0, 0], [33, 44, inv_t_bits, 0, 0, 0, 0]], dtype=np.int32)
+      tt_t, tm_t = cuda_dflash2_top16_tree_select(
+        Tensor(logits_np, device="CUDA").realize(),
+        Tensor(g_np, device="CUDA").realize(),
+        Tensor(anc_np, dtype=dtypes.int32, device="CUDA").realize(),
+        pred_t, succ_t,
+        Tensor(keys_np, dtype=dtypes.int32, device="CUDA").realize(),
+        vocab_size=V_t, cap=0.0,
+      )
+      Tensor.realize(tt_t, tm_t)
+      tt_got, tm_got = tt_t.numpy(), tm_t.numpy()
+      for s in range(S_t):
+        cand_lp_ref = np.full((7, 16), -np.inf, dtype=np.float64)
+        cand_tok_ref = np.zeros((7, 16), dtype=np.int32)
+        cand_used_ref = np.zeros((7, 16), dtype=bool)
+        node_tok = [int(anc_np[s])]
+        node_par = [-1]
+        node_dep = [0]
+        node_msk = [1]
+        node_pck = [0]
+        node_lp = [0.0]
+        for step in range(7):
+          d_cur = node_dep[step]
+          r_idx = s * 7 + d_cur
+          row_l = logits_np[r_idx]
+          top16 = np.lexsort((np.arange(V_t), -row_l))[:16]
+          pg = pred_f64[node_tok[step]] * g_np[r_idx].astype(np.float64)
+          sc = (row_l[top16].astype(np.float64) + succ_f64[top16] @ pg) * (1.0 / tree_temp)
+          mx = float(np.max(sc))
+          z = float(np.sum(np.exp(sc - mx)))
+          cand_lp_ref[step] = node_lp[step] + (sc - mx) - np.log(z)
+          cand_tok_ref[step] = top16
+          best_lp, best_u, best_c = -np.inf, 1024, 1024
+          for u in range(step + 1):
+            for c in range(16):
+              if not cand_used_ref[u, c]:
+                lp = float(cand_lp_ref[u, c])
+                if lp > best_lp or (lp == best_lp and (c < best_c or (c == best_c and u < best_u))):
+                  best_lp, best_u, best_c = lp, u, c
+          cand_used_ref[best_u, best_c] = True
+          nk = step + 1
+          nd = node_dep[best_u] + 1
+          node_tok.append(int(cand_tok_ref[best_u, best_c]))
+          node_par.append(best_u)
+          node_dep.append(nd)
+          node_msk.append(node_msk[best_u] | (1 << nk))
+          node_pck.append(node_pck[best_u] | (nk << (3 * nd)))
+          node_lp.append(best_lp)
+        np.testing.assert_array_equal(tt_got[s], np.array(node_tok, dtype=np.int32))
+        np.testing.assert_array_equal(tm_got[s, :, 0], np.array(node_par, dtype=np.int32))
+        np.testing.assert_array_equal(tm_got[s, :, 1], np.array(node_dep, dtype=np.int32))
+        np.testing.assert_array_equal(tm_got[s, :, 2], np.array(node_msk, dtype=np.int32))
+        np.testing.assert_array_equal(tm_got[s, :, 3], np.array(node_pck, dtype=np.int32))
+
+    # Build two distinct non-linear topological trees for conv1d, GDN, and QSA tests
+    pars_batch = [
+      [-1, 0, 0, 1, 2, 2, 4, 5],  # path [0, 2, 5] -> last_node=5
+      [-1, 0, 1, 0, 3, 1, 4, 6],  # path [0, 3, 4, 6, 7] -> last_node=7
+    ]
+    tm0, paths0 = _build_tree_meta(pars_batch[0])
+    tm1, paths1 = _build_tree_meta(pars_batch[1])
+    tmeta_b2 = np.stack([tm0, tm1], axis=0)
+    paths_b2 = [paths0, paths1]
+    tmeta_b2_t = Tensor(tmeta_b2, dtype=dtypes.int32, device="CUDA").realize()
+
+    # 2. cuda_causal_conv1d_silu_verify_tree (D=1 and D=3, B=2, 2 chained steps with prev_t > 0)
+    K_c, C_c = 4, 256
+    for D_c in (1, 3):
+      s_len = (K_c - 1) * D_c
+      w_conv = (rng.standard_normal((C_c, K_c)) * 0.25).astype(np.float32)
+      st0_conv = (rng.standard_normal((2 * 8, s_len, C_c)) * 0.2).astype(np.float32)
+      st_gpu = Tensor(st0_conv.copy(), device="CUDA").realize()
+      w_gpu = Tensor(w_conv, device="CUDA").realize()
+      base_hist = [st0_conv[r].astype(np.float64).copy() for r in range(2)]
+
+      for step_i, (sp_list, prev_nodes, wins) in enumerate((
+        ([10, 14], [0, 0], ([0, 2, 5], paths1[7])),
+        ([13, 18], [5, 7], ([0, 1, 3], [0, 3, 4])),
+      )):
+        x_np = (rng.standard_normal((2, 8, C_c + 16)) * 0.3).astype(np.float32)
+        meta_c = np.array([[sp_list[r], 8, r, prev_nodes[r]] for r in range(2)], dtype=np.int32)
+        out_c, st_gpu = cuda_causal_conv1d_silu_verify_tree(
+          Tensor(x_np, device="CUDA").realize(), w_gpu, st_gpu,
+          Tensor(meta_c, dtype=dtypes.int32, device="CUDA").realize(), tmeta_b2_t,
+          max_batch=2, dilation=D_c, x_stride=C_c + 16, state_t_v=8,
+        )
+        Tensor.realize(out_c, st_gpu)
+        out_np = out_c.numpy()
+        wf64 = w_conv.astype(np.float64)
+        for r in range(2):
+          next_hist = None
+          for t in range(8):
+            st_cur = base_hist[r].copy()
+            y_ref = None
+            for nd in paths_b2[r][t]:
+              xv = x_np[r, nd, :C_c].astype(np.float64)
+              acc = wf64[:, K_c - 1] * xv
+              for j in range(K_c - 1):
+                lag = (K_c - 1 - j) * D_c
+                acc += wf64[:, j] * st_cur[s_len - lag]
+              y_ref = acc / (1.0 + np.exp(-acc))
+              st_cur = np.concatenate([st_cur[1:], xv[None, :]], axis=0)
+              if nd == wins[r][-1]:
+                next_hist = st_cur.copy()
+            np.testing.assert_allclose(out_np[r, t], y_ref, rtol=1e-4, atol=1e-4, err_msg=f"conv D={D_c} step={step_i} r={r} t={t}")
+          assert next_hist is not None
+          base_hist[r] = next_hist
+
+    # 3. cuda_gdn_recurrence_verify_ro_fused_tree + 5-col cuda_gdn_recurrence_commit (B=2, H_K=4, H_V=8)
+    h_k_g, h_v_g = 4, 8
+    conv_dg = h_k_g * 256 + h_v_g * 128
+    v_dg = h_v_g * 128
+    tot_dg = conv_dg + v_dg + 2 * h_v_g
+    cstr_g = h_k_g * 128 + h_v_g * 128 + 2 * h_v_g
+    na_g = (-np.exp(rng.uniform(-2.5, -0.5, (h_v_g,)))).astype(np.float32)
+    dt_g = rng.uniform(-0.4, 0.4, (h_v_g,)).astype(np.float32)
+    st_g_init = (rng.standard_normal((2, h_v_g, 128, 128)) * 0.1).astype(np.float32)
+    st_g_t = Tensor(st_g_init.copy(), device="CUDA").realize()
+    sc_g_t = Tensor.zeros((2, 2, 8, cstr_g), dtype=dtypes.float32, device="CUDA").realize()
+    na_gt, dt_gt = Tensor(na_g, device="CUDA").realize(), Tensor(dt_g, device="CUDA").realize()
+    ref_st_g = [st_g_init[r].astype(np.float64).copy() for r in range(2)]
+
+    win_s1 = ([0, 2, 5], paths1[7])
+    pack_s1 = [sum((nd & 7) << (3 * k) for k, nd in enumerate(w)) for w in win_s1]
+    c_g1 = (rng.standard_normal((2, 8, conv_dg)) * 0.2).astype(np.float32)
+    f_g1 = (rng.standard_normal((2, 8, tot_dg)) * 0.25).astype(np.float32)
+    m_g1 = Tensor(np.array([[10, 8, 0, 0], [20, 8, 1, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    gp_g1 = Tensor(np.array([[-1, 0, 0, 0, -1], [-1, 0, 0, 0, -1]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    o_g1, sc_g_t, st_g_t = cuda_gdn_recurrence_verify_ro_fused_tree(
+      Tensor(c_g1, device="CUDA").realize(), Tensor(f_g1, device="CUDA").realize(), Tensor(f_g1, device="CUDA").realize(),
+      na_gt, dt_gt, st_g_t, sc_g_t, m_g1, gp_g1, tmeta_b2_t,
+      h_k=h_k_g, h_v=h_v_g, ba_stride=tot_dg, b_offset=conv_dg + v_dg, a_offset=conv_dg + v_dg + h_v_g,
+    )
+    Tensor.realize(o_g1, sc_g_t, st_g_t)
+    o_g1_np = o_g1.numpy()
+    for r in range(2):
+      st_next = None
+      for t in range(8):
+        cur_s = ref_st_g[r].copy()
+        ot_ref = None
+        for nd in paths_b2[r][t]:
+          ot_ref, cur_s = tmtp._gdn_step_fp64(
+            c_g1[r, nd], f_g1[r, nd, conv_dg + v_dg : conv_dg + v_dg + h_v_g],
+            f_g1[r, nd, conv_dg + v_dg + h_v_g : tot_dg], na_g, dt_g, cur_s, h_k_g, h_v_g,
+          )
+        np.testing.assert_allclose(o_g1_np[r, t], ot_ref, rtol=3e-4, atol=3e-4)
+        if t == win_s1[r][-1]:
+          st_next = cur_s.copy()
+      assert st_next is not None
+      ref_st_g[r] = st_next
+
+    # Step 2: deferred fused path commit (from bank 0 into bank 1) + standalone 5-col commit
+    win_s2 = ([0, 1, 3], [0, 3, 4])
+    pack_s2 = [sum((nd & 7) << (3 * k) for k, nd in enumerate(w)) for w in win_s2]
+    c_g2 = (rng.standard_normal((2, 8, conv_dg)) * 0.2).astype(np.float32)
+    f_g2 = (rng.standard_normal((2, 8, tot_dg)) * 0.25).astype(np.float32)
+    m_g2 = Tensor(np.array([[13, 8, 0, 5], [24, 8, 1, 7]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    gp_g2 = Tensor(np.array([
+      [10, len(win_s1[0]), 0, (0 & 1) | (1 << 1), pack_s1[0]],
+      [20, len(win_s1[1]), 1, (0 & 1) | (1 << 1), pack_s1[1]],
+    ], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    o_g2, sc_g_t, st_g_t = cuda_gdn_recurrence_verify_ro_fused_tree(
+      Tensor(c_g2, device="CUDA").realize(), Tensor(f_g2, device="CUDA").realize(), Tensor(f_g2, device="CUDA").realize(),
+      na_gt, dt_gt, st_g_t, sc_g_t, m_g2, gp_g2, tmeta_b2_t,
+      h_k=h_k_g, h_v=h_v_g, ba_stride=tot_dg, b_offset=conv_dg + v_dg, a_offset=conv_dg + v_dg + h_v_g,
+    )
+    Tensor.realize(o_g2, sc_g_t, st_g_t)
+    cm_g2 = Tensor(np.array([
+      [13, len(win_s2[0]), 0, (0 & 0xFFFF) | (1 << 16), pack_s2[0]],
+      [24, len(win_s2[1]), 1, (1 & 0xFFFF) | (1 << 16), pack_s2[1]],
+    ], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    st_g_t = cuda_gdn_recurrence_commit(st_g_t, sc_g_t, cm_g2, h_k=h_k_g, h_v=h_v_g).realize()
+    o_g2_np, st_g_np = o_g2.numpy(), st_g_t.numpy()
+    for r in range(2):
+      st_next = None
+      for t in range(8):
+        cur_s = ref_st_g[r].copy()
+        ot_ref = None
+        for nd in paths_b2[r][t]:
+          ot_ref, cur_s = tmtp._gdn_step_fp64(
+            c_g2[r, nd], f_g2[r, nd, conv_dg + v_dg : conv_dg + v_dg + h_v_g],
+            f_g2[r, nd, conv_dg + v_dg + h_v_g : tot_dg], na_g, dt_g, cur_s, h_k_g, h_v_g,
+          )
+        np.testing.assert_allclose(o_g2_np[r, t], ot_ref, rtol=3e-4, atol=3e-4)
+        if t == win_s2[r][-1]:
+          st_next = cur_s.copy()
+      assert st_next is not None
+      np.testing.assert_allclose(st_g_np[r], st_next, rtol=3e-4, atol=3e-4)
+
+    # 4. QSA tree verify + tree commit (BOTH fp16 and nvfp4 KV, B=2 crossing BUDGET=16 & CR=4, plus taps commit)
+    H_Q, H_KV, HD, ROPE_D = 16, 2, 256, 64
+    IDX_H, IDX_HD, CR_q, BUDGET_q, MAX_CTX_q = 4, 128, 4, 16, 64
+    MAX_BLKS_q = MAX_CTX_q // CR_q
+    RING_q = MAX_CTX_q
+    TOT_QKVI = H_Q * 2 * HD + H_KV * HD * 2 + (IDX_H + 1) * IDX_HD
+    qn_t = Tensor((rng.standard_normal((HD,)) * 0.1 + 1.0).astype(np.float32), device="CUDA").realize()
+    kn_t = Tensor((rng.standard_normal((HD,)) * 0.1 + 1.0).astype(np.float32), device="CUDA").realize()
+    iqn_t = Tensor((rng.standard_normal((IDX_HD,)) * 0.1 + 1.0).astype(np.float32), device="CUDA").realize()
+    ikn_t = Tensor((rng.standard_normal((IDX_HD,)) * 0.1 + 1.0).astype(np.float32), device="CUDA").realize()
+    pos_r = np.arange(MAX_CTX_q, dtype=np.float64)
+    inv_r = np.exp(-2.0 * np.arange(ROPE_D // 2, dtype=np.float64) * (np.log(10000.0) / ROPE_D))
+    ang_r = np.outer(pos_r, inv_r)
+    rc_base = np.concatenate([np.cos(ang_r), np.cos(ang_r)], axis=-1).astype(np.float32)
+    rs_base = np.concatenate([np.sin(ang_r), np.sin(ang_r)], axis=-1).astype(np.float32)
+    rc_t = Tensor(np.stack([rc_base, np.roll(rc_base, 1, axis=0)], axis=0), device="CUDA").realize()
+    rs_t = Tensor(np.stack([rs_base, np.roll(rs_base, 1, axis=0)], axis=0), device="CUDA").realize()
+
+    SP_Q = 15  # sp % CR == 3, crosses BUDGET=16 at dep >= 1 and CR=4 block boundary!
+    qkvi_pf = (rng.standard_normal((2, SP_Q, TOT_QKVI)) * 0.2).astype(np.float32)
+    qkvi_tr = (rng.standard_normal((2, 8, TOT_QKVI)) * 0.2).astype(np.float32)
+    qkvi_post = (rng.standard_normal((2, 1, TOT_QKVI)) * 0.2).astype(np.float32)
+
+    for kv_fmt in ("fp16", "nvfp4"):
+      is_fp4 = (kv_fmt == "nvfp4")
+
+      def _alloc_qsa_state(b_n: int):
+        if is_fp4:
+          kk = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD // 2), dtype=dtypes.uint8, device="CUDA").realize()
+          kv = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD // 2), dtype=dtypes.uint8, device="CUDA").realize()
+          ks = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD // 16), dtype=dtypes.uint8, device="CUDA").realize()
+          vs = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD // 16), dtype=dtypes.uint8, device="CUDA").realize()
+        else:
+          kk = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD), dtype=dtypes.float16, device="CUDA").realize()
+          kv = Tensor.zeros((b_n, H_KV, MAX_CTX_q, HD), dtype=dtypes.float16, device="CUDA").realize()
+          ks = vs = None
+        ir = Tensor.zeros((b_n, RING_q, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+        ib = Tensor.zeros((b_n, MAX_BLKS_q, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+        return kk, kv, ks, vs, ir, ib
+
+      def _qsa_lin_step(kk, kv, ks, vs, ir, ib, inp_t, sp_v: int, n_tok: int, slot_v: int):
+        if n_tok == 1 and inp_t.shape[0] == 1:
+          pb_t = Tensor(np.array([sp_v, 1, slot_v], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+          use_sl, bm = True, False
+        else:
+          pb_t = Tensor(np.array([[sp_v, n_tok, slot_v, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+          use_sl, bm = False, True
+        if is_fp4:
+          q_o, g_o, iq_o, kk, kv, ir, ks, vs = cuda_qsa_prep_and_cache_update_fused_nvfp4(
+            inp_t, qn_t, kn_t, iqn_t, rc_t, rs_t, kk, kv, ir, ks, vs, pb_t,
+            H_Q, H_KV, HD, ROPE_D, IDX_H, IDX_HD, use_slot_id=use_sl, batch_meta=bm,
+          )
+        else:
+          q_o, g_o, iq_o, kk, kv, ir = cuda_qsa_prep_and_cache_update_fused(
+            inp_t, qn_t, kn_t, iqn_t, rc_t, rs_t, kk, kv, ir, pb_t,
+            H_Q, H_KV, HD, ROPE_D, IDX_H, IDX_HD, use_slot_id=use_sl, batch_meta=bm,
+          )
+        ib = cuda_qsa_update_idx_blocks(
+          ir, ib, ikn_t, rc_t, rs_t, pb_t, T=n_tok, compress_ratio=CR_q, idx_head_dim=IDX_HD,
+          rope_dim=ROPE_D, use_slot_id=use_sl, batch_meta=bm,
+        )
+        sb, sm = cuda_qsa_indexer_topk(iq_o, ib, pb_t, BUDGET_q, CR_q, IDX_H, IDX_HD, use_slot_id=use_sl, batch_meta=bm)
+        ao = cuda_qsa_flash_attn(
+          q_o, g_o, kk, kv, sb, sm, pb_t, H_Q, H_KV, HD, CR_q, BUDGET_q // CR_q,
+          use_slot_id=use_sl, batch_meta=bm, kv_k_scales=ks, kv_v_scales=vs,
+        )
+        Tensor.realize(ao, kk, kv, ir, ib)
+        return ao.numpy(), kk, kv, ks, vs, ir, ib
+
+      # Verify every (r, t) tree node against sequential single-token QSA along its exact ancestor path
+      for r in range(2):
+        for t in range(8):
+          l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _alloc_qsa_state(2)
+          _, l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _qsa_lin_step(
+            l_kk, l_kv, l_ks, l_vs, l_ir, l_ib, Tensor(qkvi_pf[r : r + 1], device="CUDA").realize(), 0, SP_Q, r,
+          )
+          ao_node = None
+          for d_i, nd in enumerate(paths_b2[r][t]):
+            ao_node, l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _qsa_lin_step(
+              l_kk, l_kv, l_ks, l_vs, l_ir, l_ib,
+              Tensor(qkvi_tr[r : r + 1, nd : nd + 1].copy(), device="CUDA").realize(),
+              SP_Q + d_i, 1, r,
+            )
+          if t == 0:
+            # Reuse prefix setup later for post-commit test by checking full B=2 tree in one shot
+            pass
+          # Store linear reference per (r, t)
+          if r == 0 and t == 0:
+            lin_node_refs = np.zeros((2, 8, H_Q * HD), dtype=np.float32)
+          lin_node_refs[r, t] = ao_node[0, 0]
+
+      t_kk, t_kv, t_ks, t_vs, t_ir, t_ib = _alloc_qsa_state(2)
+      for r in range(2):
+        _, t_kk, t_kv, t_ks, t_vs, t_ir, t_ib = _qsa_lin_step(
+          t_kk, t_kv, t_ks, t_vs, t_ir, t_ib, Tensor(qkvi_pf[r : r + 1], device="CUDA").realize(), 0, SP_Q, r,
+        )
+      t_ikv = Tensor.zeros((2, 8, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+      pos_tr = Tensor(np.array([[SP_Q, 8, 0, 0], [SP_Q, 8, 1, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      q_tr, g_tr, iq_tr, t_kk, t_kv, t_ikv, t_ks, t_vs = cuda_qsa_prep_and_cache_update_fused_tree(
+        Tensor(qkvi_tr, device="CUDA").realize(), qn_t, kn_t, iqn_t, rc_t, rs_t,
+        t_kk, t_kv, t_ikv, pos_tr, tmeta_b2_t, H_Q, H_KV, HD, ROPE_D, IDX_H, IDX_HD,
+        kv_k_scales=t_ks, kv_v_scales=t_vs,
+      )
+      sb_tr, sm_tr = cuda_qsa_indexer_topk_tree(
+        iq_tr, t_ib, t_ir, t_ikv, ikn_t, rc_t, rs_t, pos_tr, tmeta_b2_t, BUDGET_q, CR_q, IDX_H, IDX_HD, ROPE_D,
+      )
+      ao_tr = cuda_qsa_flash_attn_tree(
+        q_tr, g_tr, t_kk, t_kv, sb_tr, sm_tr, pos_tr, tmeta_b2_t, H_Q, H_KV, HD, CR_q, BUDGET_q // CR_q,
+        kv_k_scales=t_ks, kv_v_scales=t_vs,
+      )
+      Tensor.realize(ao_tr, t_kk, t_kv, t_ikv, *([t_ks, t_vs] if is_fp4 else []))
+      np.testing.assert_allclose(
+        ao_tr.numpy(), lin_node_refs, rtol=2e-4, atol=2e-4,
+        err_msg=f"QSA tree verify {kv_fmt} mismatch vs sequential path replay",
+      )
+
+      # Tree commit on both r=0 ([0,2,5]) and r=1 ([0,3,4,6,7]) -> post-commit single-token QSA must match sequential replay!
+      nk_tr = [len(w) for w in win_s1]
+      cmeta_tr = Tensor(np.array([
+        [SP_Q, nk_tr[0], 0, pack_s1[0]],
+        [SP_Q, nk_tr[1], 1, pack_s1[1]],
+      ], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      t_kk, t_kv, t_ks, t_vs = cuda_qsa_tree_commit_kv(t_kk, t_kv, cmeta_tr, kv_k_scales=t_ks, kv_v_scales=t_vs)
+      t_ir = cuda_qsa_tree_commit_idx_ring(t_ir, t_ikv, cmeta_tr)
+      t_ib = cuda_qsa_update_idx_blocks(
+        t_ir, t_ib, ikn_t, rc_t, rs_t, cmeta_tr, T=8, compress_ratio=CR_q, idx_head_dim=IDX_HD,
+        rope_dim=ROPE_D, batch_meta=True, B_eff=2,
+      )
+      Tensor.realize(t_kk, t_kv, t_ir, t_ib, *([t_ks, t_vs] if is_fp4 else []))
+
+      for r in range(2):
+        l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _alloc_qsa_state(2)
+        _, l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _qsa_lin_step(
+          l_kk, l_kv, l_ks, l_vs, l_ir, l_ib, Tensor(qkvi_pf[r : r + 1], device="CUDA").realize(), 0, SP_Q, r,
+        )
+        for d_i, nd in enumerate(win_s1[r]):
+          _, l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _qsa_lin_step(
+            l_kk, l_kv, l_ks, l_vs, l_ir, l_ib,
+            Tensor(qkvi_tr[r : r + 1, nd : nd + 1].copy(), device="CUDA").realize(),
+            SP_Q + d_i, 1, r,
+          )
+        ao_ref_post, l_kk, l_kv, l_ks, l_vs, l_ir, l_ib = _qsa_lin_step(
+          l_kk, l_kv, l_ks, l_vs, l_ir, l_ib, Tensor(qkvi_post[r : r + 1], device="CUDA").realize(),
+          SP_Q + nk_tr[r], 1, r,
+        )
+        ao_got_post, t_kk, t_kv, t_ks, t_vs, t_ir, t_ib = _qsa_lin_step(
+          t_kk, t_kv, t_ks, t_vs, t_ir, t_ib, Tensor(qkvi_post[r : r + 1], device="CUDA").realize(),
+          SP_Q + nk_tr[r], 1, r,
+        )
+        np.testing.assert_allclose(
+          ao_got_post, ao_ref_post, rtol=2e-4, atol=2e-4,
+          err_msg=f"QSA post-tree-commit {kv_fmt} slot {r} diverged from sequential replay",
+        )
+
+    # Taps tree commit compaction check (for both B=2 non-identity paths)
+    taps_src = _f32_to_bf16_u16((rng.standard_normal((2, 8, 5, 2048)) * 0.5).astype(np.float32))
+    taps_gpu = Tensor(taps_src.copy(), dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+    cmeta_taps = Tensor(np.array([[10, len(win_s1[0]), 0, pack_s1[0]], [20, len(win_s1[1]), 1, pack_s1[1]]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    taps_after = cuda_taps_tree_commit(taps_gpu, cmeta_taps).bitcast(dtypes.uint16).realize().numpy()
+    np.testing.assert_array_equal(taps_after[0, :len(win_s1[0])], taps_src[0, win_s1[0]])
+    np.testing.assert_array_equal(taps_after[1, :len(win_s1[1])], taps_src[1, win_s1[1]])
+
+    # 5. batch_tree_row_ids with branching parents and EOS resets (history + internal node)
+    eos_t = 999
+    mults_p = [23703573157769, 20109073645365, 8052911324071]
+    sizes_p = [251] * 16
+    offs_p = [i * 251 for i in range(16)]
+    toks_tr_p = [
+      [12, 34, 56, 78, 999, 91, 102, 113],  # node 4 resets via EOS!
+      [21, 43, 65, 87, 109, 121, 133, 145],
+    ]
+    hists_p = [[1, 2, 3, 4], [5, 999, 8]]
+    rids_tree = batch_tree_row_ids(toks_tr_p, pars_batch, hists_p, eos_t, mults_p, sizes_p, offs_p)
+    for r in range(2):
+      for t in range(8):
+        seq = [toks_tr_p[r][nd] for nd in paths_b2[r][t]]
+        rids_lin = batch_row_ids([seq], [hists_p[r]], eos_t, mults_p, sizes_p, offs_p)[0, -1]
+        np.testing.assert_array_equal(rids_tree[r, t], rids_lin, err_msg=f"PLE tree row_id mismatch r={r} t={t}")
+
+  def _run_4l_tree_suite(self, kv_format: str) -> None:
+    rng = np.random.default_rng(202612062)
+    cfg = Qwen4Config(
+      hidden_size=2048,
+      num_hidden_layers=4,
+      layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention"),
+      hc_count=4,
+      hc_lowrank=256,
+      num_attention_heads=16,
+      num_key_value_heads=2,
+      head_dim=256,
+      partial_rotary_factor=0.25,
+      indexer_budget=8,
+      indexer_compress_ratio=4,
+      indexer_head_dim=128,
+      indexer_kv_heads=1,
+      indexer_n_heads=4,
+      linear_conv_kernel_dim=4,
+      linear_key_head_dim=128,
+      linear_num_key_heads=16,
+      linear_num_value_heads=32,
+      linear_value_head_dim=128,
+      num_experts=256,
+      num_experts_per_tok=8,
+      moe_intermediate_size=512,
+      shared_expert_intermediate_size=512,
+      ple_layer_ids=(2,),
+      ple_conv_kernel_size=4,
+      ple_embed_dim=2048,
+      ngram_size=3,
+      vocab_size=1024,
+      eos_token_id=1023,
+      max_context=128,
+    )
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    ple_bin = SCRATCH / f"df2_4l_tree_ple_{kv_format}.bin"
+    df_dir = SCRATCH / f"synth_df2_4l_tree_{kv_format}"
+    if df_dir.exists():
+      shutil.rmtree(df_dir)
+
+    sizes = [251] * 16
+    offsets = [i * 251 for i in range(16)]
+    total_rows = sum(sizes)
+    p8_w, p8_s = quantize_mxfp8_np((rng.standard_normal((total_rows, 128)) * 0.1).astype(np.float32))
+    ple_raw = np.concatenate([p8_w, p8_s], axis=-1).tobytes()
+    ple_bin.write_bytes(ple_raw + b"\x00" * ((-len(ple_raw)) % 4096))
+    fd_ev = os.open(str(ple_bin), os.O_RDONLY)
+    try:
+      os.fsync(fd_ev)
+      os.posix_fadvise(fd_ev, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+      os.close(fd_ev)
+    self.assertEqual(count_resident_pages(ple_bin), 0)
+
+    ple_meta = {
+      "eos": cfg.eos_token_id,
+      "multipliers": [23703573157769, 20109073645365, 8052911324071],
+      "offsets": offsets,
+      "sizes": sizes,
+      "total_rows": total_rows,
+    }
+    ple_st_b1 = PLEStorage.from_flat_file(ple_bin, total_rows=total_rows, fmt="mxfp8", max_cache_bytes=65536, use_o_direct=True)
+    ple_st_df = PLEStorage.from_flat_file(ple_bin, total_rows=total_rows, fmt="mxfp8", max_cache_bytes=65536, use_o_direct=True)
+
+    embed_f32 = (rng.standard_normal((cfg.vocab_size, cfg.hidden_size)) * 0.1).astype(np.float32)
+    embed_u16 = (embed_f32.view(np.uint32) >> 16).astype(np.uint16)
+    lm_bf16 = tm._bf16_t(rng.standard_normal((cfg.vocab_size, cfg.hidden_size)) * 0.03)
+    w4_d, s4_d, s2_d = quantize_nvfp4_cuda(lm_bf16.cast(dtypes.float32))
+    w4_d, s4_d = w4_d.unsqueeze(0).contiguous(), s4_d.unsqueeze(0).contiguous()
+    Tensor.realize(w4_d, s4_d, s2_d)
+    draft_lm_nvfp4 = NVFP4ExpertStack(w=w4_d, s=s4_d, s2=s2_d)
+    lm_bf16x = pack_bf16_to_bf16x(lm_bf16, cfg.vocab_size, cfg.hidden_size)
+    final_hc = tm._hc_w(rng, cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank, has_inject=False)
+    sg = tm._nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size)
+    su = tm._nvfp4_stack_tiled(rng, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size)
+    sd = tm._nvfp4_stack_tiled(rng, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size)
+
+    def _mk_qsa():
+      return QSAWeights(
+        q_proj=tm._mxfp8_w(rng, 8192, 2048), k_proj=tm._mxfp8_w(rng, 512, 2048),
+        v_proj=tm._mxfp8_w(rng, 512, 2048), o_proj=tm._mxfp8_w(rng, 2048, 4096),
+        q_norm=Tensor((rng.standard_normal((256,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        k_norm=Tensor((rng.standard_normal((256,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        idx_qk_proj=tm._mxfp8_w(rng, 640, 2048),
+        idx_q_norm=Tensor((rng.standard_normal((128,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        idx_k_norm=Tensor((rng.standard_normal((128,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+      )
+
+    def _mk_moe():
+      return MoEWeights(
+        router_w=tm._bf16_t(rng.standard_normal((256, 2048)) * 0.05),
+        gate_exps=sg, up_exps=su, down_exps=sd,
+        sh_gate=tm._mxfp8_w(rng, 512, 2048), sh_up=tm._mxfp8_w(rng, 512, 2048),
+        sh_down=tm._mxfp8_w(rng, 2048, 512), sh_gate_inp=tm._bf16_t(rng.standard_normal((1, 2048)) * 0.05),
+      )
+
+    layers = []
+    for i, lt in enumerate(cfg.layer_types):
+      gdn_w = qsa_w = ple_w = None
+      if lt == "linear_attention":
+        gdn_w = GDNWeights(
+          in_proj_qkv=tm._mxfp8_w(rng, 8192, 2048), in_proj_z=tm._mxfp8_w(rng, 4096, 2048),
+          in_proj_b=tm._mxfp8_w(rng, 32, 2048), in_proj_a=tm._mxfp8_w(rng, 32, 2048),
+          out_proj=tm._mxfp8_w(rng, 2048, 4096),
+          conv1d=Tensor((rng.standard_normal((8192, 4)) * 0.1).astype(np.float32), device="CUDA").realize(),
+          neg_exp_a=Tensor((-np.exp(rng.uniform(-3.0, -0.5, (32,)))).astype(np.float32), device="CUDA").realize(),
+          dt_bias=Tensor(rng.uniform(-0.5, 0.5, (32,)).astype(np.float32), device="CUDA").realize(),
+          norm_w=Tensor((rng.standard_normal((128,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+        )
+      else:
+        qsa_w = _mk_qsa()
+      if (i + 1) in cfg.ple_layer_ids:
+        ple_w = PLEWeights(
+          key_proj=tm._bf16_t(rng.standard_normal((8192, 2048)) * 0.03),
+          value_proj=tm._bf16_t(rng.standard_normal((2048, 2048)) * 0.03),
+          norm_key=Tensor((rng.standard_normal((8192,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+          norm_query=Tensor((rng.standard_normal((8192,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+          norm_conv=Tensor((rng.standard_normal((8192,)) * 0.05 + 1.0).astype(np.float32), device="CUDA").realize(),
+          conv1d=Tensor((rng.standard_normal((8192, 4)) * 0.1).astype(np.float32), device="CUDA").realize(),
+        )
+      layers.append(DecoderLayerWeights(lt, tm._hc_w(rng, 4, 2048, 256, True), tm._hc_w(rng, 4, 2048, 256, True), _mk_moe(), gdn_w, qsa_w, ple_w))
+
+    _make_synth_dflash2_dir(
+      df_dir, rng, n_layers=2, hidden_size=2048, inter_size=6144,
+      vocab_size=cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=2048, is_causal=True,
+    )
+    m_b1 = Qwen4TinygradModel(
+      cfg=cfg, embed_tokens_bf16=embed_u16, layers=layers, final_hc=final_hc,
+      lm_head_bf16x=lm_bf16x, lm_head_bf16_fallback=None,
+      ple_storage=ple_st_b1, ple_meta=ple_meta, device="CUDA",
+      use_cuda_graph=True, prefill_chunk_size=8, kv_format=kv_format,
+    )
+    m_df = Qwen4TinygradModel(
+      cfg=cfg, embed_tokens_bf16=embed_u16, layers=layers, final_hc=final_hc,
+      lm_head_bf16x=lm_bf16x, lm_head_bf16_fallback=None,
+      ple_storage=ple_st_df, ple_meta=ple_meta, device="CUDA",
+      use_cuda_graph=True, prefill_chunk_size=8, kv_format=kv_format,
+      lm_head_draft_nvfp4=draft_lm_nvfp4, verify_moe_grouped=True, dflash2_t_v=8,
+    )
+    try:
+      m_df.attach_dflash2(df_dir, weight_fmt="mxfp8")
+      prompt1 = [11, 27, 45, 88, 123, 210, 305, 412, 501, 619]
+      gold1 = m_b1.generate_greedy(prompt1, max_new_tokens=24, stop_ids=set())["tokens"]
+
+      # 1. Eager tree_mode=True B=1 bit-exact vs B=1 baseline (only for fp16 to save time; graph runs both)
+      if kv_format == "fp16":
+        m_df.use_cuda_graph = False
+        res_eager = m_df.generate_dflash2(prompt1, max_new_tokens=20, stop_ids=set(), tree_mode=True)
+        self.assertEqual(res_eager["tokens"], gold1[:20], "Eager 4L tree_mode=True must match B=1")
+        m_df.use_cuda_graph = True
+
+      # 2. CUDA Graph tree_mode=True B=1 bit-exact vs B=1 baseline crossing indexer_budget=8
+      res_tr = m_df.generate_dflash2(prompt1, max_new_tokens=24, stop_ids=set(), tree_mode=True)
+      self.assertEqual(res_tr["tokens"], gold1, f"Graph 4L {kv_format} tree_mode=True must match B=1")
+      self.assertTrue(res_tr["tree_mode"])
+      self.assertTrue(m_df.dflash2._draft_tree_states[1][0].is_captured)
+      self.assertTrue(m_df._dflash2_tree_verify_runners[1][0].is_captured)
+      self.assertEqual(len(m_df._gdn_pending), 0)
+
+      # 3. Forced non-diagonal branching tree acceptance ([0,2,5], [0,3,6,7], [0]) + sync_state_slot_to_base handoff
+      def _mk_tree_meta_from_parents(pars: list[int]) -> np.ndarray:
+        tm_arr = np.zeros((8, 4), dtype=np.int32)
+        ps: list[list[int]] = []
+        for t in range(8):
+          p = int(pars[t])
+          path = [0] if t == 0 else [*ps[p], t]
+          ps.append(path)
+          msk = 0
+          pck = 0
+          for d, nd in enumerate(path):
+            msk |= (1 << nd)
+            pck |= ((nd & 7) << (3 * d))
+          tm_arr[t] = (p, len(path) - 1, msk, pck)
+        return tm_arr
+
+      orig_dt = m_df.dflash2.draft_trees
+      pars_forced = [-1, 0, 0, 0, 1, 2, 3, 6]
+      tmeta_forced = _mk_tree_meta_from_parents(pars_forced)
+      forced_paths = ([0, 2, 5], [0, 3, 6, 7], [0])
+      step_f = [0]
+
+      def _forced_draft_trees(slot_ids, pending_toks, anchors, **_kw):
+        toks_out, tm_out = orig_dt(slot_ids, pending_toks, anchors, **_kw)
+        si = step_f[0]
+        step_f[0] += 1
+        if si < len(forced_paths):
+          tm_out[0] = tmeta_forced
+          pos_rel = anchors[0] - len(prompt1)
+          path = forced_paths[si]
+          for nd in range(1, 8):
+            toks_out[0, nd] = (toks_out[0, nd] + 19) % (cfg.vocab_size - 4)
+          for d_i in range(1, len(path)):
+            g_idx = pos_rel + d_i
+            if g_idx < len(gold1):
+              toks_out[0, path[d_i]] = gold1[g_idx]
+          # Prevent earlier sibling collision on forced branch
+          for d_i in range(1, len(path)):
+            g_idx = pos_rel + d_i
+            if g_idx < len(gold1) and toks_out[0, 1] == gold1[g_idx] and path[d_i] != 1:
+              toks_out[0, 1] = (gold1[g_idx] + 37) % (cfg.vocab_size - 4)
+        return toks_out, tm_out
+
+      m_df.dflash2.draft_trees = _forced_draft_trees
+      try:
+        lg_pf_f = m_df.prefill_slot(0, prompt1, reset_slot=True, sync_dflash2=True).numpy()[0]
+        tok_f = int(np.argmax(lg_pf_f))
+        gen_f = [tok_f]
+        em_f0, acc_f0, _ = m_df.dflash2_decode_step(0, tok_f, tree_mode=True, sync_commit=False)
+        self.assertEqual(acc_f0, 2)
+        self.assertEqual(m_df._mtp_slots[0], 5, "Must track last accepted tree node index 5, not n_acc=2")
+        gen_f.extend(em_f0)
+        em_f1, acc_f1, _ = m_df.dflash2_decode_step(0, gen_f[-1], tree_mode=True, sync_commit=False)
+        self.assertEqual(acc_f1, 3)
+        self.assertEqual(m_df._mtp_slots[0], 7)
+        gen_f.extend(em_f1)
+        em_f2, acc_f2, _ = m_df.dflash2_decode_step(0, gen_f[-1], tree_mode=True, sync_commit=False)
+        self.assertEqual(acc_f2, 0)
+        self.assertEqual(m_df._mtp_slots[0], 0)
+        gen_f.extend(em_f2)
+        self.assertEqual(gen_f, gold1[:len(gen_f)], "Forced branching tree path acceptances must match B=1")
+        # Handoff via sync_state_slot_to_base -> standard B=1 decode_token_greedy
+        nxt_hand = m_df.decode_token_greedy(gen_f[-1])
+        self.assertEqual(nxt_hand, gold1[len(gen_f)], f"4L {kv_format} sync_state_slot_to_base after tree step must match B=1")
+      finally:
+        m_df.dflash2.draft_trees = orig_dt
+
+      # 4. Batched B=2, B=4, and B=3 padded to 4 tree_mode=True vs per-slot B=1 baseline + handoff
+      m_df.reset(batch_size=4)
+      prompts_4 = [
+        [11, 27, 45, 88, 123, 210, 305, 412, 501, 619],
+        [77, 99, 145, 256, 333, 444, 555],
+        [15, 31, 63, 127, 255, 511, 102, 204],
+        [9, 18, 27, 36, 45, 54, 63, 72, 81],
+      ]
+      b1_refs = [m_b1.generate_greedy(pr, max_new_tokens=20, stop_ids=set())["tokens"] for pr in prompts_4]
+      for act_slots in ([0, 1], [0, 1, 2, 3], [0, 2, 3]):
+        pends_a = []
+        for s_i in range(4):
+          if s_i in act_slots:
+            lg_a = m_df.prefill_slot(s_i, prompts_4[s_i], reset_slot=True, sync_dflash2=True).numpy()[0]
+            pends_a.append(int(np.argmax(lg_a)))
+          else:
+            pends_a.append(0)
+        em_hist = {s_i: [pends_a[s_i]] for s_i in act_slots}
+        cur_p = [pends_a[s_i] for s_i in act_slots]
+        pos_slot1_before = int(m_df.seq_positions[1])
+        for _ in range(3):
+          em_map, _, _ = m_df.dflash2_decode_batch_step(act_slots, cur_p, tree_mode=True, sync_commit=False)
+          for idx_s, s_i in enumerate(act_slots):
+            em_hist[s_i].extend(em_map[s_i])
+            cur_p[idx_s] = em_map[s_i][-1]
+        if 1 not in act_slots:
+          self.assertEqual(int(m_df.seq_positions[1]), pos_slot1_before)
+        for s_i in act_slots:
+          self.assertEqual(em_hist[s_i], b1_refs[s_i][:len(em_hist[s_i])], f"4L {kv_format} batch {act_slots} slot {s_i} tree mismatch")
+          m_df.sync_state_slot_to_base(s_i)
+          n_tok, _ = m_df.decode_slot_step(s_i, cur_p[act_slots.index(s_i)], return_logits=False)
+          self.assertEqual(n_tok, b1_refs[s_i][len(em_hist[s_i])], f"4L {kv_format} handoff slot {s_i} mismatch")
+
+      self.assertEqual(count_resident_pages(ple_bin), 0, "O_DIRECT PLE must leave 0 OS page-cache pages")
+    finally:
+      m_b1.close()
+      m_df.close()
+      ple_bin.unlink(missing_ok=True)
+      shutil.rmtree(df_dir, ignore_errors=True)
+
+  def test_10_4layer_dflash2_tree_lossless_parity(self):
+    self._run_4l_tree_suite("fp16")
+    self._run_4l_tree_suite("nvfp4")
+
+    # Lossless penalized stochastic tree verification (_verify_dflash2_tree_step exact 50/50 marginal under presence_penalty=2.0, top_k=2)
+    rng = np.random.default_rng(202612063)
+    vocab = 16
+    parents = np.array([-1, 0, 0, 1, 2, 3, 4, 5], dtype=np.int32)
+    # After presence_penalty=2.0 on seen={0}: logit(0)=12->10.0, logit(1)=10->10.0 (exact 50/50);
+    # alt=0 uses top_k_out=2 (triggers lazy full-vocab fallback), alt=1 uses top_k_out=3 (triggers certified top-K).
+    full_row0 = np.full((8, vocab), -30.0, dtype=np.float32)
+    full_row0[:, 0] = 12.0
+    full_row0[:, 1] = 10.0
+    seen = {0}
+    c0 = 0
+    for trial in range(4096):
+      alt = trial & 1
+      t_toks = np.array([9, alt, 1 - alt, 5, 6, 7, 8, 9], dtype=np.int32)
+      top_i = np.argsort(-full_row0, axis=-1)[:, : (3 if alt else 2)].astype(np.int32)
+      top_v = np.take_along_axis(full_row0, top_i, axis=-1)
+      emitted, n_acc, win_path, _ = _verify_dflash2_tree_step(
+        t_toks, parents, top_v, top_i, lambda l_arr=full_row0: l_arr,
+        temperature=1.0, top_p=1.0, top_k=2, min_p=0.0, rep_pen=1.0, pres_pen=2.0,
+        seen_tokens=seen, top_k_out=int(top_i.shape[1]), rng=rng,
+      )
+      self.assertIn(emitted[0], (0, 1))
+      self.assertEqual(len(win_path), n_acc + 1)
+      if emitted[0] == 0:
+        c0 += 1
+    rate0 = c0 / 4096.0
+    self.assertLess(abs(rate0 - 0.5), 0.025, f"Tree penalized stochastic root marginal shifted: {rate0:.4f}")
 
 
 if __name__ == "__main__":

@@ -352,6 +352,7 @@ class Qwen4ServerEngine:
     use_mtp: bool = True,
     use_dflash2: bool = False,
     dflash2_adaptive_tv: bool = True,
+    dflash2_tree: bool = False,
     ple_bin_path: Path | None = None,
     default_reasoning_effort: str = "high",
     default_max_tokens: int = 16384,
@@ -373,7 +374,8 @@ class Qwen4ServerEngine:
     self.max_batch = max(1, int(max_batch))
     self.allow_local_images = bool(allow_local_images)
     self.use_dflash2 = bool(use_dflash2 and model.dflash2 is not None)
-    self.dflash2_adaptive_tv = bool(dflash2_adaptive_tv and self.use_dflash2)
+    self.dflash2_tree = bool(dflash2_tree and self.use_dflash2 and model.dflash2 is not None and model.dflash2.block_size == 8)
+    self.dflash2_adaptive_tv = False if self.dflash2_tree else bool(dflash2_adaptive_tv and self.use_dflash2)
     self.use_mtp = False if self.use_dflash2 else bool(use_mtp and model.mtp is not None)
     self.ple_bin_path = ple_bin_path
     self.default_reasoning_effort = default_reasoning_effort
@@ -491,34 +493,58 @@ class Qwen4ServerEngine:
           self.model.mtp_decode_batch_step(sids)
         for s in sids:
           self.model.sync_state_slot_to_base(s)
-    # 2b. Warm DFlash2 graphs: B=1 (T_v=block_size, 6, 4) + Batched DFlash2 B_eff in {2, max_batch} (T_v in {4, 6, 8})
+    # 2b. Warm DFlash2 graphs: B=1 (T_v=block_size, 6, 4 or tree=True) + Batched DFlash2 B_eff in {2, max_batch}
     if self.use_dflash2 and self.model.dflash2 is not None:
-      tv_list = [self.model.dflash2.block_size]
-      if self.model.dflash2.block_size == 8 and (self.dflash2_adaptive_tv or self.max_batch >= 1):
-        if self.dflash2_adaptive_tv:
-          tv_list.append(6)
-        tv_list.append(4)
-      for tv in tv_list:
-        self.model.prefill_slot(0, dummy, reset_slot=True, sync_dflash2=True)
-        tok_df = 5
-        for _ in range(3):
-          emitted, _, _ = self.model.dflash2_decode_step(0, tok_df, cur_tv=tv, sync_commit=True)
-          tok_df = emitted[-1]
-        self.model.sync_state_slot_to_base(0)
-      if self.max_batch >= 2:
-        df2_bs = sorted({2, self.max_batch})
-        batch_tvs = [4, 6, 8] if (self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8) else [4]
-        for b_eff in df2_bs:
-          sids = list(range(b_eff))
-          for tv_b in batch_tvs:
-            for s in sids:
-              self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
-            toks_df = [5] * b_eff
-            for _ in range(3):
-              em_map, _, _ = self.model.dflash2_decode_batch_step(sids, toks_df, cur_tv=tv_b, sync_commit=True)
-              toks_df = [em_map[s][-1] for s in sids]
-            for s in sids:
-              self.model.sync_state_slot_to_base(s)
+      if self.dflash2_tree:
+        for use_tr, tv_w in ((True, 8), (False, 4)):
+          self.model.prefill_slot(0, dummy, reset_slot=True, sync_dflash2=True)
+          tok_df = 5
+          for _ in range(3):
+            emitted, _, _ = self.model.dflash2_decode_step(0, tok_df, cur_tv=tv_w, sync_commit=True, tree_mode=use_tr)
+            tok_df = emitted[-1]
+          self.model.sync_state_slot_to_base(0)
+        if self.max_batch >= 2:
+          df2_bs = sorted({2, self.max_batch})
+          for b_eff in df2_bs:
+            sids = list(range(b_eff))
+            for use_tr, tv_w in ((True, 8), (False, 4)):
+              for s in sids:
+                self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
+              toks_df = [5] * b_eff
+              for _ in range(3):
+                em_map, _, _ = self.model.dflash2_decode_batch_step(
+                  sids, toks_df, cur_tv=tv_w, sync_commit=True, tree_mode=use_tr,
+                )
+                toks_df = [em_map[s][-1] for s in sids]
+              for s in sids:
+                self.model.sync_state_slot_to_base(s)
+      else:
+        tv_list = [self.model.dflash2.block_size]
+        if self.model.dflash2.block_size == 8 and (self.dflash2_adaptive_tv or self.max_batch >= 1):
+          if self.dflash2_adaptive_tv:
+            tv_list.append(6)
+          tv_list.append(4)
+        for tv in tv_list:
+          self.model.prefill_slot(0, dummy, reset_slot=True, sync_dflash2=True)
+          tok_df = 5
+          for _ in range(3):
+            emitted, _, _ = self.model.dflash2_decode_step(0, tok_df, cur_tv=tv, sync_commit=True)
+            tok_df = emitted[-1]
+          self.model.sync_state_slot_to_base(0)
+        if self.max_batch >= 2:
+          df2_bs = sorted({2, self.max_batch})
+          batch_tvs = [4, 6, 8] if (self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8) else [4]
+          for b_eff in df2_bs:
+            sids = list(range(b_eff))
+            for tv_b in batch_tvs:
+              for s in sids:
+                self.model.prefill_slot(s, dummy, reset_slot=True, sync_dflash2=True)
+              toks_df = [5] * b_eff
+              for _ in range(3):
+                em_map, _, _ = self.model.dflash2_decode_batch_step(sids, toks_df, cur_tv=tv_b, sync_commit=True)
+                toks_df = [em_map[s][-1] for s in sids]
+              for s in sids:
+                self.model.sync_state_slot_to_base(s)
     # 3. Warm B=1 single-slot decode graph
     self.model.prefill_slot(0, dummy, reset_slot=True, sync_mtp=False, sync_dflash2=False)
     tok_cur = 5
@@ -583,13 +609,28 @@ class Qwen4ServerEngine:
       f"{b}x{tv}": bool(entry[0].is_captured)
       for (b, tv), entry in _safe_items(self.model._dflash2_verify_runners)
     }
+    df2_draft_tree_map = (
+      {str(s): bool(st[0].is_captured) for s, st in _safe_items(df._draft_tree_states)}
+      if df is not None else {}
+    )
+    df2_verify_tree_map = {
+      f"{b}x8": bool(entry[0].is_captured)
+      for b, entry in _safe_items(getattr(self.model, "_dflash2_tree_verify_runners", {}))
+    }
+    df2_tree_commit_map = {
+      str(b): bool(entry[0].is_captured)
+      for (b, _tp), entry in _safe_items(getattr(self.model, "_tree_commit_graphs", {}))
+    }
     df2_map = {
       "draft": df2_draft_map,
+      "draft_tree": df2_draft_tree_map,
       "draft_short": df2_draft_short_map,
       "ingest": bool(df is not None and df._ingest_blk_graph.is_captured),
       "ingest_batch": df2_ingest_batch_map,
       "commit": df2_commit_map,
+      "tree_commit": df2_tree_commit_map,
       "verify": df2_verify_map,
+      "verify_tree": df2_verify_tree_map,
     }
     prefill_r = self.model._prefill_runner
     decode_r = self.model._decode_runner
@@ -658,6 +699,7 @@ class Qwen4ServerEngine:
         self.model.dflash2.block_size if (self.use_dflash2 and self.model.dflash2 is not None) else 0
       ),
       "dflash2_adaptive_tv": self.dflash2_adaptive_tv if self.use_dflash2 else False,
+      "dflash2_tree": self.dflash2_tree,
       "draft_lm_head": self.draft_lm_head_mode if (self.use_mtp or self.use_dflash2) else "disabled",
       "active_requests": active,
       "queued_requests": queued,
@@ -1202,9 +1244,13 @@ class Qwen4ServerEngine:
           s = df2_slots[0]
           req = self._active[s]
           seq_pos = int(self.model.seq_positions[s])
-          if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
-            req.dflash2_tv = 4
-          cur_tv = req.dflash2_tv
+          use_tree_step = bool(self.dflash2_tree and (seq_pos + 8 <= self.model.cfg.max_context))
+          if use_tree_step:
+            cur_tv = 8
+          else:
+            if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
+              req.dflash2_tv = 4
+            cur_tv = req.dflash2_tv
           param_dict = {
             "temperature": self._active_temperature(req),
             "top_p": req.top_p,
@@ -1217,7 +1263,7 @@ class Qwen4ServerEngine:
           }
           try:
             emitted, n_acc, _timing = self.model.dflash2_decode_step(
-              s, req.last_tok, cur_tv=cur_tv, params=param_dict, sync_commit=False,
+              s, req.last_tok, cur_tv=cur_tv, params=param_dict, sync_commit=False, tree_mode=use_tree_step,
             )
           except Exception as e:
             self._active.pop(s, None)
@@ -1238,7 +1284,7 @@ class Qwen4ServerEngine:
               req.dflash2_tv6_steps += 1
             else:
               req.dflash2_tv8_steps += 1
-            if self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
+            if self.dflash2_adaptive_tv and (not use_tree_step) and self.model.dflash2.block_size == 8:
               req.dflash2_ema_acc = 0.65 * req.dflash2_ema_acc + 0.35 * float(n_acc)
               if req.dflash2_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 2.4:
                 req.dflash2_tv = 6
@@ -1287,15 +1333,23 @@ class Qwen4ServerEngine:
               "rng": req.rng,
             }
           b_key = 2 if len(df2_slots) == 2 else self.max_batch
-          cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 4
-          if cur_tv_b > 4:
-            for s in df2_slots:
-              if int(self.model.seq_positions[s]) + cur_tv_b > self.model.cfg.max_context:
-                cur_tv_b = 4
-                break
+          use_tree_b = bool(
+            self.dflash2_tree
+            and all(int(self.model.seq_positions[s]) + 8 <= self.model.cfg.max_context for s in df2_slots)
+          )
+          if use_tree_b:
+            cur_tv_b = 8
+          else:
+            cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 4
+            if cur_tv_b > 4:
+              for s in df2_slots:
+                if int(self.model.seq_positions[s]) + cur_tv_b > self.model.cfg.max_context:
+                  cur_tv_b = 4
+                  break
           try:
             emitted_by_slot, acc_by_slot, _timing = self.model.dflash2_decode_batch_step(
-              df2_slots, pending_toks, cur_tv=cur_tv_b, params_by_slot=params_by_slot, sync_commit=False,
+              df2_slots, pending_toks, cur_tv=cur_tv_b, params_by_slot=params_by_slot,
+              sync_commit=False, tree_mode=use_tree_b,
             )
           except Exception as e:
             for s in df2_slots:
@@ -1310,7 +1364,7 @@ class Qwen4ServerEngine:
           else:
             b_tag = f"batch_dflash2_b{len(df2_slots)}"
             batch_mean_acc = sum(acc_by_slot[s] for s in df2_slots) / float(len(df2_slots))
-            if self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
+            if (not use_tree_b) and self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
               ema = 0.75 * self._df2_batch_ema_acc.get(b_key, 1.5) + 0.25 * batch_mean_acc
               self._df2_batch_ema_acc[b_key] = ema
               hi_promo = 3.10 if b_key <= 2 else 3.35
@@ -2143,6 +2197,7 @@ def main() -> None:
   ap.add_argument("--dflash2", type=Path, default=None, help="Path to standalone DFlash2 drafter directory (supersedes --mtp)")
   ap.add_argument("--dflash2-fmt", choices=["mxfp8", "bf16"], default="mxfp8")
   ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
+  ap.add_argument("--dflash2-tree", action="store_true", default=False, help="Enable lossless T_v=8 probability-guided tree verification for DFlash2")
   ap.add_argument("--draft-lm-head", choices=["nvfp4", "bf16x"], default="nvfp4")
   ap.add_argument("--kv-format", choices=["fp16", "nvfp4"], default="fp16")
   ap.add_argument("--no-device-accept", action="store_true", default=False)
@@ -2208,6 +2263,7 @@ def main() -> None:
     use_mtp=enable_mtp,
     use_dflash2=use_dflash2,
     dflash2_adaptive_tv=(not args.no_adaptive_tv),
+    dflash2_tree=args.dflash2_tree,
     ple_bin_path=ple_bin_path,
     default_reasoning_effort=args.default_reasoning_effort,
     default_max_tokens=args.default_max_tokens,
@@ -2266,7 +2322,7 @@ def main() -> None:
     f"(model={args.model_alias}, max_context={args.max_context}, max_batch={args.max_batch}, "
     f"prefill_chunk={model.prefill_chunk_size}, "
     f"mtp={engine.use_mtp}, mtp_k={args.mtp_k if engine.use_mtp else 0}, "
-    f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, "
+    f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, tree={engine.dflash2_tree}, "
     f"draft_lm_head={args.draft_lm_head}, "
     f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens}, "
     f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature})",

@@ -449,6 +449,44 @@ class DFlash2Qwen4Drafter:
         raise
     return st
 
+  def get_ingest_batch_meta_buf(self, S: int, t_cap: int) -> Tensor:
+    st = self._ensure_ingest_batch_state(S, t_cap)
+    return st[2]
+
+  def record_ring_update(self, slot_ids: list[int], anchors: list[int], n_valids: list[int]) -> None:
+    for sid_raw, a_raw, nv_raw in zip(slot_ids, anchors, n_valids):
+      pos0 = int(a_raw)
+      nv = int(nv_raw)
+      if pos0 < 0 or nv <= 0:
+        continue
+      sid = int(sid_raw)
+      if pos0 == 0 or pos0 > self.ring_end[sid] or self.ring_end[sid] == 0:
+        self.ring_from[sid] = pos0
+      self.ring_end[sid] = pos0 + nv
+
+  def run_ingest_taps_batch_dev(self, S: int, t_cap: int, taps_bf16: Tensor) -> None:
+    """Enqueue GPU-to-GPU tap copy + captured ingest graph reading GPU-populated meta_buf."""
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    S_i = int(S)
+    tc_i = int(t_cap)
+    assert 1 <= S_i <= self.max_batch and 1 <= tc_i <= self.block_size
+    assert int(taps_bf16.shape[0]) == S_i and int(taps_bf16.shape[1]) == tc_i
+    igraph, _taps_in_buf, _meta_buf, _h_meta, _p_meta = self._ensure_ingest_batch_state(S_i, tc_i)
+    dev = Device[self.device]
+    stream = dev.streams[0]
+    nbytes = S_i * tc_i * self.num_taps * self.hidden_size * 2
+    src_base = taps_bf16.uop.buffer._buf
+    src_ptr = int(src_base.value) if hasattr(src_base, "value") else int(src_base)
+    dst_ptr = self._ingest_dev_ptrs[(S_i, tc_i)][0]
+    check(cuda.cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, nbytes, stream))
+    igraph.run()
+
+  def get_draft_device_buffers(self, S: int, draft_depth: int | None = None) -> tuple[Tensor, Tensor, Tensor]:
+    st = self._ensure_draft_state(int(S), draft_depth=draft_depth)
+    return st[6], st[8], st[9]
+
   def ingest_taps_batch(
     self,
     slot_ids: list[int],
@@ -480,13 +518,11 @@ class DFlash2Qwen4Drafter:
         h_meta[r, 3] = 0
         continue
       assert nv <= t_cap, f"ingest_taps_batch n_valid={nv} > t_cap={t_cap}"
-      if pos0 == 0 or pos0 > self.ring_end[sid] or self.ring_end[sid] == 0:
-        self.ring_from[sid] = pos0
       h_meta[r, 0] = sid
       h_meta[r, 1] = pos0
       h_meta[r, 2] = nv
       h_meta[r, 3] = 0
-      self.ring_end[sid] = pos0 + nv
+    self.record_ring_update(slot_ids, anchors, n_valids)
 
     dev = Device[self.device]
     stream = dev.streams[0]

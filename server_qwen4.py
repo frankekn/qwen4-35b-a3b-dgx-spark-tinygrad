@@ -335,6 +335,8 @@ class Qwen4ServerEngine:
     max_checkpoints: int = 16,
     max_checkpoint_gb: float = 4.0,
     min_prefix_cache_tokens: int = 64,
+    prefix_ssd_dir: Path | None = None,
+    prefix_ssd_gb: float = 0.0,
   ):
     self.model = model
     self.tok = tok
@@ -351,9 +353,15 @@ class Qwen4ServerEngine:
     self.default_top_k = int(default_top_k)
     self.draft_lm_head_mode = draft_lm_head_mode
     self.min_prefix_cache_tokens = max(1, int(min_prefix_cache_tokens))
+    ssd_gb_eff = (
+      16.0 if (prefix_ssd_dir is not None and float(prefix_ssd_gb) <= 0.0)
+      else max(0.0, float(prefix_ssd_gb))
+    )
     self.prefix_cache = PrefixCheckpointCache(
       max_checkpoints=int(max_checkpoints),
       max_bytes=int(max(0.0, float(max_checkpoint_gb)) * (1024**3)),
+      ssd_dir=prefix_ssd_dir,
+      ssd_max_bytes=int(ssd_gb_eff * (1024**3)),
     )
     self._think_close_id = _control_token_id(tok, THINK_C)
 
@@ -426,6 +434,7 @@ class Qwen4ServerEngine:
       self._cond.notify_all()
     if self._worker_started:
       self._worker.join(timeout=30.0)
+    self.prefix_cache.close()
 
   def warmup(self) -> None:
     """Capture prefill, MTP/DFlash2, B=1 decode, and B=2/max_batch compact decode CUDA Graphs."""
@@ -596,6 +605,8 @@ class Qwen4ServerEngine:
       "model": self.model_alias,
       "max_context": self.model.cfg.max_context,
       "max_batch": self.max_batch,
+      "kv_format": self.model.kv_format,
+      "device_accept": self.model.use_device_accept,
       "mtp": self.use_mtp,
       "mtp_k": self.model.mtp_k if self.use_mtp else 0,
       "dflash2": self.use_dflash2,
@@ -1965,6 +1976,8 @@ def main() -> None:
   ap.add_argument("--dflash2-fmt", choices=["mxfp8", "bf16"], default="mxfp8")
   ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
   ap.add_argument("--draft-lm-head", choices=["nvfp4", "bf16x"], default="nvfp4")
+  ap.add_argument("--kv-format", choices=["fp16", "nvfp4"], default="fp16")
+  ap.add_argument("--no-device-accept", action="store_true", default=False)
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
   ap.add_argument("--default-max-tokens", type=int, default=16384)
@@ -1974,6 +1987,8 @@ def main() -> None:
   ap.add_argument("--max-checkpoints", type=int, default=16)
   ap.add_argument("--max-checkpoint-gb", type=float, default=4.0)
   ap.add_argument("--min-prefix-cache-tokens", type=int, default=64)
+  ap.add_argument("--prefix-ssd-dir", type=Path, default=None)
+  ap.add_argument("--prefix-ssd-gb", type=float, default=0.0)
   ap.add_argument("--warmup", dest="warmup", action="store_true", default=True)
   ap.add_argument("--no-warmup", dest="warmup", action="store_false")
   args = ap.parse_args()
@@ -1994,6 +2009,8 @@ def main() -> None:
     batch_size=args.max_batch,
     dflash2_dir=args.dflash2,
     dflash2_weight_fmt=args.dflash2_fmt,
+    kv_format=args.kv_format,
+    use_device_accept=(not args.no_device_accept),
   )
   ple_bin_path: Path | None = None
   if model.ple_meta is not None and "bin_file" in model.ple_meta:
@@ -2017,6 +2034,8 @@ def main() -> None:
     max_checkpoints=args.max_checkpoints,
     max_checkpoint_gb=args.max_checkpoint_gb,
     min_prefix_cache_tokens=args.min_prefix_cache_tokens,
+    prefix_ssd_dir=args.prefix_ssd_dir,
+    prefix_ssd_gb=args.prefix_ssd_gb,
   )
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:

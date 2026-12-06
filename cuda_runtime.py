@@ -1461,6 +1461,8 @@ class Qwen4DFlash2VerifyGraphRunner:
     self._h_vtopv = None
     self._h_vtopi = None
     self._h_vlogits = None
+    self._h_acc_params = None
+    self._h_acc_packed = None
     self._p_cand = None
     self._p_vmeta = None
     self._p_gpmeta = None
@@ -1468,6 +1470,11 @@ class Qwen4DFlash2VerifyGraphRunner:
     self._p_vtopv = None
     self._p_vtopi = None
     self._p_vlogits = None
+    self._p_acc_params = None
+    self._p_acc_packed = None
+    self.accept_params_buf = None
+    self.accept_packed_buf = None
+    self._ev_accept_done = None
     self.gexec_verify_pre = None
     self.gexec_verify_post = None
     self._captured_jits: list[object] = []
@@ -1552,7 +1559,27 @@ class Qwen4DFlash2VerifyGraphRunner:
     check(cuda.cuMemcpyHtoDAsync_v2(self._d_vmeta, self._hv_ptr, self._hv_nb, self.stream))
     check(cuda.cuMemcpyHtoDAsync_v2(self._d_gpmeta, self._hg_ptr, self._hg_nb, self.stream))
 
-  def step(
+  def ensure_accept_buffers(self) -> tuple[Tensor, Tensor]:
+    if self.accept_params_buf is None:
+      from tinygrad.runtime.autogen import cuda
+      from tinygrad.runtime.ops_cuda import check
+
+      self.accept_params_buf = Tensor.zeros((self.batch_size, 9), dtype=dtypes.int32, device=self.device).realize()
+      self.accept_packed_buf = Tensor.zeros((self.batch_size, self.t_v + 1), dtype=dtypes.int32, device=self.device).realize()
+      self._h_acc_params, self._p_acc_params = _alloc_pinned_np(self.dev, (self.batch_size, 9), np.int32)
+      self._h_acc_packed, self._p_acc_packed = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v + 1), np.int32)
+      self._d_acc_params = self.accept_params_buf.uop.buffer._buf
+      self._d_acc_packed = self.accept_packed_buf.uop.buffer._buf
+      self._hap_ptr, self._hap_nb = self._h_acc_params.ctypes.data, self._h_acc_params.nbytes
+      self._hpak_ptr, self._hpak_nb = self._h_acc_packed.ctypes.data, self._h_acc_packed.nbytes
+      ev = cuda.CUevent()
+      check(cuda.cuCtxSetCurrent(self.dev.context))
+      check(cuda.cuEventCreate(ctypes.byref(ev), getattr(cuda, "CU_EVENT_DISABLE_TIMING", 2)))
+      self._ev_accept_done = ev
+    assert self.accept_packed_buf is not None
+    return self.accept_params_buf, self.accept_packed_buf
+
+  def _launch_verify_graphs(
     self,
     verify_pre_jit,
     verify_post_jit,
@@ -1563,10 +1590,8 @@ class Qwen4DFlash2VerifyGraphRunner:
     ple_lookup_fn,
     gdn_prev_meta: np.ndarray | None = None,
     ple_lookup_into_fn=None,
-    copy_outputs: bool = True,
     meta_preloaded: bool = False,
-    on_vpost_launched=None,
-  ) -> tuple[np.ndarray, np.ndarray, Tensor, dict[str, float]]:
+  ) -> tuple[float, float]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
@@ -1641,6 +1666,31 @@ class Qwen4DFlash2VerifyGraphRunner:
         check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
     else:
       check(cuda.cuGraphLaunch(self.gexec_verify_post, self.stream))
+    return t0, t1
+
+  def step(
+    self,
+    verify_pre_jit,
+    verify_post_jit,
+    slot_ids: list[int],
+    cand_toks_arr: np.ndarray,
+    seq_positions: list[int],
+    prev_slots: list[int],
+    ple_lookup_fn,
+    gdn_prev_meta: np.ndarray | None = None,
+    ple_lookup_into_fn=None,
+    copy_outputs: bool = True,
+    meta_preloaded: bool = False,
+    on_vpost_launched=None,
+  ) -> tuple[np.ndarray, np.ndarray, Tensor, dict[str, float]]:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    B = self.batch_size
+    t0, t1 = self._launch_verify_graphs(
+      verify_pre_jit, verify_post_jit, slot_ids, cand_toks_arr, seq_positions, prev_slots, ple_lookup_fn,
+      gdn_prev_meta=gdn_prev_meta, ple_lookup_into_fn=ple_lookup_into_fn, meta_preloaded=meta_preloaded,
+    )
 
     check(cuda.cuMemcpyDtoHAsync_v2(self._htv_ptr, self._d_vtopv, self._htv_nb, self.stream))
     check(cuda.cuMemcpyDtoHAsync_v2(self._hti_ptr, self._d_vtopi, self._hti_nb, self.stream))
@@ -1657,6 +1707,49 @@ class Qwen4DFlash2VerifyGraphRunner:
       topv = self._h_vtopv.reshape(B, self.t_v, self.top_k_out)
       topi = self._h_vtopi.reshape(B, self.t_v, self.top_k_out)
     return topv, topi, self.v_taps_bf16_buf, {
+      "ple_overlap_s": t1 - t0,
+      "verify_post_s": t2 - t1,
+      "verify_s": t2 - t0,
+    }
+
+  def step_device_accept(
+    self,
+    verify_pre_jit,
+    verify_post_jit,
+    accept_graph,
+    slot_ids: list[int],
+    cand_toks_arr: np.ndarray,
+    seq_positions: list[int],
+    prev_slots: list[int],
+    accept_params_np: np.ndarray,
+    ple_lookup_fn,
+    run_ingest_dev_fn,
+    gdn_prev_meta: np.ndarray | None = None,
+    ple_lookup_into_fn=None,
+    meta_preloaded: bool = False,
+    on_vpost_launched=None,
+  ) -> tuple[np.ndarray, Tensor, dict[str, float]]:
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    self.ensure_accept_buffers()
+    t0, t1 = self._launch_verify_graphs(
+      verify_pre_jit, verify_post_jit, slot_ids, cand_toks_arr, seq_positions, prev_slots, ple_lookup_fn,
+      gdn_prev_meta=gdn_prev_meta, ple_lookup_into_fn=ple_lookup_into_fn, meta_preloaded=meta_preloaded,
+    )
+    assert self._h_acc_params is not None and self._h_acc_packed is not None and self._ev_accept_done is not None
+    self._h_acc_params[:] = accept_params_np
+    check(cuda.cuMemcpyHtoDAsync_v2(self._d_acc_params, self._hap_ptr, self._hap_nb, self.stream))
+    accept_graph.run()
+    check(cuda.cuMemcpyDtoHAsync_v2(self._hpak_ptr, self._d_acc_packed, self._hpak_nb, self.stream))
+    check(cuda.cuEventRecord(self._ev_accept_done, self.stream))
+    run_ingest_dev_fn()
+    cuda.cuStreamQuery(self.stream)
+    if on_vpost_launched is not None:
+      on_vpost_launched()
+    check(cuda.cuEventSynchronize(self._ev_accept_done))
+    t2 = time.perf_counter()
+    return self._h_acc_packed, self.v_taps_bf16_buf, {
       "ple_overlap_s": t1 - t0,
       "verify_post_s": t2 - t1,
       "verify_s": t2 - t0,
@@ -1691,6 +1784,14 @@ class Qwen4DFlash2VerifyGraphRunner:
         setattr(self, attr, None)
     if hasattr(self, "_captured_jits"):
       self._captured_jits.clear()
+    if getattr(self, "_ev_accept_done", None) is not None:
+      try:
+        if dev is not None:
+          cuda.cuCtxSetCurrent(dev.context)
+        cuda.cuEventDestroy_v2(self._ev_accept_done)
+      except Exception:
+        pass
+      self._ev_accept_done = None
     self._h_cand = None
     self._h_vmeta = None
     self._h_gpmeta = None
@@ -1698,7 +1799,12 @@ class Qwen4DFlash2VerifyGraphRunner:
     self._h_vtopv = None
     self._h_vtopi = None
     self._h_vlogits = None
-    for p_attr in ("_p_cand", "_p_vmeta", "_p_gpmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits"):
+    self._h_acc_params = None
+    self._h_acc_packed = None
+    for p_attr in (
+      "_p_cand", "_p_vmeta", "_p_gpmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits",
+      "_p_acc_params", "_p_acc_packed",
+    ):
       _free_pinned_ptr(dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
 

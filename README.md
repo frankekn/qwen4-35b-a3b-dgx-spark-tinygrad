@@ -6,7 +6,7 @@ English | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [�
 
 [![Single-Spark Qwen4 benchmark: 60.17 tok/s single-stream decode, 131.05 tok/s across four streams, 5.20 s cold first-token latency for a ~9K prompt. SGLang community reference shown with its own weights and KV format.](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
-Native `sm_121a` inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a single NVIDIA DGX Spark (GB10, 128 GiB unified LPDDR5X, 273 GB/s theoretical peak), built directly on stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ runtime), NumPy, and the Python 3.12 standard library. Zero PyTorch, zero `transformers`, zero `tiktoken`, zero `safetensors`, zero vLLM, and zero SGLang — with **141/141** audited core `sm_121a` CUDA/PTX kernels plus NVFP4 KV & Device-Accept kernels at **`0B/0B` PTXAS register spills** and up to **89.2% of GB10 theoretical DRAM bandwidth (`243.6 / 273 GB/s`)** inside captured CUDA Graphs.
+Native `sm_121a` inference engine for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) on a single NVIDIA DGX Spark (GB10, 128 GiB unified LPDDR5X, 273 GB/s theoretical peak), built directly on stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ runtime), NumPy, and the Python 3.12 standard library. Zero PyTorch, zero `transformers`, zero `tiktoken`, zero `safetensors`, zero vLLM, and zero SGLang — with **208/208** audited `sm_121a` CUDA/PTX kernels at **`0B/0B` PTXAS register spills**, **41/41** core unit tests passing (`compute-sanitizer` 0 errors / 0 hazards), and up to **89.2% of GB10 theoretical DRAM bandwidth (`243.6 / 273 GB/s`)** inside captured CUDA Graphs.
 
 ## Headline Benchmarks (Full 40-Layer Model on Single GB10)
 
@@ -18,8 +18,9 @@ All measurements run on a single NVIDIA DGX Spark (`sm_121a`, practical DRAM cei
 | **Built-in 1L Hybrid MTP (`K=2`)** | 32K / 256K | **68–96 tok/s** | 5-prompt CLI avg **`83.8 tok/s`**; `256K` `PY_code`: **`95.6 tok/s`** (`acc=1.75/2`) |
 | **Batched MTP (`K=2`) HTTP Server** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`, `B=2`: **`134.3 tok/s`**, `B=4`: **`144.6 tok/s`** (`avg_acc=1.28`) |
 | **Pure-TinyGrad DFlash2 (`B=1`, `adaptive T_v`)** | 4K / 32K | **up to 187.3 tok/s** | 4K CLI: `PY_code` **`187.3 tok/s`** (`AL=6.33`), `EN_math` `110.1`, `ZHTW_dgx` `67.9`; 0-ULP `B=1 == T_v=4 == T_v=8` |
-| **Batched DFlash2 HTTP Server (`--dflash2`)** | 32K at `B=4` (`fp16` / opt-in `nvfp4`) | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**; `B=2` (`T_v=4`): **`187.3`** (0-ULP vs `B=1`); `B=4` v6 `device_accept`: **`46.46 ms/step`** (`-1.66 ms/step` vs host, `217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4` with `3.56x` KV savings) |
-| **Prefill (`chunk=1024`, W8A8 + W4A16 BF16-TC)** | 32K / 64K | **3,290.7 / 3,117.7 tok/s** (`1K / 9K`) | `v0.4.0` (`+14.8%` `1K` / `+25.9%` `9K` vs `v0.3.0`, `1.88x` `9K` vs `v0.1.0`): `real_1k` **`311.18 ms`** (`3,290.7 tok/s`), `syn_1k` **`299.01 ms`** (`3,424.6 tok/s`), `real_9k` **`2,934.82 ms`** (`3,117.7 tok/s`; sparse `sp=2048` chunk `422.5 -> 328.1 ms`, `+28.8%`); bit-identical across `chunk=256/1024` & run-to-run `0.0` diff |
+| **Batched DFlash2 HTTP Server (`--dflash2`, `--dflash2-tree`)** | 32K at `B=4` (`fp16` / opt-in `nvfp4`) | **180.3 / 217.4 / 223.9 tok/s** | `v0.5.0` Hybrid Tree+Block (`DFLASH2_TREE=1`): `B=1` greedy `79.04–141.01`, `T=0.9` `90.10` prose / `89.24` code; `B=4` `214.07` greedy / `215.78` `T=0.9` (`tree4`/`tree8`); linear `v6 device_accept` `217.40` (`fp16`) / `223.85` (`nvfp4`, `3.56x` KV savings) |
+| **Prefill (`chunk=1024`, `S=8` Striped MoE BF16-TC)** | 32K / 64K | **3,398.6 / 3,199.1 tok/s** (`1K / 9K`) | `v0.5.1` `S=8` column-striped MoE (`v0.4.0` QSA TQ4 + `t128`/`O128` base): `real_1k` **`301.30 ms`** (`3,398.6 tok/s`), `syn_1k` **`286.97 ms`** (`3,568.3 tok/s`), `real_9k` **`2,860.22 ms`** (`3,199.1 tok/s`, wall `2,861.56 ms`), `syn_9k` **`2,719.82 ms`** (`3,364.2 tok/s`), bit-exact `cos=1.0, max_abs=0.0` |
+| **Shared-Prefix Split Checkpointing (`align=64`)** | HTTP E2E (`max_checkpoints=48`) | **344.18 ms TTFT (`3.45x`)** | `v0.5.1` (`3,072 + 768` tok, DFlash2 tree, `PLE mincore=0`): warm split-hit **`344.18 ms`** vs `1,186.65 ms` cold (`-842.47 ms`, `10.39 ms` capture / `7.74 ms` restore, `32/32` exact parity) |
 | **Native Vision (`Qwen4VisionModel`, 27L ViT)** | `--vision` (`851.8 MiB` BF16) | **88.4–101.7 tok/s** decode | 3D interleaved MRoPE (`ROPE_SLOT_STRIDE`), zero-dep JPEG/PNG/WebP/BMP/PPM, concurrent image+text slots, `6/6` E2E & `9/9` unit PASS (`PLE mincore=0`) |
 | **Multi-Way `B=1..8 x 256K` Decode** | 256K/slot (2M total) | **51.3 -> 192.1 tok/s** | `B=1: 51.3`, `B=2: 87.9`, `B=4: 131.8`, `B=8: 192.1 tok/s` (`16.24 GiB` MemAvail) |
 | **Full `256K` & Native `1M` Context** | 262K / 1,048,576 | **1,951.5 / 2,831.5 tok/s** prefill | `256K` (`45.1 tok/s` decode) and `1M` (`369.96s`, `1.73x`; `pos=1M` `42.99` pure / `79.07 tok/s` DFlash2 Tree, `1%..97%` hard multi-needle NIAH PASS) |
@@ -106,6 +107,11 @@ python pack_qwen4.py --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/qwen4-35b-a
 
 # Optional: append the 851.8 MiB BF16 Vision tower (`visual.safetensors`, 333 tensors) via HTTP Range
 python pack_qwen4.py --pack-vision --out-dir "$QWEN4_MODEL_DIR"
+
+# Also supports `--repo <hf_owner/model>` (`--revision <rev>`) for custom BF16 forks or
+# pre-quantized ModelOpt `NVFP4` + `F8_E4M3` PLE checkpoints (stacks experts zero-loss without re-quantizing):
+# python pack_qwen4.py --repo <owner/model> --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/raw
+# python pack_qwen4.py --repo <owner/model> --pack-vision --out-dir "$QWEN4_MODEL_DIR"
 ```
 
 Quantization floor verified in `pack_report.json`: NVFP4 routed experts (`123/123`) `min cos = 0.995468`, MXFP8 dense (`328/328`) `min cos = 0.999611`, MXFP8 PLE `min cos = 0.999645`.
@@ -167,17 +173,20 @@ python run_qwen4.py --model-dir "$QWEN4_MODEL_DIR" --max-context 262144 --ple-ca
 `server_qwen4.py` exposes `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE + non-streaming + OpenAI `image_url` vision inputs + `reasoning_content` + `tool_calls` + per-request `"thinking_temperature"`), and `POST /v1/completions` (default port `8892`). Native Vision auto-loads when `visual.safetensors` is present (`--vision` / `--no-vision`, `--allow-local-images`); `./serve.sh` defaults `PREFILL_CHUNK=1024`, `DEFAULT_TEMPERATURE=0.6`, and `DEFAULT_THINKING_TEMPERATURE=0.9` (set `""`, `none`, or `off` to disable; greedy `temperature=0` / `top_k=1` is never overridden).
 
 ```bash
-# Direct invocation with Multi-Way Batched DFlash2 (B=1 adaptive T_v, B=2/4 T_v=4, chunked prefill 1024)
+# Direct invocation with Multi-Way Batched DFlash2 + Hybrid Tree+Block verify (DFLASH2_TREE=1, max_checkpoints=48, chunk=1024)
 python server_qwen4.py \
   --model "$QWEN4_MODEL_DIR" \
-  --dflash2 "$QWEN4_DFLASH2_DIR" \
+  --dflash2 "$QWEN4_DFLASH2_DIR" --dflash2-tree \
   --max-context 262144 --max-batch 4 --prefill-chunk 1024 --ple-cache-mb 2048
 
-# Or via serve.sh daemon wrapper (defaults DEFAULT_THINKING_TEMPERATURE=0.9; supports KV_FORMAT=nvfp4, DEVICE_ACCEPT=1, PREFIX_SSD_DIR=...)
-QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" ./serve.sh start
+# Or via serve.sh daemon wrapper (defaults MAX_CHECKPOINTS=48, DEFAULT_THINKING_TEMPERATURE=0.9; supports DFLASH2_TREE=1, KV_FORMAT=nvfp4, DEVICE_ACCEPT=1, PREFIX_SSD_DIR=...)
+QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" DFLASH2_TREE=1 ./serve.sh start
+# Native 1M single-stream serving (B=1 x 1,048,576 fp16 KV):
+QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" \
+  MAX_CONTEXT=1048576 MAX_BATCH=1 KV_FORMAT=fp16 DFLASH2_TREE=1 ./serve.sh start
 # With O_DIRECT SSD Radix Prefix offload:
 QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" \
-  PREFIX_SSD_DIR=./prefix_ssd PREFIX_SSD_GB=16 ./serve.sh start
+  DFLASH2_TREE=1 PREFIX_SSD_DIR=./prefix_ssd PREFIX_SSD_GB=16 ./serve.sh start
 ./serve.sh status
 ./serve.sh stop
 
@@ -205,27 +214,27 @@ python -m unittest -v test_parity_real_qwen4.py
 
 | File | LOC | Role |
 |---|---:|---|
-| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 16,925 | `sm_121a` CUDA/PTX kernels: MXFP8/NVFP4 GEMM/GEMV, BF16-TC prefill, MoE, GDN, QSA (FP16 & NVFP4 KV, MRoPE), Top-K, DFlash2 + Device Accept |
-| [model_qwen4.py](model_qwen4.py) | 6,327 | 40L `Qwen4TinygradModel`, weight loader, async prefill/decode/MTP/DFlash2 runners, `PrefixCheckpointCache` |
-| [ple_nvme.py](ple_nvme.py) | 2,974 | NVMe `O_DIRECT` + `io_uring` sorted batch reader + S3-FIFO hot cache (`mincore=0`) |
-| [server_qwen4.py](server_qwen4.py) | 2,299 | OpenAI-compatible HTTP/SSE server, vision inputs, split thinking temperature, Radix/SSD prefix cache, `--kv-format` |
-| [bf16x_qwen4.py](bf16x_qwen4.py) | 1,872 | Lossless 12-bit `bf16x` packer + Blackwell BF16 Tensor Core GEMM & HC kernels |
+| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 23,526 | `sm_121a` CUDA/PTX kernels: MXFP8/NVFP4 GEMM/GEMV, BF16-TC + `S=8` striped MoE prefill, GDN, QSA (`1M` 2-pass indexer/top-k, FP16 & NVFP4 KV, MRoPE), Top-K, DFlash2 Tree + Device Accept |
+| [model_qwen4.py](model_qwen4.py) | 7,469 | 40L `Qwen4TinygradModel`, weight loader, async prefill/decode/MTP/DFlash2 runners, `PrefixCheckpointCache` (incl. `align=64` split checkpoints) |
+| [ple_nvme.py](ple_nvme.py) | 3,152 | NVMe `O_DIRECT` + `io_uring` sorted batch reader + S3-FIFO hot cache (`mincore=0`) |
+| [server_qwen4.py](server_qwen4.py) | 2,441 | OpenAI-compatible HTTP/SSE server, vision inputs, split thinking temperature, Radix/SSD prefix cache, `--dflash2-tree`, `--kv-format` |
+| [bf16x_qwen4.py](bf16x_qwen4.py) | 2,218 | Lossless 12-bit `bf16x` packer + Blackwell BF16 Tensor Core GEMM & HC kernels |
+| [cuda_runtime.py](cuda_runtime.py) | 1,862 | CUDA compilation (`sm_121a` / `QWEN4_NVCC_ARCH`), `cuGraphLaunch` capture/strip + device-accept runners |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | Zero-dep image decoder, bicubic resize, 27L `Qwen4VisionModel`, ViT FlashAttn/RoPE, 3D interleaved MRoPE |
-| [cuda_runtime.py](cuda_runtime.py) | 1,815 | CUDA compilation (`sm_121a` / `QWEN4_NVCC_ARCH`), `cuGraphLaunch` capture/strip + device-accept runners |
-| [prefix_radix.py](prefix_radix.py) | 1,265 | 256-token deduplicated Radix prefix cache + optional CRC32 `O_DIRECT` NVMe SSD tier |
-| [dflash2_qwen4.py](dflash2_qwen4.py) | 874 | Pure-TinyGrad 5-layer DFlash2 block-diffusion drafter + GPU-driven async ingest overlap |
+| [prefix_radix.py](prefix_radix.py) | 1,396 | 256-token + 64-aligned split Radix prefix cache + optional CRC32 `O_DIRECT` NVMe SSD tier |
+| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,105 | Pure-TinyGrad 5-layer DFlash2 block-diffusion drafter + GPU-driven async ingest & tree expansion |
 | [encoding_qwen4.py](encoding_qwen4.py) | 867 | Qwen4 chat/multimodal protocol encoder (`EncodeSegment` control-token isolation) & assistant response parser |
 | [verify_bf16_ref_40l.py](verify_bf16_ref_40l.py) | 744 | Gate 3: independent 40L streaming unquantized HF BF16 reference forward pass |
-| [pack_qwen4.py](pack_qwen4.py) | 642 | Streaming BF16 -> packed NVFP4 / MXFP8 / `bf16x` / NVMe PLE / Vision (`--pack-vision`) builder (`pack_report.json`) |
+| [pack_qwen4.py](pack_qwen4.py) | 738 | Streaming BF16 & ModelOpt `NVFP4`/`F8_E4M3` (`--repo`) -> packed NVFP4 / MXFP8 / `bf16x` / NVMe PLE / Vision (`--pack-vision`) builder |
 | [scripts/eval_gb10.py](scripts/eval_gb10.py) | 505 | Single-GPU static hygiene/PTXAS + fast/mid 40L evaluator |
 | [quant_sm121.py](quant_sm121.py) | 350 | NVFP4 (`E2M1` + `E4M3` + FP32) and MXFP8 (`E4M3` + `UE8M0`) quantizers & FP64 dequantizers |
 | [probe_gb10.py](probe_gb10.py) | 261 | Zero-large-download HF HTTP Range hardware & kernel sanity probe |
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 237 | Zero-dependency pure-Python Qwen4 `tiktoken.model` BPE tokenizer (`248,320` vocab) |
-| [run_qwen4.py](run_qwen4.py) | 229 | CLI entry point (pure `B=1`, `--mtp`, `--dflash2`, `--kv-format`, `--bench`, `--bench-batch`) |
+| [run_qwen4.py](run_qwen4.py) | 234 | CLI entry point (pure `B=1`, `--mtp`, `--dflash2`, `--kv-format`, `--bench`, `--bench-batch`) |
 | [safetensors_io.py](safetensors_io.py) | 221 | Minimal zero-dependency safetensors reader & writer |
-| [serve.sh](serve.sh) | 190 | Process-group-managed server launcher (`run` / `start` / `stop` / `status`, default `DEFAULT_THINKING_TEMPERATURE=0.9`) |
+| [serve.sh](serve.sh) | 194 | Process-group-managed server launcher (`run` / `start` / `stop` / `status`, `DFLASH2_TREE`, `MAX_CHECKPOINTS=48`) |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face checkpoint manifest & authenticated HTTP Range shard client |
-| `test_*.py` (9 suites, incl. `test_vision_qwen4.py` & `test_hibana_ideas_qwen4.py`) | 7,953 | Unit tests, `sm_121a` 0-spill audits, `compute-sanitizer` checks, synthetic 4L & real 40L parity gates |
+| `test_*.py` (9 suites, incl. `test_vision_qwen4.py` & `test_hibana_ideas_qwen4.py`) | 9,905 | Unit tests (`41/41` core PASS), `208/208` `sm_121a` 0-spill audits, `compute-sanitizer` checks, synthetic 4L & real 40L parity gates |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | Full model architecture, kernel suite map, `bf16x`, PLE `io_uring`, 2-phase GDN, DFlash2 & server internals |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline profiles, prefill/MTP/DFlash2/256K/1M/batch benchmarks, parity gates, Needlefish eval |
 

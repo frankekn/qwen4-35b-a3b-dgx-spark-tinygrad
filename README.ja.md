@@ -6,7 +6,7 @@
 
 [![DGX Spark 1台の実測：単一ストリームのデコード 60.17 tok/s、4並列の合計 131.05 tok/s、約9Kトークンのコールド時の初回トークンまで 5.20 秒。SGLang はコミュニティの測定値です。](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
-単一の NVIDIA DGX Spark（GB10、128 GiB ユニファイド LPDDR5X メモリ、理論ピーク帯域幅 273 GB/s）向けに設計された [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 用ネイティブ `sm_121a` 推論エンジンです。HCQ ランタイムを一切改変しない上流の素の TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy、および Python 3.12 標準ライブラリのみで直接構築されています。PyTorch・`transformers`・`tiktoken`・`safetensors`・vLLM・SGLang は一切不要です。監査済み **141/141** 個のコア `sm_121a` CUDA/PTX カーネルと NVFP4 KV / Device-Accept カーネルが **`0B/0B` の PTXAS レジスタスピル**で動作し、キャプチャ済み CUDA Graph 内で **GB10 理論 DRAM 帯域幅の最大 89.2%（`243.6 / 273 GB/s`）**を達成しています。
+単一の NVIDIA DGX Spark（GB10、128 GiB ユニファイド LPDDR5X メモリ、理論ピーク帯域幅 273 GB/s）向けに設計された [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 用ネイティブ `sm_121a` 推論エンジンです。HCQ ランタイムを一切改変しない上流の素の TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy、および Python 3.12 標準ライブラリのみで直接構築されています。PyTorch・`transformers`・`tiktoken`・`safetensors`・vLLM・SGLang は一切不要です。監査済み **208/208** 個の `sm_121a` CUDA/PTX カーネル（`v0.6.0`、**`41/41`** 単体テスト PASS、`compute-sanitizer` 0 エラー）が **`0B/0B` の PTXAS レジスタスピル**で動作し、キャプチャ済み CUDA Graph 内で **GB10 理論 DRAM 帯域幅の最大 89.2%（`243.6 / 273 GB/s`）**を達成しています。
 
 ## ヘッドライン・ベンチマーク（単一 GB10 上のフル 40 層モデル）
 
@@ -18,8 +18,9 @@
 | **内蔵 1L Hybrid MTP（`K=2`）** | 32K / 256K | **68–96 tok/s** | 5 プロンプト CLI 平均 **`83.8 tok/s`**；`256K` `PY_code`：**`95.6 tok/s`**（`acc=1.75/2`） |
 | **Batched MTP（`K=2`）HTTP サーバー** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`、`B=2`: **`134.3 tok/s`**、`B=4`: **`144.6 tok/s`**（`avg_acc=1.28`） |
 | **純粋 TinyGrad DFlash2（`B=1`, 適応型 `T_v`）** | 4K / 32K | **最大 187.3 tok/s** | 4K CLI：`PY_code` **`187.3 tok/s`**（`AL=6.33`）、`EN_math` `110.1`、`ZHTW_dgx` `67.9`；0-ULP `B=1 == T_v=4 == T_v=8` |
-| **Batched DFlash2 HTTP サーバー（`--dflash2`）** | 32K（`B=4`、`fp16` / 任意 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `B=1`: **`180.3`**；`B=2`（`T_v=4`）：**`187.3`**（`B=1` 比 0-ULP）；`B=4` v6 `device_accept`：**`46.46 ms/step`**（ホスト経由比 `-1.66 ms/step`、`217.40 tok/s` `fp16` `32K` / **`223.85 tok/s`** `--kv-format nvfp4`、KV メモリ `3.56x` 削減） |
-| **Prefill（`chunk=1024`, W8A8 + W4A16 BF16-TC）** | 32K / 64K | **3,290.7 / 3,117.7 tok/s**（`1K / 9K`） | `v0.4.0`（`v0.3.0` 比 `1K` `+14.8%` / `9K` `+25.9%`、`v0.1.0` 比 `9K` `1.88x`）：`real_1k` **`311.18 ms`**（`3,290.7 tok/s`）、`syn_1k` **`299.01 ms`**（`3,424.6 tok/s`）、`real_9k` **`2,934.82 ms`**（`3,117.7 tok/s`；スパース `sp=2048` チャンク `422.5 -> 328.1 ms`、`+28.8%`）；`chunk=256/1024` 間および実行間差分 `0.0` のビット完全一致 |
+| **Batched DFlash2 HTTP サーバー（`--dflash2`）** | 32K（`B=4`、`fp16` / 任意 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `v0.5.0` Hybrid Tree+Block（`--dflash2-tree`、適応型 `T_v ∈ {4,8}`）：`B=1` 最大 **`+19.8%`**（`prose` `79.04` / `T=0.6` `code` **`103.55`** / `structured` **`140.79 tok/s`**）、`B=4` 貪欲 **`214.07`**（`T=0.9` **`215.78 tok/s`**）、`0-ULP` + `50k` Monte Carlo 無偏；線形 `v6 device_accept`：**`217.40`**（`fp16`）/ **`223.85 tok/s`**（`nvfp4` KV、`3.56x` 圧縮） |
+| **Prefill & プレフィックス・チェックポイント（`chunk=1024`）** | 32K–256K / `1M`（`B=1`） | **3,398.6 / 3,199.1 tok/s**（`1K / 9K`） | `v0.5.1` `S=8` Striped MoE（対 `v0.5.0` Bit 完全一致）：`real_1k` **`301.30 ms`**（`3,398.6 tok/s`）、`syn_1k` **`286.97 ms`**（`3,568.3 tok/s`）、`real_9k` **`2,860.22 ms`**（`3,199.1 tok/s`）、`syn_9k` **`2,719.82 ms`**（`3,364.2 tok/s`）；分岐 Split Checkpointing（`align=64`, `MAX_CHECKPOINTS=48`）：HTTP TTFT **`1,186.65 -> 344.18 ms`**（**`3.45x`**、`32/32` 一致） |
+| **ネイティブ `1M` コンテキスト（`1,048,576`、`v0.6.0`）** | `1M`（`B=1`、`fp16` KV） | **2,831.5 / 79.07 tok/s** | `v0.6.0` 10L QSA Indexer + Top-K（`0-ULP`、`T=1` `1M` **`2.82x`** / Prefill **`7.06x`**）：`1,047,552` tok コールド Prefill **`369.96s`**（`v0.1` 比 **`1.73x`**）、`pos ~ 1M` decode Pure `B=1` **`42.99`** / DFlash2 Tree **`79.07 tok/s`**；61 ファイル非反復 `1M` NIAH & 4 版履歴チェーン PASS |
 | **ネイティブ Vision（`Qwen4VisionModel`, 27L ViT）** | `--vision`（`851.8 MiB` BF16） | **88.4–101.7 tok/s** decode | 3D インターリーブ MRoPE（`ROPE_SLOT_STRIDE`）、外部依存ゼロの JPEG/PNG/WebP/BMP/PPM デコード、画像・テキスト混在スロット同時処理、`6/6` E2E & `9/9` 単体テスト PASS（`PLE mincore=0`） |
 | **マルチストリーム `B=1..8 × 256K` Decode** | 256K/スロット（計 2M KV） | **51.3 -> 192.1 tok/s** | `B=1: 51.3`、`B=2: 87.9`、`B=4: 131.8`、`B=8: 192.1 tok/s`（残り `16.24 GiB` MemAvail） |
 | **フル `256K` & ネイティブ `1M` コンテキスト** | 262K / 1,048,576 | **1,951.5 / 2,831.5 tok/s** prefill | `256K`（decode `45.1 tok/s`）・`1M`（`369.96s`、`1.73x`；`pos=1M` 純 decode `42.99` / DFlash2 Tree `79.07 tok/s`、`1%..97%` 高難度マルチニードル NIAH PASS） |
@@ -104,6 +105,9 @@ python pack_qwen4.py --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/qwen4-35b-a
 
 # 任意：HTTP Range 経由で 851.8 MiB BF16 Vision タワー（visual.safetensors、333 テンソル）を追加パック
 python pack_qwen4.py --pack-vision --out-dir "$QWEN4_MODEL_DIR"
+
+# 任意：派生 HF リポジトリまたは事前量子化済み ModelOpt NVFP4 / FP8 PLE チェックポイントをパック
+python pack_qwen4.py --repo <hf-repo> --out-dir "$QWEN4_MODEL_DIR"
 ```
 
 `pack_report.json` で確認された量子化精度下限：NVFP4 ルーテッドエキスパート（`123/123`）`min cos = 0.995468`、MXFP8 dense（`328/328`）`min cos = 0.999611`、MXFP8 PLE `min cos = 0.999645`。
@@ -165,14 +169,21 @@ python run_qwen4.py --model-dir "$QWEN4_MODEL_DIR" --max-context 262144 --ple-ca
 `server_qwen4.py` は `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（SSE ストリーミング・非ストリーミング・OpenAI `image_url` 画像入力・`reasoning_content`・`tool_calls`・リクエスト単位の `"thinking_temperature"` 対応）、および `POST /v1/completions`（デフォルトポート `8892`）を提供します。`visual.safetensors` がある場合はネイティブ Vision を自動ロードし（`--vision` / `--no-vision`、`--allow-local-images`）、`./serve.sh` のデフォルトは `PREFILL_CHUNK=1024`、`DEFAULT_TEMPERATURE=0.6`、`DEFAULT_THINKING_TEMPERATURE=0.9` です（`""`・`none`・`off` で無効化、貪欲指定 `temperature=0` / `top_k=1` は常に維持）。
 
 ```bash
-# マルチストリーム・バッチ DFlash2 の直接起動（B=1 適応型 T_v、B=2/4 固定 T_v=4、チャンク化 Prefill 1024）
+# マルチストリーム・バッチ DFlash2 の直接起動（--dflash2-tree で Hybrid Tree+Block 検証を有効化、チャンク化 Prefill 1024）
 python server_qwen4.py \
   --model "$QWEN4_MODEL_DIR" \
   --dflash2 "$QWEN4_DFLASH2_DIR" \
+  --dflash2-tree --max-checkpoints 48 \
   --max-context 262144 --max-batch 4 --prefill-chunk 1024 --ple-cache-mb 2048
 
-# または serve.sh プロセスグループ管理ラッパー経由（デフォルト DEFAULT_THINKING_TEMPERATURE=0.9；KV_FORMAT=nvfp4、DEVICE_ACCEPT=1、PREFIX_SSD_DIR=... に対応）
-QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" ./serve.sh start
+# ネイティブ 1M（1,048,576）コンテキスト単一ストリーム（B=1）起動例：
+python server_qwen4.py \
+  --model "$QWEN4_MODEL_DIR" \
+  --dflash2 "$QWEN4_DFLASH2_DIR" \
+  --dflash2-tree --max-context 1048576 --max-batch 1 --prefill-chunk 1024 --ple-cache-mb 2048
+
+# または serve.sh プロセスグループ管理ラッパー経由（デフォルト MAX_CHECKPOINTS=48、DEFAULT_THINKING_TEMPERATURE=0.9、DFLASH2_TREE=0；DFLASH2_TREE=1、KV_FORMAT=nvfp4、DEVICE_ACCEPT=1、PREFIX_SSD_DIR=... に対応）
+QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" DFLASH2_TREE=1 ./serve.sh start
 # O_DIRECT SSD Radix プレフィックス・オフロード有効時：
 QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" \
   PREFIX_SSD_DIR=./prefix_ssd PREFIX_SSD_GB=16 ./serve.sh start
@@ -203,27 +214,27 @@ python -m unittest -v test_parity_real_qwen4.py
 
 | ファイル | 行数 | 役割 |
 |---|---:|---|
-| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 16,925 | `sm_121a` CUDA/PTX カーネル：MXFP8/NVFP4 GEMM/GEMV、BF16-TC Prefill、MoE、GDN、QSA（FP16 & NVFP4 KV、MRoPE）、Top-K、DFlash2 + デバイス検証 |
-| [model_qwen4.py](model_qwen4.py) | 6,327 | 40 層 `Qwen4TinygradModel`、重みローダー、非同期 Prefill/Decode/MTP/DFlash2 ランナー、`PrefixCheckpointCache` |
-| [ple_nvme.py](ple_nvme.py) | 2,974 | NVMe `O_DIRECT` + `io_uring` ソート済みバッチリーダー + S3-FIFO ホットキャッシュ（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,299 | OpenAI 互換 HTTP/SSE サーバー、画像入力、思考/出力分離温度、Radix/SSD プレフィックスキャッシュ、`--kv-format` |
-| [bf16x_qwen4.py](bf16x_qwen4.py) | 1,872 | ロスレス 12-bit `bf16x` パッカー + Blackwell BF16 Tensor Core GEMM & HC カーネル |
+| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 23,526 | `sm_121a` CUDA/PTX カーネル（208/208 ゼロスピル）：MXFP8/NVFP4、`S=8` Striped BF16-TC MoE、GDN、1M QSA（FP16/NVFP4 KV, Indexer+Top-K）、DFlash2 Tree + デバイス検証 |
+| [model_qwen4.py](model_qwen4.py) | 7,469 | 40 層 `Qwen4TinygradModel`、重みローダー、Prefill/Decode/MTP/DFlash2 Hybrid Tree+Block ランナー、分岐 `PrefixCheckpointCache`（`align=64`） |
+| [ple_nvme.py](ple_nvme.py) | 3,152 | NVMe `O_DIRECT` + `io_uring` ソート済みバッチリーダー + S3-FIFO ホットキャッシュ（`mincore=0`） |
+| [server_qwen4.py](server_qwen4.py) | 2,441 | OpenAI 互換 HTTP/SSE サーバー、画像入力、思考/出力分離温度、`max_checkpoints=48`、Radix/SSD、1M、`--dflash2-tree`、`--kv-format` |
+| [bf16x_qwen4.py](bf16x_qwen4.py) | 2,218 | ロスレス 12-bit `bf16x` パッカー + Blackwell BF16 Tensor Core GEMM & HC カーネル |
+| [cuda_runtime.py](cuda_runtime.py) | 1,862 | CUDA コンパイル（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` キャプチャ/ストリップ & デバイス検証ランナー |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | 外部依存ゼロの画像デコーダ、バイキュービック前処理、27 層 `Qwen4VisionModel`、ViT FlashAttn/RoPE、3D インターリーブ MRoPE |
-| [cuda_runtime.py](cuda_runtime.py) | 1,815 | CUDA コンパイル（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` キャプチャ/ストリップ & デバイス検証ランナー |
-| [prefix_radix.py](prefix_radix.py) | 1,265 | 256-token 重複排除 Radix プレフィックスキャッシュ + 任意 CRC32 `O_DIRECT` NVMe SSD 階層 |
-| [dflash2_qwen4.py](dflash2_qwen4.py) | 874 | 純粋 TinyGrad 5 層 DFlash2 ブロック拡散ドラフター + GPU 駆動非同期インジェスト・オーバーラップ |
+| [prefix_radix.py](prefix_radix.py) | 1,396 | 256-token Radix + `align=64` 分岐 Split チェックポイント + 任意 CRC32 `O_DIRECT` NVMe SSD 階層 |
+| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,105 | 純粋 TinyGrad 5 層 DFlash2 ブロック拡散ドラフター + Hybrid Tree+Block `T_v` 制御 + 非同期インジェスト |
 | [encoding_qwen4.py](encoding_qwen4.py) | 867 | Qwen4 チャット & マルチモーダルプロトコル・エンコーダー（`EncodeSegment` 制御トークン分離）& アシスタント応答パーサー |
 | [verify_bf16_ref_40l.py](verify_bf16_ref_40l.py) | 744 | ゲート 3：独立 40 層ストリーミング未量子化 HF BF16 参照フォワードパス |
-| [pack_qwen4.py](pack_qwen4.py) | 642 | ストリーミング BF16 -> パック済み NVFP4 / MXFP8 / `bf16x` / NVMe PLE / Vision（`--pack-vision`）ビルダー（`pack_report.json` 出力） |
+| [pack_qwen4.py](pack_qwen4.py) | 738 | ストリーミング BF16 / `--repo` / ModelOpt NVFP4+FP8 PLE パッカー（`--pack-vision` & `pack_report.json` 出力） |
 | [scripts/eval_gb10.py](scripts/eval_gb10.py) | 505 | 単一 GPU 静的ハイジーン / PTXAS + fast/mid 40 層評価ツール |
 | [quant_sm121.py](quant_sm121.py) | 350 | NVFP4（`E2M1` + `E4M3` + FP32）・MXFP8（`E4M3` + `UE8M0`）量子化器および FP64 逆量子化器 |
 | [probe_gb10.py](probe_gb10.py) | 261 | 大容量ダウンロード不要の HF HTTP Range ハードウェア & カーネル健全性プローブ |
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 237 | 外部依存ゼロの純粋 Python Qwen4 `tiktoken.model` BPE トークナイザ（`248,320` 語彙） |
-| [run_qwen4.py](run_qwen4.py) | 229 | CLI エントリポイント（純粋 `B=1`、`--mtp`、`--dflash2`、`--kv-format`、`--bench`、`--bench-batch`） |
+| [run_qwen4.py](run_qwen4.py) | 234 | CLI エントリポイント（純粋 `B=1`、`--mtp`、`--dflash2`、`--dflash2-tree`、`--kv-format`、`--bench`、`--bench-batch`） |
 | [safetensors_io.py](safetensors_io.py) | 221 | 最小限・依存ゼロの safetensors リーダー & ライター |
-| [serve.sh](serve.sh) | 190 | プロセスグループ管理型サーバー起動スクリプト（`run` / `start` / `stop` / `status`、デフォルト `DEFAULT_THINKING_TEMPERATURE=0.9`） |
+| [serve.sh](serve.sh) | 194 | プロセスグループ管理型サーバー起動スクリプト（`run` / `start` / `stop` / `status`、デフォルト `MAX_CHECKPOINTS=48` / `DEFAULT_THINKING_TEMPERATURE=0.9` / `DFLASH2_TREE=0`） |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face チェックポイントマニフェスト & 認証付き HTTP Range シャードクライアント |
-| `test_*.py`（9 スイート、`test_vision_qwen4.py` & `test_hibana_ideas_qwen4.py` を含む） | 7,953 | 単体テスト、`sm_121a` ゼロスピル監査、`compute-sanitizer` 検証、合成 4L & 実 40L パリティゲート |
+| `test_*.py`（9 スイート、`41/41` 単体テスト） | 9,905 | 単体テスト、`208/208` `sm_121a` ゼロスピル監査、`compute-sanitizer` 検証、合成 4L & 実 40L パリティゲート |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | モデルアーキテクチャ詳細、カーネルスイート対応表、`bf16x`、PLE `io_uring`、2 フェーズ GDN、DFlash2 & サーバー内部設計 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 ルーフライン計測、Prefill / MTP / DFlash2 / 256K / 1M / バッチベンチマーク、パリティゲート & Needlefish 評価 |
 

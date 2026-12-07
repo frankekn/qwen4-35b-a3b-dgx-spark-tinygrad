@@ -28,9 +28,10 @@ import time
 import numpy as np
 from tinygrad import Device, Tensor
 
-from checkpoint import QWEN4_35B_A3B, Shard, fetch_json, read_file_bytes, read_range
+from checkpoint import QWEN4_35B_A3B, Checkpoint, Shard, fetch_json, read_file_bytes, read_range
 from ple_nvme import ALIGN_BYTES, PLE_ROW_BYTES_BY_FMT, PLE_ROW_DIM
 from quant_sm121 import (
+  E4M3FN_LUT,
   dequant_mxfp8,
   dequant_nvfp4,
   quantize_mxfp8_cuda,
@@ -41,11 +42,11 @@ from safetensors_io import (
   SafetensorsReader,
   bf16_bytes_to_f32,
   drop_file_cache,
+  f32_to_bf16_u16,
   np_array_to_st_dtype_and_bytes,
   write_safetensors,
 )
 
-HF_BASE = f"https://huggingface.co/{QWEN4_35B_A3B.model}/resolve/{QWEN4_35B_A3B.revision}"
 META_FILES = (
   "config.json",
   "generation_config.json",
@@ -76,6 +77,10 @@ MXFP8_SUFFIXES = (
 )
 
 PLE_SHARD_RE = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
+PLE_WEIGHT_SCALE_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+MODELOPT_EXP_RE = re.compile(
+  r"^(model\.language_model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2|input_scale)$"
+)
 
 
 def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -84,10 +89,10 @@ def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
   return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-18))
 
 
-def _fetch_shard_sizes() -> dict[str, int]:
+def _fetch_shard_sizes(checkpoint: Checkpoint = QWEN4_35B_A3B) -> dict[str, int]:
   from urllib.request import Request, urlopen
   req = Request(
-    f"https://huggingface.co/api/models/{QWEN4_35B_A3B.model}/tree/{QWEN4_35B_A3B.revision}",
+    f"https://huggingface.co/api/models/{checkpoint.model}/tree/{checkpoint.revision}",
     headers={"User-Agent": "qwen4-35b-a3b-dgx-spark-tinygrad/0.1"},
   )
   with urlopen(req, timeout=30) as resp:
@@ -95,12 +100,12 @@ def _fetch_shard_sizes() -> dict[str, int]:
   return {it["path"]: int(it.get("size", 0)) for it in items if it["path"].endswith(".safetensors")}
 
 
-def _download_shard(shard_name: str, raw_dir: Path, expected_size: int) -> Path:
+def _download_shard(shard_name: str, raw_dir: Path, expected_size: int, checkpoint: Checkpoint = QWEN4_35B_A3B) -> Path:
   dst = raw_dir / shard_name
   if dst.is_file() and (expected_size <= 0 or dst.stat().st_size == expected_size):
     return dst
   part = raw_dir / f"{shard_name}.part"
-  url = f"{HF_BASE}/{shard_name}"
+  url = f"https://huggingface.co/{checkpoint.model}/resolve/{checkpoint.revision}/{shard_name}"
   cmd = [
     "curl", "-fL", "-C", "-",
     "--connect-timeout", "20",
@@ -163,8 +168,11 @@ def _pack_ple_shard(
   rows_per_shard: int,
   row_dim: int,
   cos_out: list[float],
+  ple_weight_scale: float | None = None,
 ) -> None:
-  shape = tuple(reader.meta(tname)["shape"])
+  meta = reader.meta(tname)
+  shape = tuple(meta["shape"])
+  dt = str(meta["dtype"])
   assert shape == (rows_per_shard, row_dim), f"Unexpected PLE shard shape {shape}"
   row_bytes = PLE_ROW_BYTES_BY_FMT[ple_fmt]
   chunk_rows = 131072
@@ -172,11 +180,24 @@ def _pack_ple_shard(
 
   for off in range(0, rows_per_shard, chunk_rows):
     cnt = min(chunk_rows, rows_per_shard - off)
-    raw_bf16 = reader.read_slice(tname, off * row_dim * 2, cnt * row_dim * 2)
+    if dt == "BF16":
+      raw_bf16 = reader.read_slice(tname, off * row_dim * 2, cnt * row_dim * 2)
+      f32 = None
+    elif dt == "F8_E4M3":
+      if ple_weight_scale is None or not math.isfinite(ple_weight_scale) or ple_weight_scale <= 0.0:
+        raise ValueError(f"Missing/invalid ple_weight_scale for F8_E4M3 PLE shard {tname}: {ple_weight_scale!r}")
+      raw_u8 = np.frombuffer(reader.read_slice(tname, off * row_dim, cnt * row_dim), dtype=np.uint8).reshape(cnt, row_dim)
+      f32 = (E4M3FN_LUT[raw_u8] * np.float64(ple_weight_scale)).astype(np.float32)
+      raw_bf16 = f32_to_bf16_u16(f32).tobytes() if ple_fmt == "bf16" else b""
+      del raw_u8
+    else:
+      raise ValueError(f"Unsupported PLE shard dtype {dt!r} for {tname}")
+
     if ple_fmt == "bf16":
       out_bytes = raw_bf16
     elif ple_fmt == "mxfp8":
-      f32 = bf16_bytes_to_f32(raw_bf16, (cnt, row_dim))
+      if f32 is None:
+        f32 = bf16_bytes_to_f32(raw_bf16, (cnt, row_dim))
       w8_t, s8_t = quantize_mxfp8_cuda(Tensor(f32, device="CUDA").realize())
       Tensor.realize(w8_t, s8_t)
       w8_np = w8_t.numpy()
@@ -199,6 +220,54 @@ def _pack_ple_shard(
         os.posix_fadvise(ple_fd, base_off + off * row_bytes, len(out_bytes), os.POSIX_FADV_DONTNEED)
       except OSError:
         pass
+
+
+def _pack_modelopt_nvfp4_experts(
+  reader: SafetensorsReader,
+  grouped_keys: dict[tuple[str, str], dict[int, dict[str, str]]],
+  num_experts: int,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+) -> None:
+  """Stack pre-quantized ModelOpt NVFP4 routed experts without re-quantization."""
+  expected_ids = list(range(num_experts))
+  for (stem, proj), by_exp in sorted(grouped_keys.items()):
+    got_ids = sorted(by_exp.keys())
+    if got_ids != expected_ids:
+      raise ValueError(f"Incomplete ModelOpt experts for {stem}.{proj}: got {len(got_ids)}/{num_experts}")
+    m0_w = reader.meta(by_exp[0]["weight"])
+    m0_s = reader.meta(by_exp[0]["weight_scale"])
+    if m0_w["dtype"] != "U8":
+      raise ValueError(f"Expected U8 NVFP4 weight for {by_exp[0]['weight']}, got {m0_w['dtype']!r}")
+    if m0_s["dtype"] not in ("F8_E4M3", "U8"):
+      raise ValueError(f"Expected F8_E4M3/U8 scale for {by_exp[0]['weight_scale']}, got {m0_s['dtype']!r}")
+    out_dim, in_half = (int(x) for x in m0_w["shape"])
+    in_scale = int(m0_s["shape"][1])
+    assert tuple(m0_s["shape"]) == (out_dim, in_scale) and in_half == in_scale * 8
+
+    w_arr = np.empty((num_experts, out_dim, in_half), dtype=np.uint8)
+    s_arr = np.empty((num_experts, out_dim, in_scale), dtype=np.uint8)
+    s2_arr = np.empty((num_experts,), dtype=np.float32)
+    for e in range(num_experts):
+      ek = by_exp[e]
+      wb = reader.read_bytes(ek["weight"])
+      sb = reader.read_bytes(ek["weight_scale"])
+      s2_meta = reader.meta(ek["weight_scale_2"])
+      if s2_meta["dtype"] != "F32":
+        raise ValueError(f"Expected F32 weight_scale_2 for {ek['weight_scale_2']}, got {s2_meta['dtype']!r}")
+      s2b = reader.read_bytes(ek["weight_scale_2"])
+      assert len(wb) == out_dim * in_half and len(sb) == out_dim * in_scale and len(s2b) == 4
+      w_arr[e] = np.frombuffer(wb, dtype=np.uint8).reshape(out_dim, in_half)
+      s_arr[e] = np.frombuffer(sb, dtype=np.uint8).reshape(out_dim, in_scale)
+      s2_arr[e] = float(np.frombuffer(s2b, dtype=np.float32)[0])
+
+    if s_arr.size and int(s_arr.max()) >= 0x7F:
+      raise ValueError(f"NVFP4 weight_scale contains NaN/negative E4M3FN byte >= 0x7F in {stem}.{proj}")
+    if not (np.all(np.isfinite(s2_arr)) and np.all(s2_arr > 0.0)):
+      raise ValueError(f"Invalid NVFP4 weight_scale_2 values in {stem}.{proj}")
+
+    out_tensors[f"{stem}.{proj}.weight"] = np_array_to_st_dtype_and_bytes(w_arr)
+    out_tensors[f"{stem}.{proj}.weight_scale"] = np_array_to_st_dtype_and_bytes(s_arr)
+    out_tensors[f"{stem}.{proj}.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2_arr)
 
 
 def _pack_routed_gate_up(
@@ -286,12 +355,13 @@ def _read_range_retry(
   start: int,
   size: int,
   *,
+  checkpoint: Checkpoint = QWEN4_35B_A3B,
   max_attempts: int = 5,
 ) -> bytes:
   last_err: Exception | None = None
   for attempt in range(max_attempts):
     try:
-      return read_range(rel_path, start, size, checkpoint=QWEN4_35B_A3B)
+      return read_range(rel_path, start, size, checkpoint=checkpoint)
     except Exception as e:
       last_err = e
       if attempt + 1 < max_attempts:
@@ -300,21 +370,25 @@ def _read_range_retry(
   raise last_err
 
 
-def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, object]:
+def pack_vision_only(
+  out_dir: Path,
+  raw_dir: Path | None = None,
+  checkpoint: Checkpoint = QWEN4_35B_A3B,
+) -> dict[str, object]:
   """Stream-pack only `model.visual.*` tensors via HTTP Range into `<out_dir>/visual.safetensors`."""
   t0 = time.perf_counter()
   out_dir.mkdir(parents=True, exist_ok=True)
   for fn in VISION_META_FILES:
     dst = out_dir / fn
     if not dst.is_file():
-      dst.write_bytes(read_file_bytes(fn, checkpoint=QWEN4_35B_A3B))
+      dst.write_bytes(read_file_bytes(fn, checkpoint=checkpoint))
       print(f"[vision-meta] downloaded {fn} ({dst.stat().st_size:,} B)", flush=True)
 
   src_idx_path = (raw_dir / "source_index.json") if raw_dir is not None else None
   if src_idx_path is not None and src_idx_path.is_file():
     src_idx_data = json.loads(src_idx_path.read_text(encoding="utf-8"))
   else:
-    src_idx_data = fetch_json("model.safetensors.index.json", checkpoint=QWEN4_35B_A3B)
+    src_idx_data = fetch_json("model.safetensors.index.json", checkpoint=checkpoint)
 
   weight_map: dict[str, str] = src_idx_data.get("weight_map", {})
   vis_by_shard: dict[str, list[str]] = {}
@@ -330,7 +404,7 @@ def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, ob
   range_requests = 0
 
   for sh_name in sorted(vis_by_shard.keys()):
-    sh = Shard(sh_name, checkpoint=QWEN4_35B_A3B)
+    sh = Shard(sh_name, checkpoint=checkpoint)
     spans: list[tuple[int, int, str, str, list[int]]] = []
     for tname in vis_by_shard[sh_name]:
       meta = sh.tensor_meta(tname)
@@ -360,7 +434,7 @@ def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, ob
 
     shard_bytes = 0
     for g_start, g_end, g_items in groups:
-      buf = _read_range_retry(sh_name, sh.data_start + g_start, g_end - g_start)
+      buf = _read_range_retry(sh_name, sh.data_start + g_start, g_end - g_start, checkpoint=checkpoint)
       range_requests += 1
       shard_bytes += len(buf)
       for s_off, e_off, tname, dt, shape in g_items:
@@ -376,13 +450,13 @@ def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, ob
   written_bytes = write_safetensors(
     out_path,
     vis_tensors,
-    metadata={"format": "qwen4_35b_a3b_vision_v1", "source_model": QWEN4_35B_A3B.model},
+    metadata={"format": "qwen4_35b_a3b_vision_v1", "source_model": checkpoint.model},
   )
   del vis_tensors
   gc.collect()
 
   report = {
-    "source_model": QWEN4_35B_A3B.model,
+    "source_model": checkpoint.model,
     "out_path": str(out_path),
     "visual_tensors": sum(len(v) for v in vis_by_shard.values()),
     "shards": sorted(vis_by_shard.keys()),
@@ -399,6 +473,8 @@ def pack_vision_only(out_dir: Path, raw_dir: Path | None = None) -> dict[str, ob
 
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__)
+  ap.add_argument("--repo", default=QWEN4_35B_A3B.model, help="Hugging Face source model repo")
+  ap.add_argument("--revision", default=QWEN4_35B_A3B.revision, help="Hugging Face git revision/branch")
   ap.add_argument("--out-dir", type=Path, default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")))
   ap.add_argument("--raw-dir", type=Path, default=Path(os.environ.get("QWEN4_RAW_DIR", "./models/qwen4-35b-a3b/raw")))
   ap.add_argument("--ple-fmt", choices=("mxfp8", "bf16"), default="mxfp8")
@@ -407,10 +483,11 @@ def main() -> None:
   ap.add_argument("--pack-vision", action="store_true", default=False, help="Stream-pack ONLY model.visual.* tensors via HTTP Range into <out-dir>/visual.safetensors")
   args = ap.parse_args()
 
+  ckpt = Checkpoint(model=args.repo, revision=args.revision, count=QWEN4_35B_A3B.count)
   out_dir: Path = args.out_dir
   raw_dir: Path = args.raw_dir
   if args.pack_vision:
-    pack_vision_only(out_dir, raw_dir=raw_dir)
+    pack_vision_only(out_dir, raw_dir=raw_dir, checkpoint=ckpt)
     return
   out_dir.mkdir(parents=True, exist_ok=True)
   raw_dir.mkdir(parents=True, exist_ok=True)
@@ -424,18 +501,19 @@ def main() -> None:
   for fn in META_FILES:
     dst = out_dir / fn
     if not dst.is_file():
-      dst.write_bytes(read_file_bytes(fn, checkpoint=QWEN4_35B_A3B))
+      dst.write_bytes(read_file_bytes(fn, checkpoint=ckpt))
       print(f"[meta] downloaded {fn} ({dst.stat().st_size:,} B)", flush=True)
 
   src_idx_path = raw_dir / "source_index.json"
   if not src_idx_path.is_file():
-    src_idx_data = fetch_json("model.safetensors.index.json", checkpoint=QWEN4_35B_A3B)
+    src_idx_data = fetch_json("model.safetensors.index.json", checkpoint=ckpt)
     src_idx_path.write_text(json.dumps(src_idx_data, indent=2), encoding="utf-8")
   else:
     src_idx_data = json.loads(src_idx_path.read_text(encoding="utf-8"))
 
   cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
   tc = cfg["text_config"]
+  num_experts = int(tc.get("num_experts", 256))
   eos = tc["eos_token_id"]
   eos = int(eos[0] if isinstance(eos, list) else eos)
   split_parts = int(tc.get("split_ngram_parts", 128))
@@ -458,10 +536,10 @@ def main() -> None:
   else:
     prog = {"done": {}, "ple_meta": {}, "cos": {"nvfp4_experts": [], "mxfp8_dense": [], "ple": []}}
 
-  shard_sizes = _fetch_shard_sizes()
+  shard_sizes = _fetch_shard_sizes(ckpt)
   all_shards = sorted(set(src_idx_data["weight_map"].values()))
   pending_shards = [sh for sh in all_shards if sh not in prog["done"]]
-  print(f"[pack] Qwen4-35B-A3B -> {out_dir} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
+  print(f"[pack] {ckpt.model} -> {out_dir} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
 
   t_all = time.perf_counter()
   try:
@@ -469,7 +547,7 @@ def main() -> None:
       next_fut = None
       if pending_shards:
         sh0 = pending_shards[0]
-        next_fut = dl_pool.submit(_download_shard, sh0, raw_dir, shard_sizes.get(sh0, 0))
+        next_fut = dl_pool.submit(_download_shard, sh0, raw_dir, shard_sizes.get(sh0, 0), ckpt)
 
       for idx_i, sh_name in enumerate(pending_shards):
         assert next_fut is not None
@@ -477,25 +555,39 @@ def main() -> None:
         # Immediately kick off download of next shard while GPU packs this one
         if idx_i + 1 < len(pending_shards):
           sh_next = pending_shards[idx_i + 1]
-          next_fut = dl_pool.submit(_download_shard, sh_next, raw_dir, shard_sizes.get(sh_next, 0))
+          next_fut = dl_pool.submit(_download_shard, sh_next, raw_dir, shard_sizes.get(sh_next, 0), ckpt)
         else:
           next_fut = None
 
         t_sh = time.perf_counter()
         reader = SafetensorsReader(raw_path)
+        reader_keys = reader.keys()
+        if PLE_WEIGHT_SCALE_KEY in reader_keys:
+          prog["ple_meta"]["weight_scale"] = float(reader.read_f32(PLE_WEIGHT_SCALE_KEY).reshape(-1)[0])
         out_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+        modelopt_exps: dict[tuple[str, str], dict[int, dict[str, str]]] = {}
         ple_count = 0
         exp_count = 0
         mx_count = 0
         pass_count = 0
 
-        for tname in reader.keys():
+        for tname in reader_keys:
           if skip_vision and tname.startswith("model.visual."):
+            continue
+          if tname == PLE_WEIGHT_SCALE_KEY:
+            continue
+          m_exp = MODELOPT_EXP_RE.match(tname)
+          if m_exp:
+            stem, exp_idx_s, proj, kind = m_exp.groups()
+            modelopt_exps.setdefault((stem, proj), {}).setdefault(int(exp_idx_s), {})[kind] = tname
             continue
           m_ple = PLE_SHARD_RE.match(tname)
           if m_ple:
             sp = int(m_ple.group(1))
-            _pack_ple_shard(reader, tname, sp, ple_fd, args.ple_fmt, rows_per_shard, row_dim, prog["cos"]["ple"])
+            _pack_ple_shard(
+              reader, tname, sp, ple_fd, args.ple_fmt, rows_per_shard, row_dim,
+              prog["cos"]["ple"], ple_weight_scale=prog["ple_meta"].get("weight_scale"),
+            )
             ple_count += 1
           elif tname.endswith(".mlp.experts.gate_up_proj"):
             _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"]["nvfp4_experts"])
@@ -517,6 +609,10 @@ def main() -> None:
               prog["ple_meta"]["offsets"] = np.frombuffer(raw_b, dtype="<i8").tolist()
             elif tname.endswith("ple_embedding.ngram_heads_vocab_sizes"):
               prog["ple_meta"]["sizes"] = np.frombuffer(raw_b, dtype="<i8").tolist()
+
+        if modelopt_exps:
+          _pack_modelopt_nvfp4_experts(reader, modelopt_exps, num_experts, out_tensors)
+          exp_count += len(modelopt_exps)
 
         packed_shard_name = None
         packed_bytes = 0
@@ -585,7 +681,7 @@ def main() -> None:
   index_obj = {
     "metadata": {
       "format": "qwen4_35b_a3b_sm121a_v1",
-      "source_model": QWEN4_35B_A3B.model,
+      "source_model": ckpt.model,
       "ple_fmt": args.ple_fmt,
       "total_size": total_gpu_bytes,
     },
@@ -614,7 +710,7 @@ def main() -> None:
     return {"count": len(vals), "min": min(vals), "median": median(vals), "max": max(vals)}
 
   report = {
-    "source_model": QWEN4_35B_A3B.model,
+    "source_model": ckpt.model,
     "out_dir": str(out_dir),
     "ple_fmt": args.ple_fmt,
     "ple_bytes": ple_aligned_bytes,

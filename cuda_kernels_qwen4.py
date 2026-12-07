@@ -92,6 +92,9 @@ __device__ __forceinline__ uint2 ldg_l2_u2(const uint2* ptr) {
                : "=r"(v.x), "=r"(v.y) : "l"(ptr));
   return v;
 }
+__device__ __forceinline__ float4 __uint4_as_float4(uint4 u) {
+  return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
 """
 
 
@@ -2822,6 +2825,70 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
   }}
 }}
 """
+
+
+_MOE_WEIGHTED_SUM_ADD_STRIPE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    const float* __restrict__ d_stripe,
+    const float* __restrict__ weights,
+    const float* __restrict__ sh_out,
+    const float* __restrict__ sh_gate{pb_param}) {{
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int D4 = D / 4;
+  constexpr int COL0 = {COL0};
+  constexpr int COL0_4 = COL0 / 4;
+  constexpr int D_S = {D_S};
+  constexpr int D_S4 = D_S / 4;
+  constexpr int ROWS_PER_CTA = 256 / D_S4;
+  constexpr int SG_STRIDE = {sg_stride};
+  constexpr int SG_OFF = {sg_off};
+
+  int tid = threadIdx.x;
+  int r_in_cta = tid / D_S4;
+  int c4 = tid - r_in_cta * D_S4;
+  int r = blockIdx.x * ROWS_PER_CTA + r_in_cta;
+  int m_eff = {m_eff_expr};
+  if (r >= m_eff) return;
+
+  const uint4* d4 = reinterpret_cast<const uint4*>(d_stripe);
+  float acc_x = 0.0f, acc_y = 0.0f, acc_z = 0.0f, acc_w = 0.0f;
+  const float* wr = weights + (unsigned long long)r * K;
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {{
+    float4 dv = __uint4_as_float4(ldg_nc_u4(d4 + ((unsigned long long)r * K + k) * D_S4 + c4));
+    float w = wr[k];
+    acc_x = fmaf(dv.x, w, acc_x);
+    acc_y = fmaf(dv.y, w, acc_y);
+    acc_z = fmaf(dv.z, w, acc_z);
+    acc_w = fmaf(dv.w, w, acc_w);
+  }}
+  float sg = 1.0f / (1.0f + expf(-sh_gate[(unsigned long long)r * SG_STRIDE + SG_OFF]));
+  float4 sv = reinterpret_cast<const float4*>(sh_out)[(unsigned long long)r * D4 + COL0_4 + c4];
+  float4 res = make_float4(fmaf(sv.x, sg, acc_x), fmaf(sv.y, sg, acc_y), fmaf(sv.z, sg, acc_z), fmaf(sv.w, sg, acc_w));
+  reinterpret_cast<float4*>(out)[(unsigned long long)r * D4 + COL0_4 + c4] = res;
+}}
+"""
+
+
+def build_moe_weighted_sum_add_stripe_src(
+    K: int, D: int, M: int, col0: int, d_s: int,
+    sh_gate_stride: int, sh_gate_offset: int, has_pb: bool,
+) -> tuple[str, str]:
+  """Build CUDA source for one column stripe of MoE top-k weighted reduction + shared residual add."""
+  assert D % 4 == 0 and d_s % 4 == 0 and col0 % 4 == 0 and col0 + d_s <= D
+  d_s4 = d_s // 4
+  assert d_s4 <= 256 and 256 % d_s4 == 0
+  name = f"q38_moe_wsum_add_st_{K}_{D}_{M}_{col0}_{d_s}_{sh_gate_stride}_{sh_gate_offset}_{int(has_pb)}"
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  m_eff_expr = f"min({M}, pos_buf[1])" if has_pb else f"{M}"
+  src = _LDG_NC_HELPERS + _MOE_WEIGHTED_SUM_ADD_STRIPE_TMPL.format(
+    name=name, K=K, D=D, COL0=col0, D_S=d_s,
+    sg_stride=sh_gate_stride, sg_off=sh_gate_offset,
+    pb_param=pb_param, m_eff_expr=m_eff_expr, M=M,
+  )
+  return name, src
 
 
 _PLE_NVFP4_DECODE_TMPL = """
@@ -13185,7 +13252,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
 _NVFP4_MOE_TILED_BF16TC_DOWN_O128_T64_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
-    float* __restrict__ out,
+    float* __restrict__ out,{dep_param}
     const unsigned char* __restrict__ wd_u8,
     const unsigned char* __restrict__ sd_u8,
     const float* __restrict__ s2d,
@@ -13199,7 +13266,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int TILE_M = 64;
   constexpr int MT_MAX = 4;
   constexpr int K_CHUNKS = I / 128;
-  constexpr int NUM_SUBS = I / 16;
+  constexpr int NUM_SUBS = I / 16;{dep_use}
 
   int tile_id = blockIdx.y;
   if (tile_id >= tile_count[0]) return;
@@ -13214,7 +13281,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   int lane = tid & 31;
   int gq = lane >> 2;
   int lt = lane & 3;
-  int n0 = blockIdx.x * 128;
+  int n0 = {col0_off} + blockIdx.x * 128;
   int o_warp = n0 + warp * 16;
   int rn0 = o_warp + gq;
   int rn1 = o_warp + 8 + gq;
@@ -13344,7 +13411,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
 _NVFP4_MOE_TILED_BF16TC_DOWN_O128_T128_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
-    float* __restrict__ out,
+    float* __restrict__ out,{dep_param}
     const unsigned char* __restrict__ wd_u8,
     const unsigned char* __restrict__ sd_u8,
     const float* __restrict__ s2d,
@@ -13358,7 +13425,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   constexpr int TILE_M = 128;
   constexpr int MT_MAX = 8;
   constexpr int K_CHUNKS = I / 128;
-  constexpr int NUM_SUBS = I / 16;
+  constexpr int NUM_SUBS = I / 16;{dep_use}
 
   int tile_id = blockIdx.y;
   if (tile_id >= tile_count[0]) return;
@@ -13373,7 +13440,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   int lane = tid & 31;
   int gq = lane >> 2;
   int lt = lane & 3;
-  int n0 = blockIdx.x * 128;
+  int n0 = {col0_off} + blockIdx.x * 128;
   int o_warp = n0 + warp * 16;
   int rn0 = o_warp + gq;
   int rn1 = o_warp + 8 + gq;
@@ -13513,37 +13580,56 @@ def build_nvfp4_moe_tiled_bf16tc_gu_bf16_src(O: int, I: int, K: int, tile_m: int
   return name, src
 
 
-def build_nvfp4_moe_tiled_bf16tc_down_o128_src(O: int, I: int, K: int = 8, tile_m: int = 128) -> tuple[str, str]:
+def _build_nvfp4_moe_tiled_bf16tc_down_o128_src_impl(
+    name: str, O: int, I: int, K: int, tile_m: int, col0: int, dst_stride: int, striped: bool,
+) -> tuple[str, str]:
   assert O % 128 == 0 and I % 256 == 0 and tile_m in (64, 128)
-  name = f"q4_nvfp4_moe_t{tile_m}_bf16tc_dn_o128_det_{O}_{I}_{K}"
+  dep_param = "\n    const float* __restrict__ dep_out," if striped else ""
+  dep_use = "\n  (void)dep_out;" if striped else ""
+  col0_off = str(col0)
+  dst_expr = f"out + (unsigned long long)p * {dst_stride} + blockIdx.x * 128" if striped else f"out + (unsigned long long)p * O + n0"
   if tile_m == 64:
     tmpl = _NVFP4_MOE_TILED_BF16TC_DOWN_O128_T64_TMPL
     epi = (
       "for (int r = warp; r < cnt; r += 8) {\n"
       "    int p = sh_pair[r];\n"
-      "    float* dst = out + (unsigned long long)p * O + n0;\n"
+      f"    float* dst = {dst_expr};\n"
       "    dst[lane]      = smem.sh_out[r][lane] * sc_d;\n"
       "    dst[lane + 32] = smem.sh_out[r][lane + 32] * sc_d;\n"
       "    dst[lane + 64] = smem.sh_out[r][lane + 64] * sc_d;\n"
       "    dst[lane + 96] = smem.sh_out[r][lane + 96] * sc_d;\n"
       "  }"
     )
-    body = tmpl.format(name=name, O=O, I=I, K=K, epilogue=epi)
+    body = tmpl.format(name=name, O=O, I=I, K=K, dep_param=dep_param, dep_use=dep_use, col0_off=col0_off, epilogue=epi)
   else:
     tmpl = _NVFP4_MOE_TILED_BF16TC_DOWN_O128_T128_TMPL
     sepi = (
       "for (int r = warp; r < slab_rows; r += 8) {\n"
       "        int p = sh_pair[slab_base + r];\n"
-      "        float* dst = out + (unsigned long long)p * O + n0;\n"
+      f"        float* dst = {dst_expr};\n"
       "        dst[lane]      = smem.sh_out[r][lane] * sc_d;\n"
       "        dst[lane + 32] = smem.sh_out[r][lane + 32] * sc_d;\n"
       "        dst[lane + 64] = smem.sh_out[r][lane + 64] * sc_d;\n"
       "        dst[lane + 96] = smem.sh_out[r][lane + 96] * sc_d;\n"
       "      }"
     )
-    body = tmpl.format(name=name, O=O, I=I, K=K, slab_epilogue=sepi)
+    body = tmpl.format(name=name, O=O, I=I, K=K, dep_param=dep_param, dep_use=dep_use, col0_off=col0_off, slab_epilogue=sepi)
   src = _COMMON_DECODE_HELPERS + _TC_MMA_HELPER + _HW_FP4_HELPER + _NVFP4_TC_HELPER + body
   return name, src
+
+
+def build_nvfp4_moe_tiled_bf16tc_down_o128_src(O: int, I: int, K: int = 8, tile_m: int = 128) -> tuple[str, str]:
+  name = f"q4_nvfp4_moe_t{tile_m}_bf16tc_dn_o128_det_{O}_{I}_{K}"
+  return _build_nvfp4_moe_tiled_bf16tc_down_o128_src_impl(name, O, I, K, tile_m, 0, O, striped=False)
+
+
+def build_nvfp4_moe_tiled_bf16tc_down_o128_stripe_src(
+    O: int, I: int, K: int, col0: int, d_s: int, tile_m: int = 128,
+) -> tuple[str, str]:
+  """Build CUDA source for one column stripe of W4A16 BF16-TC MoE Down outputting to (M*K, d_s)."""
+  assert d_s % 128 == 0 and col0 % 128 == 0 and col0 + d_s <= O
+  name = f"q4_nvfp4_moe_t{tile_m}_bf16tc_dn_st_{O}_{I}_{K}_{col0}_{d_s}"
+  return _build_nvfp4_moe_tiled_bf16tc_down_o128_src_impl(name, O, I, K, tile_m, col0, d_s, striped=True)
 
 
 def cuda_nvfp4_moe_tiled_bf16tc_gu_bf16(
@@ -13611,6 +13697,80 @@ def cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in(
   return out.custom_kernel(
     wd_u8, sd_u8, s2d, m_c, sorted_pairs, tile_meta, tile_count, fxn=fxn
   )[0]
+
+
+def cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped(
+    wd_u8: Tensor, sd_u8: Tensor, s2d: Tensor,
+    mid_rank_bf16: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
+    weights: Tensor, sh_out: Tensor, sh_gate: Tensor,
+    E: int, K: int, M: int, tile_m: int = 128, stripes: int = 8,
+    sh_gate_stride: int = 1, sh_gate_offset: int = 0,
+    pos_buf: Tensor | None = None,
+    d_stripe_buf: Tensor | None = None,
+    out_buf: Tensor | None = None,
+) -> Tensor:
+  """L2-resident column-striped MoE Down + top-k weighted sum + shared residual add (exact k=0..K-1 order)."""
+  dev = wd_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_hw_fp4(dev), f"Blackwell HW FP4 support required for cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped, got {dev}"
+  O = int(wd_u8.shape[1])
+  I = int(wd_u8.shape[2]) * 2
+  assert int(sh_out.shape[0]) == M and int(sh_out.shape[1]) == O
+  assert stripes >= 1 and O % stripes == 0
+  d_s = O // stripes
+  d_s4 = d_s // 4
+  assert d_s % 128 == 0 and d_s <= 1024 and 256 % d_s4 == 0 and I % 256 == 0 and tile_m in (64, 128)
+
+  m_c = _as_contig(mid_rank_bf16, dtypes.uint16)
+  w_c = _as_contig(weights, dtypes.float32)
+  s_c = _as_contig(sh_out, dtypes.float32)
+  g_c = _as_contig(sh_gate, dtypes.float32)
+  ds_cur = d_stripe_buf if d_stripe_buf is not None else Tensor.empty((M * K, d_s), dtype=dtypes.float32, device=dev)
+  out_cur = out_buf if out_buf is not None else Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  assert int(ds_cur.shape[0]) == M * K and int(ds_cur.shape[1]) == d_s
+  assert int(out_cur.shape[0]) == M and int(out_cur.shape[1]) == O
+
+  has_pb = pos_buf is not None
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+  max_tiles = int(tile_meta.shape[0])
+  g0_dn = d_s // 128
+  rows_per_cta = 256 // d_s4
+  g0_ws = ceildiv(M, rows_per_cta)
+  est_dn = Estimates(ops=M * K * d_s * I * 2, mem=E * d_s * (I // 2 + I // 16))
+  est_ws = Estimates(ops=M * d_s * (2 * K + 3), mem=M * d_s * (K + 2) * 4)
+
+  for s_idx in range(stripes):
+    col0 = s_idx * d_s
+    n_dn, src_dn = build_nvfp4_moe_tiled_bf16tc_down_o128_stripe_src(O, I, K, col0, d_s, tile_m=tile_m)
+    lib_dn = _compile_cuda_fp4(dev, n_dn, src_dn)
+
+    def fxn_dn(*uops: UOp, _lib=lib_dn, _name=n_dn, _src=src_dn, _est=est_dn) -> UOp:
+      sink = UOp.sink(
+        *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(g0_dn, "gidx0"), UOp.special(max_tiles, "gidx1"),
+        arg=KernelInfo(name=_name, estimates=_est),
+      )
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=_src), UOp(Ops.BINARY, arg=_lib)))
+
+    ds_cur = ds_cur.custom_kernel(
+      out_cur, wd_u8, sd_u8, s2d, m_c, sorted_pairs, tile_meta, tile_count, fxn=fxn_dn,
+    )[0]
+
+    n_ws, src_ws = build_moe_weighted_sum_add_stripe_src(
+      K, O, M, col0, d_s, sh_gate_stride, sh_gate_offset, has_pb,
+    )
+    lib_ws = _compile_cuda(dev, n_ws, src_ws)
+
+    def fxn_ws(*uops: UOp, _lib=lib_ws, _name=n_ws, _src=src_ws, _est=est_ws) -> UOp:
+      sink = UOp.sink(
+        *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(g0_ws, "gidx0"),
+        arg=KernelInfo(name=_name, estimates=_est),
+      )
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=_src), UOp(Ops.BINARY, arg=_lib)))
+
+    res_ws = out_cur.custom_kernel(ds_cur, w_c, s_c, g_c, *extra, fxn=fxn_ws)
+    out_cur, ds_cur = res_ws[0], res_ws[1]
+
+  return out_cur
 
 
 _MOE_GROUP_SORT_TILES_XBF16_TMPL = """
@@ -20633,6 +20793,9 @@ def get_kernel_sources() -> dict[str, str]:
       name="q38_moe_wsum_add_1c_8_2048_257_256_512_1", threads=512, K=8, d4=512, sg_stride=257, sg_off=256,
       pb_param=",\n    const int* __restrict__ pos_buf", pb_guard="if (r >= pos_buf[1]) return;",
     ),
+    "nvfp4_moe_t64_bf16tc_dn_stripe": build_nvfp4_moe_tiled_bf16tc_down_o128_stripe_src(2048, 512, 8, 0, 256, tile_m=64)[1],
+    "nvfp4_moe_t128_bf16tc_dn_stripe": build_nvfp4_moe_tiled_bf16tc_down_o128_stripe_src(2048, 512, 8, 0, 256, tile_m=128)[1],
+    "moe_wsum_add_stripe": build_moe_weighted_sum_add_stripe_src(8, 2048, 1024, 0, 256, 257, 256, True)[1],
     "quant_mxfp8_512_opt": build_quant_mxfp8_src(1024, 512, 1, True)[1],
     "conv1d_silu_par_1024": build_causal_conv1d_silu_inplace_src(1, 1024, 8192, 4, 1, 12352, use_slot_id=True)[1],
     "gdn_cprep_wy_smemq_64": build_gdn_chunkwise_srcs(64, 16, 32, 12352, 12288, 12320, use_slot_id=True)[1],

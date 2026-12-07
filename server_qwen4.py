@@ -56,6 +56,7 @@ from model_qwen4 import (
   sample_logits,
 )
 from ple_nvme import batch_row_ids, count_resident_pages
+from prefix_radix import BLOCK_TOKENS
 from tokenizer_qwen4 import Qwen4Tokenizer, load_qwen4_tokenizer
 from vision_qwen4 import (
   compute_interleaved_mrope_cos_sin,
@@ -310,6 +311,8 @@ class _GenRequest:
   prefill_reset_slot: bool = True
   prefill_sync_mtp: bool = False
   prefill_sync_dflash2: bool = False
+  prefill_split_offs: list[int] = field(default_factory=list)
+  prefill_dflash2_ends: list[int] = field(default_factory=list)
   seen_tokens: set[int] = field(default_factory=set)
   mtp_eligible: bool = False
   dflash2_eligible: bool = False
@@ -361,7 +364,7 @@ class Qwen4ServerEngine:
     default_top_p: float = 0.95,
     default_top_k: int = 20,
     draft_lm_head_mode: str = "nvfp4",
-    max_checkpoints: int = 16,
+    max_checkpoints: int = 48,
     max_checkpoint_gb: float = 4.0,
     min_prefix_cache_tokens: int = 64,
     prefix_ssd_dir: Path | None = None,
@@ -858,7 +861,8 @@ class Qwen4ServerEngine:
     if off < 0 or off >= T:
       return
     chunk = self.model.prefill_chunk_size
-    sub = req.prefill_suffix[off:min(T, off + chunk)]
+    max_end = req.prefill_split_offs[0] if req.prefill_split_offs else T
+    sub = req.prefill_suffix[off:min(T, off + chunk, max_end)]
     n_prev = len(ple_m["multipliers"]) - 1
     hist = list(self.model.token_histories[req.slot][-n_prev:]) if n_prev > 0 else []
     rids = batch_row_ids(
@@ -1012,11 +1016,23 @@ class Qwen4ServerEngine:
       and req.presence_penalty == 0.0
     )
 
+  def _capture_split_checkpoint(self, slot: int) -> None:
+    if not self.prefix_cache.enabled:
+      return
+    try:
+      ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.max_bytes)
+      if ckpt is not None:
+        self.prefix_cache.put(ckpt, is_split=True)
+    except Exception as e:
+      print(f"[server] split prefix checkpoint capture skipped on slot {slot}: {e}", flush=True)
+
   def _finalize_prefill_req(self, req: _GenRequest, logits_np: np.ndarray, *, capture_ckpt: bool) -> None:
     if self._prefilling_req is req:
       self._prefilling_req = None
     slot = req.slot
     req.prefill_suffix = None
+    req.prefill_split_offs.clear()
+    req.prefill_dflash2_ends.clear()
     req.pixel_values = None
     req.image_grid_thw = None
     req.image_embeds = None
@@ -1079,6 +1095,7 @@ class Qwen4ServerEngine:
         return
       assert req.prefill_suffix is not None
       preloaded_ple = self._take_chunk_ple_prefetch(req)
+      split_off = req.prefill_split_offs[0] if req.prefill_split_offs else None
       try:
         new_off, logits_t = self.model.prefill_slot_one_chunk(
           req.slot,
@@ -1089,6 +1106,8 @@ class Qwen4ServerEngine:
           sync_dflash2=req.prefill_sync_dflash2,
           preloaded_ple_raw=preloaded_ple,
           image_embeds=req.image_embeds,
+          max_end=split_off,
+          dflash2_target_ends=req.prefill_dflash2_ends or None,
         )
         req.prefill_tokens_run += (new_off - req.prefill_offset)
         req.prefill_offset = new_off
@@ -1104,6 +1123,12 @@ class Qwen4ServerEngine:
         self._prefilling_req = None
         self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
       else:
+        if split_off is not None and new_off >= split_off:
+          req.prefill_split_offs.pop(0)
+          self.model.sync_prefill_slot_for_checkpoint(
+            req.slot, sync_mtp=req.prefill_sync_mtp, sync_dflash2=req.prefill_sync_dflash2,
+          )
+          self._capture_split_checkpoint(req.slot)
         self._start_chunk_ple_prefetch(req)
       return
 
@@ -1136,6 +1161,20 @@ class Qwen4ServerEngine:
       )
       if (self.prefix_cache.enabled and not req.is_multimodal) else None
     )
+    split_abs: int | None = None
+    if self.prefix_cache.enabled and not req.is_multimodal:
+      cached_len_cand = len(ckpt.tokens) if ckpt is not None else 0
+      split_min = max(BLOCK_TOKENS, self.min_prefix_cache_tokens)
+      split_abs = self.prefix_cache.find_split_target(
+        req.prompt_ids,
+        min_prefix=split_min,
+        matched_len=cached_len_cand,
+        min_gain=BLOCK_TOKENS,
+        require_mtp=self.use_mtp,
+        require_dflash2=self.use_dflash2,
+      )
+      if len(req.prompt_ids) >= split_min:
+        self.prefix_cache.record_prompt(req.prompt_ids)
 
     try:
       if req.is_multimodal and req.pixel_values is not None and req.image_embeds is None:
@@ -1146,6 +1185,7 @@ class Qwen4ServerEngine:
         cached_len = len(ckpt.tokens)
         req.cached_tokens = cached_len
         suffix = req.prompt_ids[cached_len:]
+        split_cps = [split_abs] if (split_abs is not None and cached_len < split_abs < len(req.prompt_ids)) else None
         if not suffix:
           logits_t = self.model.restore_slot_checkpoint(
             slot, ckpt, next_token=None, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
@@ -1160,6 +1200,8 @@ class Qwen4ServerEngine:
           logits_t = self.model.prefill_slot(
             slot, suffix, reset_slot=False, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
             cancel_check=req.cancel_ev.is_set,
+            checkpoint_positions=split_cps,
+            on_checkpoint=(lambda _cp, s=slot: self._capture_split_checkpoint(s)) if split_cps else None,
           )
           req.prefill_tokens_run = len(suffix)
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
@@ -1169,7 +1211,10 @@ class Qwen4ServerEngine:
         req.prefill_reset_slot = False
         req.prefill_sync_mtp = self.use_mtp
         req.prefill_sync_dflash2 = self.use_dflash2
+        req.prefill_split_offs = [split_abs - cached_len] if split_cps else []
+        req.prefill_dflash2_ends = [split_abs, len(req.prompt_ids)] if split_cps else []
       else:
+        split_cps = [split_abs] if (split_abs is not None and 0 < split_abs < len(req.prompt_ids)) else None
         if not self._active:
           logits_t = self.model.prefill_slot(
             slot, req.prompt_ids, reset_slot=True, sync_mtp=self.use_mtp, sync_dflash2=self.use_dflash2,
@@ -1178,6 +1223,8 @@ class Qwen4ServerEngine:
             mrope_cos=req.mrope_cos,
             mrope_sin=req.mrope_sin,
             next_rope_pos=req.next_rope_pos,
+            checkpoint_positions=split_cps,
+            on_checkpoint=(lambda _cp, s=slot: self._capture_split_checkpoint(s)) if split_cps else None,
           )
           req.prefill_tokens_run = len(req.prompt_ids)
           self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
@@ -1187,9 +1234,12 @@ class Qwen4ServerEngine:
         req.prefill_reset_slot = True
         req.prefill_sync_mtp = self.use_mtp
         req.prefill_sync_dflash2 = self.use_dflash2
+        req.prefill_split_offs = [split_abs] if split_cps else []
+        req.prefill_dflash2_ends = [split_abs, len(req.prompt_ids)] if split_cps else []
 
       # Active decoding exists -> run first chunk now, yield remaining chunks between decode steps
       assert req.prefill_suffix is not None
+      first_split_off = req.prefill_split_offs[0] if req.prefill_split_offs else None
       new_off, logits_t = self.model.prefill_slot_one_chunk(
         slot,
         req.prefill_suffix,
@@ -1201,12 +1251,20 @@ class Qwen4ServerEngine:
         mrope_cos=req.mrope_cos,
         mrope_sin=req.mrope_sin,
         next_rope_pos=req.next_rope_pos,
+        max_end=first_split_off,
+        dflash2_target_ends=req.prefill_dflash2_ends or None,
       )
       req.prefill_tokens_run = new_off
       req.prefill_offset = new_off
       if logits_t is not None:
         self._finalize_prefill_req(req, logits_t.numpy().reshape(-1), capture_ckpt=True)
       else:
+        if first_split_off is not None and new_off >= first_split_off:
+          req.prefill_split_offs.pop(0)
+          self.model.sync_prefill_slot_for_checkpoint(
+            slot, sync_mtp=req.prefill_sync_mtp, sync_dflash2=req.prefill_sync_dflash2,
+          )
+          self._capture_split_checkpoint(slot)
         self._prefilling_req = req
         self._start_chunk_ple_prefetch(req)
     except PrefillCancelledError:
@@ -2236,7 +2294,7 @@ def main() -> None:
   ap.add_argument("--default-thinking-temperature", type=float, default=None)
   ap.add_argument("--default-top-p", type=float, default=0.95)
   ap.add_argument("--default-top-k", type=int, default=20)
-  ap.add_argument("--max-checkpoints", type=int, default=16)
+  ap.add_argument("--max-checkpoints", type=int, default=48)
   ap.add_argument("--max-checkpoint-gb", type=float, default=4.0)
   ap.add_argument("--min-prefix-cache-tokens", type=int, default=64)
   ap.add_argument("--prefix-ssd-dir", type=Path, default=None)

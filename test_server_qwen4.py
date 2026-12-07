@@ -845,6 +845,214 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       model.close()
       ple_bin.unlink(missing_ok=True)
 
+  def test_06_prefix_split_checkpoints_idle_and_concurrent_parity(self):
+    tok = _build_synthetic_tokenizer(1024)
+    model, ple_bin = _build_synthetic_4l(seed=2061, max_context=2048, prefill_chunk=256, with_mtp=False)
+    df_dir = Path(__file__).resolve().parent / ".test_scratch" / "synth_df2_split_test"
+    if df_dir.exists():
+      shutil.rmtree(df_dir)
+    rng = np.random.default_rng(202612061)
+    # Use sliding_window=128 so prompts > 512 test split-point DFlash2 window gating across skipped chunks
+    _make_synth_dflash2_dir(
+      df_dir, rng, n_layers=2, hidden_size=2048, inter_size=6144,
+      vocab_size=model.cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=128, is_causal=True,
+    )
+    model.attach_dflash2(df_dir, weight_fmt="mxfp8")
+
+    # Build shared system prefix (>= 384 / >= 520 tokens) + distinct user suffixes (~160 tokens each)
+    shared_sys_1 = " ".join(f"s{i % 19}" for i in range(115))
+    suf_b = " ".join(f"b{i % 23}" for i in range(45))
+    suf_c = " ".join(f"c{i % 29}" for i in range(45))
+    suf_d = " ".join(f"d{i % 31}" for i in range(45))
+
+    shared_sys_2 = " ".join(f"k{i % 17}" for i in range(160))
+    suf_e = " ".join(f"e{i % 19}" for i in range(45))
+    suf_f = " ".join(f"f{i % 23}" for i in range(45))
+    suf_g = " ".join(f"g{i % 37}" for i in range(45))
+
+    def _msg_pair(sys_txt: str, usr_txt: str) -> list[dict]:
+      return [{"role": "system", "content": sys_txt}, {"role": "user", "content": usr_txt}]
+
+    def _render_text(toks: list[int]) -> str:
+      parser = Qwen4TokenStreamParser(tok, expect_think=False)
+      out_s: list[str] = []
+      for tid in toks:
+        if tid in {tok.eos_id, tok.eot_id}:
+          break
+        for k, v in parser.feed_token(int(tid)):
+          if k == "content":
+            out_s.append(str(v))
+      for k, v in parser.finish():
+        if k == "content":
+          out_s.append(str(v))
+      return "".join(out_s)
+
+    p_ab = tok.render_messages(_msg_pair(shared_sys_1, suf_b), add_generation_prompt=True, reasoning_effort="off")
+    p_ac = tok.render_messages(_msg_pair(shared_sys_1, suf_c), add_generation_prompt=True, reasoning_effort="off")
+    p_ad = tok.render_messages(_msg_pair(shared_sys_1, suf_d), add_generation_prompt=True, reasoning_effort="off")
+    lcp_1 = next(i for i, (a, b) in enumerate(zip(p_ab, p_ac)) if a != b)
+    expected_split_1 = (lcp_1 // 64) * 64
+    self.assertGreaterEqual(expected_split_1, 384)
+    self.assertEqual(next(i for i, (a, b) in enumerate(zip(p_ab, p_ad)) if a != b), lcp_1)
+    cold_ad = _render_text(model.generate_greedy(p_ad, max_new_tokens=10, stop_ids={tok.eos_id, tok.eot_id})["tokens"])
+
+    p_ae = tok.render_messages(_msg_pair(shared_sys_2, suf_e), add_generation_prompt=True, reasoning_effort="off")
+    p_af = tok.render_messages(_msg_pair(shared_sys_2, suf_f), add_generation_prompt=True, reasoning_effort="off")
+    p_ag = tok.render_messages(_msg_pair(shared_sys_2, suf_g), add_generation_prompt=True, reasoning_effort="off")
+    lcp_2 = next(i for i, (a, b) in enumerate(zip(p_ae, p_af)) if a != b)
+    expected_split_2 = (lcp_2 // 64) * 64
+    self.assertGreaterEqual(expected_split_2, 512)  # Spans multiple 256-tok chunks
+    self.assertEqual(next(i for i, (a, b) in enumerate(zip(p_ae, p_ag)) if a != b), lcp_2)
+    cold_ag = _render_text(model.generate_greedy(p_ag, max_new_tokens=10, stop_ids={tok.eos_id, tok.eot_id})["tokens"])
+
+    engine = Qwen4ServerEngine(
+      model,
+      tok,
+      model_alias="qwen4-synth-split",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_adaptive_tv=True,
+      ple_bin_path=ple_bin,
+      default_reasoning_effort="off",
+      default_max_tokens=12,
+      default_temperature=0.0,
+      min_prefix_cache_tokens=64,
+    )
+    srv = None
+    srv_thread = None
+    try:
+      engine.warmup()
+      engine.start()
+      srv = create_http_server("127.0.0.1", 0, engine)
+      port = int(srv.server_address[1])
+      srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      srv_thread.start()
+
+      # 1. Idle path: A+B (cold, no split) -> A+C (triggers split at lcp_1) -> A+D (hits lcp_1, exact parity)
+      st, r_ab = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_1, suf_b),
+        "max_tokens": 10, "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(int(r_ab["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      self.assertEqual(engine.prefix_cache.stats()["split_checkpoints_captured"], 0)
+
+      st, r_ac = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_1, suf_c),
+        "max_tokens": 10, "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(int(r_ac["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      self.assertEqual(engine.prefix_cache.stats()["split_checkpoints_captured"], 1)
+
+      st, r_ad = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_1, suf_d),
+        "max_tokens": 10, "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(int(r_ad["usage"]["prompt_tokens_details"]["cached_tokens"]), expected_split_1)
+      self.assertEqual(r_ad["choices"][0]["message"]["content"], cold_ad)
+
+      # 2. Concurrent prefill_slot_one_chunk path (A2+E, active short decode + A2+F split -> A2+G hit)
+      engine.prefix_cache.clear()
+      splits_before = engine.prefix_cache.stats()["split_checkpoints_captured"]
+      st, r_ae = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_2, suf_e),
+        "max_tokens": 8, "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(engine.prefix_cache.stats()["split_checkpoints_captured"], splits_before)
+
+      with ThreadPoolExecutor(max_workers=2) as pool:
+        f_dec = pool.submit(_http_json, port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-synth-split", "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 64, "temperature": 0.0,
+        })
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline:
+          if engine._active:
+            break
+          time.sleep(0.002)
+        f_split = pool.submit(_http_json, port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_2, suf_f),
+          "max_tokens": 8, "temperature": 0.0,
+        })
+        st_d, _ = f_dec.result()
+        st_f, r_af = f_split.result()
+      self.assertEqual(st_d, 200)
+      self.assertEqual(st_f, 200)
+      self.assertEqual(int(r_af["usage"]["prompt_tokens_details"]["cached_tokens"]), 0)
+      self.assertEqual(engine.prefix_cache.stats()["split_checkpoints_captured"], splits_before + 1)
+
+      st, r_ag = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-synth-split", "messages": _msg_pair(shared_sys_2, suf_g),
+        "max_tokens": 10, "temperature": 0.0,
+      })
+      self.assertEqual(st, 200)
+      self.assertEqual(int(r_ag["usage"]["prompt_tokens_details"]["cached_tokens"]), expected_split_2)
+      self.assertEqual(r_ag["choices"][0]["message"]["content"], cold_ag)
+
+      st_h, health = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h, 200)
+      self.assertEqual(health["prefix_cache"]["max_entries"], 48)
+      self.assertEqual(health["ple_mincore_pages"], 0)
+    finally:
+      if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+      if srv_thread is not None:
+        srv_thread.join(timeout=5.0)
+      engine.close()
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+      if df_dir.exists():
+        shutil.rmtree(df_dir, ignore_errors=True)
+
+    # 3. Direct model-level MTP split checkpoint parity (prefill_slot + prefill_slot_one_chunk)
+    model_mtp, ple_mtp = _build_synthetic_4l(seed=2062, max_context=768, prefill_chunk=128, with_mtp=True)
+    try:
+      p_mtp = [50 + (i % 180) for i in range(380)]
+      lg_ref = model_mtp.prefill_slot(0, p_mtp, reset_slot=True, sync_mtp=True).numpy().reshape(-1).copy()
+      tok0_ref = int(np.argmax(lg_ref))
+      model_mtp.seed_mtp_slot(0, tok0_ref)
+      gen_ref = [tok0_ref]
+      while len(gen_ref) < 6:
+        em_r, _, _ = model_mtp.mtp_decode_batch_step([0])
+        gen_ref.extend(em_r[0])
+
+      captured_cps: list[object] = []
+      lg_split = model_mtp.prefill_slot(
+        0, p_mtp, reset_slot=True, sync_mtp=True, checkpoint_positions=[192],
+        on_checkpoint=lambda _cp: captured_cps.append(model_mtp.capture_slot_checkpoint(0)),
+      ).numpy().reshape(-1).copy()
+      self.assertEqual(len(captured_cps), 1)
+      self.assertTrue(np.allclose(lg_split, lg_ref, atol=1e-5))
+      self.assertEqual(int(np.argmax(lg_split)), tok0_ref)
+
+      # Restore from split checkpoint at 192 and verify remaining suffix via prefill_slot_one_chunk + MTP decode
+      ckpt_192 = captured_cps[0]
+      suf_mtp = p_mtp[192:]
+      model_mtp.restore_slot_checkpoint(0, ckpt_192, next_token=suf_mtp[0], sync_mtp=True)
+      off_c, lg_c = model_mtp.prefill_slot_one_chunk(0, suf_mtp, 0, reset_slot=False, sync_mtp=True, max_end=128)
+      self.assertEqual(off_c, 128)
+      self.assertIsNone(lg_c)
+      model_mtp.sync_prefill_slot_for_checkpoint(0, sync_mtp=True)
+      off_c2, lg_c2 = model_mtp.prefill_slot_one_chunk(0, suf_mtp, off_c, reset_slot=False, sync_mtp=True)
+      self.assertEqual(off_c2, len(suf_mtp))
+      self.assertIsNotNone(lg_c2)
+      self.assertTrue(np.allclose(lg_c2.numpy().reshape(-1), lg_ref, atol=1e-5))
+      t0_c = int(np.argmax(lg_c2.numpy().reshape(-1)))
+      model_mtp.seed_mtp_slot(0, t0_c)
+      out_mtp = [t0_c]
+      while len(out_mtp) < 6:
+        em, _, _ = model_mtp.mtp_decode_batch_step([0])
+        out_mtp.extend(em[0])
+      self.assertEqual(out_mtp[:6], gen_ref[:6])
+    finally:
+      model_mtp.close()
+      ple_mtp.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

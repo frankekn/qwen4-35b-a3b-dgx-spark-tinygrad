@@ -74,7 +74,7 @@ End-to-end HTTP `9K` cold TTFT (`9,028` prompt tokens, `dropped_caches=true`, `P
 
 ### D. `v0.4.0` Lossless `1K`/`9K` Prefill Optimization (`1.15x–1.26x` over `v0.3.0`, Deterministic `sm_121a`)
 
-Measured apples-to-apples on the full 40-layer model (`max_context=32768`, `prefill_chunk=1024`, lossless `fp16` QSA KV, `PLE mincore_pages = 0`) against `v0.3.0` (`98e2262`):
+Measured apples-to-apples on the full 40-layer model (`max_context=12288`, `prefill_chunk=1024`, lossless `fp16` QSA KV, host embedding and PLE lookup precomputed before chunk CUDA-event timing, `PLE mincore_pages = 0`) against `v0.3.0` (`98e2262`):
 
 | Benchmark Stage | `v0.3.0` Baseline | `v0.4.0` Integrated | Speedup |
 |---|---:|---:|---:|
@@ -125,6 +125,35 @@ Measured apples-to-apples on the full 40-layer model (`max_context=12288`, `batc
 | **`T=0.9` (`pp0`)** | `214.87` (`48.87 ms`) | `174.76` (`65.25 ms`) | `214.55` (`49.36 ms`) | **`215.78`** (`67.81 ms`, **`+0.4%`**, `acc=2.71`) | Eliminates `T_v=8` `B=4` `T=0.9` deficit |
 
 Sparse QSA `>2048` (`2,100`-token prompt -> `32` greedy tokens): exact match against `B=1` baseline for `linear`, `tree4`, and `tree8` (`sha256` prefix `312f751f8d6fbb43`). Unbiasedness & kernel audit: 50,000-trial CPU (`test_14`) and GPU (`test_15`) Monte Carlo checks both pass at `L1 < 0.025`; `T_v=4` conv1d/GDN/QSA & C `q4_ple_batch_tree_row_ids` pass (`test_16`); `186/186` audited `sm_121a` kernels in `get_kernel_sources()` compile at `0B/0B` PTXAS spills; and `eval_gb10.py --mode fast` passes (`nontie_min_cos=0.999977`, `b1 fixed8/adaptive exact64/96=true`, `PLE mincore_pages=0`).
+
+### F. `v0.5.1` Shared-Prefix Split Checkpointing & Column-Striped MoE Prefill (Lossless)
+
+#### 1. Shared-Prefix Split-Point Checkpointing (`align=64`, HTTP E2E `40L`)
+
+Measured on the full 40-layer HTTP server (`server_qwen4.py`, `max_context=12288`, `prefill_chunk=1024`, `max_batch=1`, `MXFP8+nvfp4` DFlash2 tree, `fp16` KV, `max_checkpoints=48`, `PLE mincore_pages = 0`) across `3,840`-token prompts sharing an identical `3,072`-token prefix (`A+B`, `A+C`, `A+D`; `max_tokens=32`, `temperature=0.0`):
+
+| HTTP Request | Prompt (`Prefix+Suffix`) | Recovered Tokens | Split Checkpoint Capture | Restore Time | Streaming HTTP TTFT | Total Wall |
+|---|---|---:|---:|---:|---:|---:|
+| **`Req 1` (`A+B`)** | `3,072 + 768` | `0` | `—` (end `43.85 ms`) | `—` | `1,250.18 ms` | `1,395.53 ms` |
+| **`Req 2` (`A+C`)** | `3,072 + 768` | `0` | **`10.39 ms`** @ `3,072` (`+11.4 ms` end) | `—` | `1,220.51 ms` | `1,363.88 ms` |
+| **`Req 3` Warm (`A+D`)** | `3,072 + 768` | **`3,072`** | `—` (end `32.88 ms`) | **`7.74 ms`** | **`344.18 ms`** | **`490.51 ms`** |
+| **`Req 3` Cold (`A+D`)** | `3,072 + 768` (cleared) | `0` | `—` (end `10.98 ms`) | `—` | `1,186.65 ms` | `1,330.45 ms` |
+
+Result: detecting shared divergence across requests and snapping to GDN's `64`-token TF32 WY boundary turns KV-deduplicated prefixes (`185.62 MB` saved) into real GPU prefill skips, cutting streaming TTFT from **`1,186.65 ms`** to **`344.18 ms`** (**`3.45x`**, **`-842.47 ms`**) with **`32/32` exact greedy parity** (`Req 3` warm == cold).
+
+#### 2. L2-Resident `S=8` Column-Striped MoE `down_o128 + wsum_add` (`40L`, Bit-Exact)
+
+Striping `cuda_nvfp4_moe_tiled_bf16tc_down_o128` + `cuda_moe_weighted_sum_add` into `S=8` column slices (`D_S=256`, single shared `8 MiB` FP32 `d_stripe` buffer, strict `k=0..7` summation order) eliminates `64 MiB/layer` (`5 GiB` logical traffic over `40L`) of off-chip FP32 DRAM intermediate round-trips during CUDA Graph prefill (`M >= 128`):
+
+| Benchmark Stage (`40L`, `chunk=1024`) | `v0.5.0` Baseline | `S=8` Striped MoE | Delta / Speedup |
+|---|---:|---:|---:|
+| **`real_1k` (`1,024` tok, `sp=0` median)** | `311.18 ms` (`3,290.7 tok/s`) | **`301.30 ms` (`3,398.6 tok/s`)** | **`-9.88 ms`** (`1.033x`) |
+| **`syn_1k` (`1,024` tok, `sp=0` median)** | `299.01 ms` (`3,424.6 tok/s`) | **`286.97 ms` (`3,568.3 tok/s`)** | **`-12.03 ms`** (`1.042x`) |
+| **`real_9k` (`9,150` tok, CUDA event sum)** | `2,934.82 ms` (`3,117.7 tok/s`) | **`2,860.22 ms` (`3,199.1 tok/s`)** | **`-74.60 ms`** |
+| **`real_9k` (`9,150` tok, wall median)** | `2,943.28 ms` | **`2,861.56 ms`** | **`-81.72 ms`** |
+| **`syn_9k` (`9,150` tok, CUDA event sum)** | `2,812.01 ms` (`3,253.9 tok/s`) | **`2,719.82 ms` (`3,364.2 tok/s`)** | **`-92.19 ms`** |
+
+Lossless parity & scope decisions: `2,560`-token logits vs `v0.5.0` `cos=1.0, max_abs=0.0`; `real_1k` `cos=1.0, max_abs=0.0`; `chunk=256` (`tile_m=64`) vs `chunk=1024` (`tile_m=128`) `cos=1.0, max_abs=0.0`; `4/4` `greedy_400` exact match; `190/190` `sm_121a` kernels compile at `0B/0B` PTXAS spills; `eval_gb10.py --mode fast` PASS (`b1 fixed8=122.12`, `adaptive=131.54 tok/s`, `PLE mincore_pages=0`); and `38/38` CUDA unit tests PASS. Explicit L2 persisting-window pinning on `d_stripe` (`8 MiB`) and alternate Hyper-Connections `inj_grp_rmsnorm` kernel variants (`evict`, `shared_xn`, row-striping, `1-CTA-per-row`) were benchmarked and excluded because `inj_grp_rmsnorm` already saturates DRAM bandwidth (`~211 GB/s`) and persisting L2 pinning starved adjacent 40L GDN/QSA working sets (`+71.4 ms` slower on 40L `real_9k`).
 
 ---
 

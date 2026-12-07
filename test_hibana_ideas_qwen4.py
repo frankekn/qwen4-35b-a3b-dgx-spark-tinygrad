@@ -393,7 +393,75 @@ def test_radix_prefix_dedup_split_and_eviction() -> None:
     assert cache_small.match(toks_c + [1], min_prefix=64) is not None
   finally:
     cache.close()
+  cache_default = PrefixCheckpointCache()
+  try:
+    assert cache_default.max_checkpoints == 48, f"Expected default max_checkpoints=48, got {cache_default.max_checkpoints}"
+  finally:
+    cache_default.close()
   print("[CPU] test_radix_prefix_dedup_split_and_eviction PASS")
+
+
+def test_radix_split_checkpoint_discovery() -> None:
+  cache_def = PrefixCheckpointCache()
+  try:
+    assert cache_def.max_checkpoints == 48, f"Expected default max_checkpoints=48, got {cache_def.max_checkpoints}"
+  finally:
+    cache_def.close()
+
+  shared_1024 = [100 + (i % 700) for i in range(1024)]
+  shared_1536 = shared_1024 + [800 + (i % 400) for i in range(512)]
+  toks_ab = shared_1024 + [2000 + i for i in range(300)]
+  toks_ac = shared_1024 + [3000 + i for i in range(300)]
+  toks_ad = shared_1024 + [4000 + i for i in range(300)]
+  toks_unrel = [9000 + i for i in range(1300)]
+
+  cache = PrefixCheckpointCache(max_checkpoints=8, max_bytes=256 * 1024 * 1024)
+  try:
+    # 1. Unique non-overlapping prompt never triggers split capture
+    c_ab = _make_fake_ckpt(toks_ab, seed=101, kv_format="fp16", with_dflash2=True)
+    cache.put(c_ab)
+    assert cache.find_split_target(toks_unrel, min_prefix=256, min_gain=256) is None
+
+    # 2. Shared 1024 prefix via radix tree triggers split at exact divergence 1024
+    sp = cache.find_split_target(toks_ac, min_prefix=256, min_gain=256, require_dflash2=True)
+    assert sp == 1024, f"Expected split=1024, got {sp}"
+
+    # 3. Once split snapshot lacking dflash2 is stored, require_dflash2=True upgrades it
+    c_split_nodf = _make_fake_ckpt(shared_1024, seed=102, kv_format="fp16", with_dflash2=False)
+    cache.put(c_split_nodf, is_split=True)
+    assert cache.split_checkpoints_captured == 1
+    assert cache.find_split_target(toks_ad, min_prefix=256, min_gain=256, require_dflash2=False) is None
+    assert cache.find_split_target(toks_ad, min_prefix=256, min_gain=256, require_dflash2=True) == 1024
+
+    # 4. Compatible dflash2 split suppresses redundant recapture and serves exact 1024 match
+    c_split_df = _make_fake_ckpt(shared_1024, seed=103, kv_format="fp16", with_dflash2=True)
+    cache.put(c_split_df, is_split=True)
+    assert cache.split_checkpoints_captured == 2
+    assert cache.find_split_target(toks_ad, min_prefix=256, min_gain=256, require_dflash2=True) is None
+    m_hit = cache.match(toks_ad, min_prefix=64, require_dflash2=True)
+    assert m_hit is not None and len(m_hit.tokens) == 1024
+
+    # 5. Nested split from matched_len=1024 with >=256 extra shared tokens -> 1536
+    toks_1536_b = shared_1536 + [5000 + i for i in range(300)]
+    toks_1536_c = shared_1536 + [6000 + i for i in range(300)]
+    cache.put(_make_fake_ckpt(toks_1536_b, seed=104, kv_format="fp16", with_dflash2=True))
+    sp_nested = cache.find_split_target(
+      toks_1536_c, min_prefix=256, matched_len=1024, min_gain=256, require_dflash2=True,
+    )
+    assert sp_nested == 1536, f"Expected nested split=1536, got {sp_nested}"
+
+    # 6. Concurrent burst via record_prompt() detects shared prefix before first request finishes put()
+    #    and snaps down to 64-token alignment (900 -> 896) while coalescing 910 onto the same 896 snapshot.
+    burst_p = [7000 + (i % 500) for i in range(900)]
+    cache.record_prompt(burst_p + [111 + i for i in range(300)])
+    sp_burst = cache.find_split_target(burst_p + [222 + i for i in range(300)], min_prefix=256, min_gain=256)
+    assert sp_burst == 896, f"Expected 64-aligned burst split=896, got {sp_burst}"
+    cache.put(_make_fake_ckpt(burst_p[:896], seed=105, kv_format="fp16"), is_split=True)
+    sp_coal = cache.find_split_target(burst_p + [9100 + i for i in range(300)], min_prefix=256, min_gain=256)
+    assert sp_coal is None, f"Expected nearby divergence to coalesce onto 896 snapshot, got {sp_coal}"
+  finally:
+    cache.close()
+  print("[CPU] test_radix_split_checkpoint_discovery PASS")
 
 
 def test_ssd_tier_odirect_crc_and_mincore() -> None:
@@ -1056,6 +1124,53 @@ def test_gpu_40l_parity_and_speed(model_dir: Path, dflash2_dir: Path | None) -> 
   )
 
 
+def test_gpu_moe_striped_down_wsum_exact() -> None:
+  from tinygrad import Tensor, dtypes
+  from cuda_kernels_qwen4 import (
+    cuda_moe_group_sort_tiles,
+    cuda_moe_weighted_sum_add,
+    cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in,
+    cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped,
+  )
+  from quant_sm121 import quantize_nvfp4_cuda
+
+  dev = "CUDA"
+  E, O, I, K = 64, 2048, 512, 8
+  rng = np.random.default_rng(2026)
+  w_e2, s_e2, _ = quantize_nvfp4_cuda(Tensor((rng.standard_normal((E * O, I)) * 0.05).astype(np.float32), device=dev).realize())
+  w_e = w_e2.reshape(E, O, I // 2).realize()
+  s_e = s_e2.reshape(E, O, I // 16).realize()
+  s2_e = Tensor(np.full((E,), 1.0 / (6.0 * 448.0), dtype=np.float32), device=dev).realize()
+
+  ds_1024 = Tensor.empty((1024 * K, O // 8), dtype=dtypes.float32, device=dev).realize()
+  for tile_m, M, m_eff, use_pb, ds_buf in (
+    (64, 256, 256, False, None),
+    (128, 1024, 777, True, ds_1024),
+    (128, 1024, 1024, True, ds_1024),
+  ):
+    sel_t = Tensor(rng.integers(0, E, size=(M, K), dtype=np.int32), dtype=dtypes.int32, device=dev).realize()
+    mid_t = Tensor((rng.standard_normal((M * K, I)) * 0.1).astype(np.float32), device=dev).cast(dtypes.bfloat16).bitcast(dtypes.uint16).realize()
+    wt_t = Tensor(rng.uniform(0.05, 0.2, size=(M, K)).astype(np.float32), device=dev).realize()
+    sh_out_t = Tensor((rng.standard_normal((M, O)) * 0.1).astype(np.float32), device=dev).realize()
+    rsh_t = Tensor((rng.standard_normal((M, E + 1)) * 0.1).astype(np.float32), device=dev).realize()
+    pb_t = Tensor(np.array([0, m_eff, 0, 0], dtype=np.int32), dtype=dtypes.int32, device=dev).realize() if use_pb else None
+    sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_t, E=E, K=K, M=M, tile_m=tile_m)
+    Tensor.realize(sp_t, tm_t, tc_t)
+
+    d_ref = cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in(w_e, s_e, s2_e, mid_t, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m)
+    o_ref = cuda_moe_weighted_sum_add(
+      d_ref, wt_t, sh_out_t, rsh_t, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_t,
+    ).realize()
+    o_st = cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped(
+      w_e, s_e, s2_e, mid_t, sp_t, tm_t, tc_t, wt_t, sh_out_t, rsh_t,
+      E=E, K=K, M=M, tile_m=tile_m, stripes=8, sh_gate_stride=E + 1, sh_gate_offset=E,
+      pos_buf=pb_t, d_stripe_buf=ds_buf,
+    ).realize()
+    diff = float(np.max(np.abs(o_st.numpy()[:m_eff] - o_ref.numpy()[:m_eff])))
+    assert diff == 0.0, f"MoE S=8 striped mismatch (tile_m={tile_m} M={M} m_eff={m_eff}): max_abs={diff}"
+  print("[GPU MoE S=8 striped] PASS (tile_m=64 & tile_m=128 partial/full max_abs=0.0)")
+
+
 def _has_cuda_device() -> bool:
   if os.environ.get("DEV", "").upper() != "CUDA":
     return False
@@ -1077,6 +1192,9 @@ class TestHibanaIdeasQwen4(unittest.TestCase):
   def test_03_radix_prefix_dedup_split_and_eviction(self) -> None:
     test_radix_prefix_dedup_split_and_eviction()
 
+  def test_04b_radix_split_checkpoint_discovery(self) -> None:
+    test_radix_split_checkpoint_discovery()
+
   def test_04_ssd_tier_odirect_crc_and_mincore(self) -> None:
     test_ssd_tier_odirect_crc_and_mincore()
 
@@ -1087,6 +1205,10 @@ class TestHibanaIdeasQwen4(unittest.TestCase):
   @unittest.skipUnless(_has_cuda_device(), "DEV=CUDA required for GPU kernel verification")
   def test_06_gpu_device_accept_exact_and_joint_law(self) -> None:
     test_gpu_device_accept_exact_and_joint_law()
+
+  @unittest.skipUnless(_has_cuda_device(), "DEV=CUDA required for GPU kernel verification")
+  def test_07_gpu_moe_striped_down_wsum_exact(self) -> None:
+    test_gpu_moe_striped_down_wsum_exact()
 
 
 def main() -> int:
@@ -1108,11 +1230,13 @@ def main() -> int:
     test_nvfp4_kv_reference_math()
     test_ptxas_sm121a_zero_spills()
     test_radix_prefix_dedup_split_and_eviction()
+    test_radix_split_checkpoint_discovery()
     test_ssd_tier_odirect_crc_and_mincore()
 
   if run_gpu:
     test_gpu_nvfp4_kv_exact_roundtrip()
     test_gpu_device_accept_exact_and_joint_law()
+    test_gpu_moe_striped_down_wsum_exact()
     m_dir = args.model_dir or (Path(os.environ["QWEN4_MODEL_DIR"]) if os.environ.get("QWEN4_MODEL_DIR") else None)
     df_dir = args.dflash2_dir or (Path(os.environ["QWEN4_DFLASH2_DIR"]) if os.environ.get("QWEN4_DFLASH2_DIR") else None)
     if m_dir is not None:

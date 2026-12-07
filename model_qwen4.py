@@ -90,6 +90,7 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_moe_splitgu_bf16tc,
   cuda_nvfp4_moe_tiled_bf16tc_down,
   cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in,
+  cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped,
   cuda_nvfp4_moe_tiled_bf16tc_gu,
   cuda_nvfp4_moe_tiled_bf16tc_gu_bf16,
   cuda_nvfp4_ple_decode,
@@ -966,7 +967,7 @@ class PrefixCheckpointCache(RadixPrefixCache):
 
   def __init__(
     self,
-    max_checkpoints: int = 16,
+    max_checkpoints: int = 48,
     max_bytes: int = 4 * 1024**3,
     ssd_dir: str | Path | None = None,
     ssd_max_bytes: int = 0,
@@ -1439,6 +1440,7 @@ class Qwen4TinygradModel:
     self._mtp_pf_runners: dict[tuple[int, bool, int], _MtpPrefillRunner] = {}
     self._one_chunk_buf_slot: int = 0
     self._prefill_pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
+    self._pf_moe_d_stripe_bufs: dict[tuple[int, int, int], Tensor] = {}
     self._last_ple_wall_s: float = 0.0
     self._last_post_ple_s: float = 0.0
     self._last_hyper_x: np.ndarray | None = None
@@ -1558,6 +1560,7 @@ class Qwen4TinygradModel:
     self._decode_jit_post = None
     self._prefill_jit = None
     self._head_jit = None
+    self._pf_moe_d_stripe_bufs.clear()
 
     cfg = self.cfg
     self.batch_size = batch_size
@@ -1942,6 +1945,9 @@ class Qwen4TinygradModel:
     step_caches = getattr(self, "_gdn_step_caches", None)
     if step_caches is not None:
       step_caches.clear()
+    pf_ds = getattr(self, "_pf_moe_d_stripe_bufs", None)
+    if pf_ds is not None:
+      pf_ds.clear()
     gdn_pending = getattr(self, "_gdn_pending", None)
     if gdn_pending is not None:
       gdn_pending.clear()
@@ -2460,6 +2466,23 @@ class Qwen4TinygradModel:
           w.up_exps.w, w.up_exps.s, w.up_exps.s2,
           x_bf16, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
         )
+        stripes = 8 if (D % 1024 == 0 and (D // 8) <= 1024 and (256 % ((D // 8) // 4)) == 0) else 0
+        if stripes > 0:
+          d_s = D // stripes
+          ds_key = (M, K, d_s)
+          ds_buf = self._pf_moe_d_stripe_bufs.get(ds_key)
+          if ds_buf is None:
+            ds_buf = Tensor.empty((M * K, d_s), dtype=dtypes.float32, device=self.device).realize()
+            self._pf_moe_d_stripe_bufs[ds_key] = ds_buf
+          out = cuda_nvfp4_moe_tiled_bf16tc_down_wsum_striped(
+            w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+            mid_rank, sp, tmeta, tcnt,
+            weights_t, sh_out, router_sh_logits,
+            E=E, K=K, M=M, tile_m=tile_m, stripes=stripes,
+            sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pos_buf,
+            d_stripe_buf=ds_buf,
+          )
+          return out.reshape(B, T, D)
         d = cuda_nvfp4_moe_tiled_bf16tc_down_o128_bf16in(
           w.down_exps.w, w.down_exps.s, w.down_exps.s2,
           mid_rank, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
@@ -4097,6 +4120,52 @@ class Qwen4TinygradModel:
     next_tok, _ = self.decode_slot_step(0, token_id, return_logits=False)
     return next_tok
 
+  @staticmethod
+  def _df2_chunk_needed(start_pos_i: int, n_valid: int, target_ends: Sequence[int], win: int) -> bool:
+    end_pos_i = int(start_pos_i) + int(n_valid)
+    return any(int(start_pos_i) < int(te) and end_pos_i > (int(te) - int(win)) for te in target_ends)
+
+  def sync_prefill_slot_for_checkpoint(
+    self,
+    slot: int,
+    *,
+    sync_mtp: bool = False,
+    sync_dflash2: bool = False,
+  ) -> None:
+    """Synchronize an in-flight prefill slot and populate last_hyper_x so capture_slot_checkpoint can run mid-prompt."""
+    assert 0 <= slot < self.batch_size
+    do_mtp_sync = bool(sync_mtp and self.mtp is not None)
+    do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
+    if self.use_cuda_graph and self._prefill_runner is not None:
+      pf_runner = self._prefill_runner
+      was_in_flight = pf_runner._in_flight
+      last_hx = pf_runner.sync()
+      if (do_mtp_sync or do_df2_sync) and not was_in_flight:
+        self._sync_cuda_safe()
+      hx_np = last_hx.numpy().reshape(-1).copy()
+      self._slot_last_hyper_x[slot] = hx_np
+      self._slot_mtp_synced_pos[slot] = (self.seq_positions[slot] - 1) if do_mtp_sync else -1
+      if slot == 0:
+        self._last_hyper_x = hx_np
+    else:
+      self._sync_cuda_safe()
+
+  def _bridge_mtp_split_token(self, slot: int, next_tok: int, start_pos_i: int) -> None:
+    if (
+      self.mtp is not None
+      and start_pos_i > 0
+      and self._slot_mtp_synced_pos[slot] == start_pos_i - 1
+      and self._slot_last_hyper_x[slot] is not None
+    ):
+      hx_np = self._slot_last_hyper_x[slot]
+      assert hx_np is not None
+      hx_t = Tensor(hx_np.reshape(1, 1, -1), dtype=dtypes.float32, device=self.device).realize()
+      self._mtp_prefill_kv(
+        np.array([int(next_tok)], dtype=np.int32), hx_t,
+        start_pos=start_pos_i - 1, mtp_valid=1, slot_id=slot,
+      )
+      self._slot_mtp_synced_pos[slot] = start_pos_i
+
   def prefill_slot(
     self,
     slot: int,
@@ -4109,6 +4178,8 @@ class Qwen4TinygradModel:
     mrope_cos: np.ndarray | None = None,
     mrope_sin: np.ndarray | None = None,
     next_rope_pos: int | None = None,
+    checkpoint_positions: Sequence[int] | None = None,
+    on_checkpoint: Callable[[int], None] | None = None,
   ) -> Tensor:
     """Prefill a single prompt sequence directly into cache slot `slot` (0..batch_size-1)."""
     T = len(tokens)
@@ -4156,6 +4227,8 @@ class Qwen4TinygradModel:
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
     total_end_pos = base_pos + T
+    cp_list = sorted({int(cp) for cp in (checkpoint_positions or ()) if base_pos < int(cp) < total_end_pos})
+    target_df2_ends = [*cp_list, total_end_pos]
     img_emb_off = 0
 
     def _scatter_chunk_embeds(sub_toks: list[int]) -> np.ndarray:
@@ -4172,13 +4245,25 @@ class Qwen4TinygradModel:
     if self.use_cuda_graph:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
       chunk = self.prefill_chunk_size
+      cp_offs = [cp - base_pos for cp in cp_list]
+      chunk_slices: list[tuple[int, int, int | None]] = []
+      s_off = 0
+      cp_idx = 0
+      while s_off < T:
+        next_cp_off = cp_offs[cp_idx] if cp_idx < len(cp_offs) else T
+        s_end = min(T, s_off + chunk, next_cp_off)
+        hit_cp = cp_list[cp_idx] if (cp_idx < len(cp_offs) and s_end == next_cp_off and s_end < T) else None
+        chunk_slices.append((s_off, s_end, hit_cp))
+        if hit_cp is not None:
+          cp_idx += 1
+        s_off = s_end
       buf_slot = 0
       launched = False
 
-      def _maybe_sync_mtp_chunk(off_i: int, end_i: int, n_val: int, start_pos_i: int) -> None:
+      def _maybe_sync_mtp_chunk(off_i: int, end_i: int, n_val: int, start_pos_i: int, at_split: bool) -> None:
         if do_mtp_sync:
           assert pf_runner.chunk_hx_buf is not None
-          mtp_valid = (n_val - 1) if (end_i >= T) else n_val
+          mtp_valid = (n_val - 1) if (end_i >= T or at_split) else n_val
           if mtp_valid > 0:
             next_pad = np.zeros((chunk,), dtype=np.int32)
             next_pad[:mtp_valid] = tokens[off_i + 1:off_i + 1 + mtp_valid]
@@ -4188,7 +4273,7 @@ class Qwen4TinygradModel:
             )
         if do_df2_sync:
           assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
-          if (start_pos_i + n_val) > (total_end_pos - self.dflash2.win):
+          if self._df2_chunk_needed(start_pos_i, n_val, target_df2_ends, self.dflash2.win):
             self.dflash2.ingest_taps(
               slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_val, src_batch_idx=0, sync=False,
             )
@@ -4210,12 +4295,12 @@ class Qwen4TinygradModel:
             self._last_hyper_x = None
           raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
 
-      if self.ple_storage is not None and self.ple_meta is not None and T > chunk:
+      if self.ple_storage is not None and self.ple_meta is not None and len(chunk_slices) > 1:
         n_prev = len(self.ple_meta["multipliers"]) - 1
         hist_cur = list(self.token_histories[slot][-n_prev:]) if n_prev > 0 else []
         chunk_rids: list[np.ndarray] = []
-        for off in range(0, T, chunk):
-          sub = tokens[off:min(T, off + chunk)]
+        for off, end, _hit_cp in chunk_slices:
+          sub = tokens[off:end]
           rids = batch_row_ids(
             [sub], [hist_cur],
             eos=self.ple_meta["eos"], multipliers=self.ple_meta["multipliers"],
@@ -4225,50 +4310,54 @@ class Qwen4TinygradModel:
           if n_prev > 0:
             hist_cur = (hist_cur + sub)[-n_prev:]
         with PLEPrefetcher(self.ple_storage, chunk_rids, max_ahead=2) as prefetcher:
-          for off in range(0, T, chunk):
+          for off, end, hit_cp in chunk_slices:
             _abort_if_cancelled()
-            end = min(T, off + chunk)
             sub_toks = tokens[off:end]
             n_valid = len(sub_toks)
             start_pos_i = self.seq_positions[slot]
+            if do_mtp_sync and off > 0:
+              self._bridge_mtp_split_token(slot, tokens[off], start_pos_i)
             emb_np = _scatter_chunk_embeds(sub_toks)
             ple_raw_np = prefetcher.next()
             pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
             pf_runner.launch_slot(pf_jit, buf_slot)
             launched = True
-            _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i)
+            _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i, hit_cp is not None)
             self.seq_positions[slot] += n_valid
             self.token_histories[slot].extend(sub_toks)
             buf_slot ^= 1
+            if hit_cp is not None:
+              self.sync_prefill_slot_for_checkpoint(slot, sync_mtp=sync_mtp, sync_dflash2=sync_dflash2)
+              if on_checkpoint is not None:
+                on_checkpoint(hit_cp)
       else:
-        for off in range(0, T, chunk):
+        for off, end, hit_cp in chunk_slices:
           _abort_if_cancelled()
-          end = min(T, off + chunk)
           sub_toks = tokens[off:end]
           n_valid = len(sub_toks)
           start_pos_i = self.seq_positions[slot]
+          if do_mtp_sync and off > 0:
+            self._bridge_mtp_split_token(slot, tokens[off], start_pos_i)
           emb_np = _scatter_chunk_embeds(sub_toks)
           ple_raw_np = self._lookup_ple_raw([sub_toks], slot=slot)
           pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
           pf_runner.launch_slot(pf_jit, buf_slot)
           launched = True
-          _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i)
+          _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i, hit_cp is not None)
           self.seq_positions[slot] += n_valid
           self.token_histories[slot].extend(sub_toks)
           buf_slot ^= 1
+          if hit_cp is not None:
+            self.sync_prefill_slot_for_checkpoint(slot, sync_mtp=sync_mtp, sync_dflash2=sync_dflash2)
+            if on_checkpoint is not None:
+              on_checkpoint(hit_cp)
       if slot == 0:
         self.seq_pos = self.seq_positions[0]
-      was_in_flight = pf_runner._in_flight
-      last_hx = pf_runner.sync()
-      if (do_mtp_sync or do_df2_sync) and not was_in_flight:
-        self._sync_cuda_safe()
-      hx_np = last_hx.numpy().reshape(-1).copy()
-      self._slot_last_hyper_x[slot] = hx_np
-      self._slot_mtp_synced_pos[slot] = (self.seq_positions[slot] - 1) if do_mtp_sync else -1
-      if slot == 0:
-        self._last_hyper_x = hx_np
-      return head_jit(last_hx)
+      self.sync_prefill_slot_for_checkpoint(slot, sync_mtp=sync_mtp, sync_dflash2=sync_dflash2)
+      assert pf_runner.last_hx_buf is not None
+      return head_jit(pf_runner.last_hx_buf)
 
+    cp_set = set(cp_list)
     logits: Tensor | None = None
     last_hx_eager: Tensor | None = None
     taps_1 = (
@@ -4287,7 +4376,10 @@ class Qwen4TinygradModel:
           self.seq_pos = 0
           self._last_hyper_x = None
         raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
-      pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
+      cur_pos_i = int(self.seq_positions[slot])
+      if do_mtp_sync and idx_t > 0:
+        self._bridge_mtp_split_token(slot, tok, cur_pos_i)
+      pos_arr = np.array([cur_pos_i, 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
       emb_arr = self._embed_np(np.asarray([[tok]], dtype=np.int64))
       if image_embeds is not None and int(tok) == self.cfg.image_token_id:
@@ -4303,17 +4395,29 @@ class Qwen4TinygradModel:
         emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
         taps_bf16_buf=taps_1,
         tap_layer_map=(self.dflash2.tap_layer_map if (taps_1 is not None and self.dflash2 is not None) else None),
-      )
+      ).realize()
       last_hx_eager = hx
-      if do_mtp_sync and idx_t + 1 < T:
+      next_abs_pos = cur_pos_i + 1
+      at_split = next_abs_pos in cp_set
+      if do_mtp_sync and (not at_split) and (idx_t + 1 < T):
         next_pad = np.array([tokens[idx_t + 1]], dtype=np.int32)
-        self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
+        self._mtp_prefill_kv(next_pad, hx, start_pos=cur_pos_i, mtp_valid=1, slot_id=slot)
       if taps_1 is not None and self.dflash2 is not None:
-        if (self.seq_positions[slot] + 1) > (total_end_pos - self.dflash2.win):
-          self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
-      self.seq_positions[slot] += 1
+        if self._df2_chunk_needed(cur_pos_i, 1, target_df2_ends, self.dflash2.win):
+          self.dflash2.ingest_taps(slot, taps_1, cur_pos_i, 1, src_batch_idx=0)
+      self.seq_positions[slot] = next_abs_pos
       self.token_histories[slot].append(int(tok))
-      logits = self._head_body(hx)
+      if at_split:
+        hx_np = hx.numpy().reshape(-1).copy()
+        self._slot_last_hyper_x[slot] = hx_np
+        self._slot_mtp_synced_pos[slot] = (next_abs_pos - 1) if do_mtp_sync else -1
+        if slot == 0:
+          self.seq_pos = self.seq_positions[0]
+          self._last_hyper_x = hx_np
+        if on_checkpoint is not None:
+          on_checkpoint(next_abs_pos)
+      if idx_t + 1 >= T:
+        logits = self._head_body(hx)
     if last_hx_eager is not None:
       hx_np = last_hx_eager.numpy().reshape(-1).copy()
       self._slot_last_hyper_x[slot] = hx_np
@@ -4338,6 +4442,8 @@ class Qwen4TinygradModel:
     mrope_cos: np.ndarray | None = None,
     mrope_sin: np.ndarray | None = None,
     next_rope_pos: int | None = None,
+    max_end: int | None = None,
+    dflash2_target_ends: Sequence[int] | None = None,
   ) -> tuple[int, Tensor | None]:
     """Run one prefill chunk (<= prefill_chunk_size tokens) on `slot` for decode-interleaved chunked prefill."""
     T = len(tokens)
@@ -4384,11 +4490,13 @@ class Qwen4TinygradModel:
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
     chunk = self.prefill_chunk_size
-    end = min(T, offset + chunk)
+    end = min(T, offset + chunk, int(max_end)) if max_end is not None else min(T, offset + chunk)
+    at_split_cap = (max_end is not None and end == int(max_end) and end < T)
     sub_toks = tokens[offset:end]
     n_valid = len(sub_toks)
     start_pos_i = int(self.seq_positions[slot])
     total_end_pos = start_pos_i + (T - offset)
+    target_df2_ends = tuple(int(te) for te in dflash2_target_ends) if dflash2_target_ends else (total_end_pos,)
     img_off = (
       int(np.count_nonzero(np.asarray(tokens[:offset], dtype=np.int64) == self.cfg.image_token_id))
       if (image_embeds is not None and offset > 0) else 0
@@ -4398,6 +4506,8 @@ class Qwen4TinygradModel:
       pf_runner, pf_jit, head_jit = self._ensure_prefill_runner()
       if offset == 0 and pf_runner._in_flight:
         pf_runner.sync()
+      if do_mtp_sync and offset > 0:
+        self._bridge_mtp_split_token(slot, tokens[offset], start_pos_i)
       emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
       if image_embeds is not None:
         mask = (np.asarray(sub_toks, dtype=np.int64) == self.cfg.image_token_id)
@@ -4412,7 +4522,7 @@ class Qwen4TinygradModel:
       pf_runner.launch_slot(pf_jit, buf_slot)
       if do_mtp_sync:
         assert pf_runner.chunk_hx_buf is not None
-        mtp_valid = (n_valid - 1) if (end >= T) else n_valid
+        mtp_valid = (n_valid - 1) if (end >= T or at_split_cap) else n_valid
         if mtp_valid > 0:
           next_pad = np.zeros((chunk,), dtype=np.int32)
           next_pad[:mtp_valid] = tokens[offset + 1:offset + 1 + mtp_valid]
@@ -4422,7 +4532,7 @@ class Qwen4TinygradModel:
           )
       if do_df2_sync:
         assert self.dflash2 is not None and pf_runner.chunk_taps_bf16_buf is not None
-        if (start_pos_i + n_valid) > (total_end_pos - self.dflash2.win):
+        if self._df2_chunk_needed(start_pos_i, n_valid, target_df2_ends, self.dflash2.win):
           self.dflash2.ingest_taps(
             slot, pf_runner.chunk_taps_bf16_buf, start_pos_i, n_valid, src_batch_idx=0, sync=False,
           )
@@ -4451,7 +4561,10 @@ class Qwen4TinygradModel:
     img_cur = img_off
     for idx_rel, tok in enumerate(sub_toks):
       idx_abs = offset + idx_rel
-      pos_arr = np.array([self.seq_positions[slot], 1, slot, 0], dtype=np.int32)
+      cur_pos_i = int(self.seq_positions[slot])
+      if do_mtp_sync and idx_abs > 0:
+        self._bridge_mtp_split_token(slot, tok, cur_pos_i)
+      pos_arr = np.array([cur_pos_i, 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
       emb_arr = self._embed_np(np.asarray([[tok]], dtype=np.int64))
       if image_embeds is not None and int(tok) == self.cfg.image_token_id:
@@ -4467,26 +4580,27 @@ class Qwen4TinygradModel:
         emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
         taps_bf16_buf=taps_1,
         tap_layer_map=(self.dflash2.tap_layer_map if (taps_1 is not None and self.dflash2 is not None) else None),
-      )
+      ).realize()
       last_hx_eager = hx
-      if do_mtp_sync and idx_abs + 1 < T:
+      if do_mtp_sync and (not (at_split_cap and idx_rel + 1 == n_valid)) and idx_abs + 1 < T:
         next_pad = np.array([tokens[idx_abs + 1]], dtype=np.int32)
-        self._mtp_prefill_kv(next_pad, hx, start_pos=self.seq_positions[slot], mtp_valid=1, slot_id=slot)
+        self._mtp_prefill_kv(next_pad, hx, start_pos=cur_pos_i, mtp_valid=1, slot_id=slot)
       if taps_1 is not None and self.dflash2 is not None:
-        if (self.seq_positions[slot] + 1) > (total_end_pos - self.dflash2.win):
-          self.dflash2.ingest_taps(slot, taps_1, self.seq_positions[slot], 1, src_batch_idx=0)
-      self.seq_positions[slot] += 1
+        if self._df2_chunk_needed(cur_pos_i, 1, target_df2_ends, self.dflash2.win):
+          self.dflash2.ingest_taps(slot, taps_1, cur_pos_i, 1, src_batch_idx=0)
+      self.seq_positions[slot] = cur_pos_i + 1
       self.token_histories[slot].append(int(tok))
     if slot == 0:
       self.seq_pos = self.seq_positions[0]
-    if end >= T:
+    if end >= T or at_split_cap:
       assert last_hx_eager is not None
       hx_np = last_hx_eager.numpy().reshape(-1).copy()
       self._slot_last_hyper_x[slot] = hx_np
       self._slot_mtp_synced_pos[slot] = (self.seq_positions[slot] - 1) if do_mtp_sync else -1
       if slot == 0:
         self._last_hyper_x = hx_np
-      return end, self._head_body(last_hx_eager)
+      if end >= T:
+        return end, self._head_body(last_hx_eager)
     return end, None
 
   def decode_batch_greedy(

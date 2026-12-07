@@ -16,7 +16,7 @@ import shutil
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 import zlib
 
 import numpy as np
@@ -595,12 +595,27 @@ def _pack_snap_arrays(sn: _RecurrentSnapshot) -> tuple[dict[str, Any], dict[str,
   return meta, arrs
 
 
+def _lcp_len(a: tuple[int, ...], b: tuple[int, ...], start_min: int = 0) -> int:
+  lim = min(len(a), len(b))
+  lo = max(0, int(start_min))
+  if lim < lo or (lo > 0 and a[:lo] != b[:lo]):
+    return 0
+  hi = lim
+  while lo < hi:
+    mid = (lo + hi + 1) // 2
+    if a[lo:mid] == b[lo:mid]:
+      lo = mid
+    else:
+      hi = mid - 1
+  return lo
+
+
 class RadixPrefixCache:
   """Radix prefix cache with 256-token KV block deduplication and optional O_DIRECT SSD tier."""
 
   def __init__(
     self,
-    max_checkpoints: int = 16,
+    max_checkpoints: int = 48,
     max_bytes: int = 4 * 1024**3,
     ssd_dir: str | Path | None = None,
     ssd_max_bytes: int = 0,
@@ -618,9 +633,12 @@ class RadixPrefixCache:
     self._root = _RadixNode()
     self._chunks: OrderedDict[str, _KvBlockChunk] = OrderedDict()
     self._snaps: OrderedDict[str, _RecurrentSnapshot] = OrderedDict()
+    self._recent_prompts: OrderedDict[tuple[int, ...], None] = OrderedDict()
+    self._recent_prompts_cap = 64
     self.chunks_ram_bytes = 0
     self.snaps_ram_bytes = 0
     self.dedup_saved_bytes = 0
+    self.split_checkpoints_captured = 0
     self.hits = 0
     self.misses = 0
 
@@ -793,7 +811,116 @@ class RadixPrefixCache:
           if ch.in_ram:
             self.chunks_ram_bytes -= ch.ram_nbytes
 
-  def put(self, ckpt: Any) -> None:
+  def record_prompt(self, prompt_ids: Sequence[int]) -> None:
+    if not self.enabled:
+      return
+    pt = tuple(int(t) for t in prompt_ids)
+    if not pt:
+      return
+    with self._lock:
+      self._recent_prompts[pt] = None
+      self._recent_prompts.move_to_end(pt)
+      while len(self._recent_prompts) > self._recent_prompts_cap:
+        self._recent_prompts.popitem(last=False)
+
+  def find_split_target(
+    self,
+    prompt_ids: Sequence[int],
+    *,
+    min_prefix: int = BLOCK_TOKENS,
+    matched_len: int = 0,
+    min_gain: int = BLOCK_TOKENS,
+    align: int = 64,
+    require_mtp: bool = False,
+    require_dflash2: bool = False,
+  ) -> int | None:
+    """Return 64-aligned shared prefix boundary where an intermediate checkpoint should be captured, or None."""
+    if not self.enabled:
+      return None
+    pt = tuple(int(t) for t in prompt_ids)
+    n_p = len(pt)
+    align_i = max(1, int(align))
+    matched_i = max(0, int(matched_len))
+    thresh = max(int(min_prefix), matched_i + int(min_gain), 1)
+    if n_p <= thresh:
+      return None
+
+    with self._lock:
+      radix_lcp = 0
+      cur = self._root
+      pos = 0
+      while pos < n_p:
+        child = cur.children.get(pt[pos])
+        if child is None:
+          break
+        edge = child.edge_tokens
+        elen = len(edge)
+        lim = min(elen, n_p - pos)
+        if edge[:lim] == pt[pos : pos + lim]:
+          pos += lim
+          radix_lcp = pos
+          if lim < elen:
+            break
+          cur = child
+          continue
+        lo, hi = 0, lim
+        while lo < hi:
+          mid = (lo + hi + 1) // 2
+          if edge[lo:mid] == pt[pos + lo : pos + mid]:
+            lo = mid
+          else:
+            hi = mid - 1
+        radix_lcp = pos + lo
+        break
+
+      best_lcp = radix_lcp if radix_lcp < n_p else 0
+      cur_req = max(thresh, best_lcp + 1)
+      for prev_pt in reversed(self._recent_prompts):
+        if prev_pt == pt or len(prev_pt) < cur_req:
+          continue
+        lcp = _lcp_len(pt, prev_pt, start_min=cur_req)
+        if lcp >= cur_req and lcp < n_p:
+          best_lcp = lcp
+          cur_req = best_lcp + 1
+          if cur_req >= n_p:
+            break
+
+      if best_lcp < thresh or best_lcp >= n_p:
+        return None
+
+      target = (matched_i + ((best_lcp - matched_i) // align_i) * align_i) if align_i > 1 else best_lcp
+      if target < thresh or target >= n_p:
+        return None
+
+      node: _RadixNode | None = self._root
+      wpos = 0
+      while wpos < target and node is not None:
+        ch = node.children.get(pt[wpos])
+        if ch is None:
+          node = None
+          break
+        edge = ch.edge_tokens
+        elen = len(edge)
+        if wpos + elen > target or pt[wpos : wpos + elen] != edge:
+          node = None
+          break
+        node = ch
+        wpos += elen
+      if node is not None and wpos == target:
+        for sk in node.snap_keys:
+          sn = self._snaps.get(sk)
+          if sn is None:
+            continue
+          if require_mtp and not sn.has_mtp:
+            continue
+          if require_dflash2 and not sn.has_dflash2:
+            continue
+          if sn.last_hx_present:
+            return None
+
+    return int(target)
+
+  def put(self, ckpt: Any, *, is_split: bool = False) -> None:
     if not self.enabled:
       return
     tokens = tuple(int(t) for t in ckpt.tokens)
@@ -927,6 +1054,8 @@ class RadixPrefixCache:
       if sn_key not in node.snap_keys:
         node.snap_keys.insert(0, sn_key)
       self.dedup_saved_bytes += dedup_bytes
+      if is_split:
+        self.split_checkpoints_captured += 1
       if self._ssd is not None and self.total_bytes > self.max_bytes:
         self._evict_ram_budget(reserve_bytes=0)
 
@@ -1228,6 +1357,7 @@ class RadixPrefixCache:
       self._root = _RadixNode()
       self._chunks.clear()
       self._snaps.clear()
+      self._recent_prompts.clear()
       self.chunks_ram_bytes = 0
       self.snaps_ram_bytes = 0
     if self._ssd is not None:
@@ -1251,6 +1381,7 @@ class RadixPrefixCache:
         "max_mb": round(self.max_bytes / (1024**2), 1),
         "hits": self.hits,
         "misses": self.misses,
+        "split_checkpoints_captured": self.split_checkpoints_captured,
         "kv_blocks_ram": kv_blocks_ram,
         "kv_blocks_total": len(self._chunks),
         "kv_blocks_dedup_saved_mb": round(self.dedup_saved_bytes / (1024**2), 2),

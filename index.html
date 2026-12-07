@@ -16,6 +16,7 @@ p{margin:0;color:#aaa}
 #grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:1500px;margin:auto;padding:0 16px}
 @media(max-width:800px){#grid{grid-template-columns:1fr}}
 .card{position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:8px;background:#000;outline:3px solid transparent}
+.card.sel{outline-color:#8ab4ff}
 .card iframe{position:absolute;top:0;left:0;width:1280px;height:720px;border:0;transform-origin:0 0;pointer-events:none}
 .card button{position:absolute;inset:0;width:100%;background:none;border:0;cursor:pointer}
 .card button:focus-visible{outline:3px solid #8ab4ff;outline-offset:-3px}
@@ -39,7 +40,7 @@ const ROUNDS = Number.isInteger(requestedRounds) && requestedRounds >= 1 && requ
 const zh = navigator.language.toLowerCase().startsWith('zh');
 const T = zh ? {
   q: '同一題，三個模型各寫一個會動的網頁。哪一個是在桌上那台電腦跑的？',
-  yes: '答對了', no: '不是這個', next: '下一題', result: '看結果', again: '再玩一次', pick: '選', anim: '動畫', tap: '點你覺得是的那一個',
+  yes: '答對了', no: '不是這個', confirm: '就選這個', next: '下一題', result: '看結果', again: '再玩一次', pick: '選', anim: '動畫', tap: '點你覺得是的那一個',
   end: n => `${ROUNDS} 題裡你認出 ${n} 題`,
   what: '綠框是 Qwen4-35B-A3B，開源模型，跑在一台 DGX Spark 上。另外兩個是 Claude Opus 4.8 和 Opus 5.5。',
   share: n => `同一題三個 AI 畫的動畫，我 ${ROUNDS} 題認出 ${n} 題是桌上那台跑的。你分得出來嗎？`,
@@ -47,7 +48,7 @@ const T = zh ? {
   note: '每題每個模型只跑一次。有 5 個網頁做了小幅修正才順利播放，原檔都在 repo。',
 } : {
   q: 'Same prompt, three models, one animated page each. Which one ran on a desk?',
-  yes: 'Correct', no: 'Not that one', next: 'Next', result: 'See result', again: 'Play again', pick: 'Pick', anim: 'Animation', tap: 'tap your guess',
+  yes: 'Correct', no: 'Not that one', confirm: 'Lock in', next: 'Next', result: 'See result', again: 'Play again', pick: 'Pick', anim: 'Animation', tap: 'tap your guess',
   end: n => `You spotted the local model on ${n} of ${ROUNDS}`,
   what: 'Green is Qwen4-35B-A3B, an open model running on one DGX Spark. The other two are Claude Opus 4.8 and Opus 5.5.',
   share: n => `Same prompt, three models. I spotted the one running on a desk ${n}/${ROUNDS} times. Can you tell a local 35B model from Claude Opus?`,
@@ -81,8 +82,9 @@ addEventListener('resize', fit);
 
 function show() {
   const [set, id, title] = order[round];
+  const roundLine = `${round + 1}/${ROUNDS} · ${title}`;
   $('h').textContent = T.q;
-  $('sub').textContent = `${round + 1}/${ROUNDS} · ${title} · ${T.tap}`;
+  $('sub').textContent = `${roundLine} · ${T.tap}`;
   $('next').hidden = true;
   const grid = $('grid');
   grid.replaceChildren(...shuffle(MODELS.slice()).map(([dir, name], i) => {
@@ -90,7 +92,13 @@ function show() {
     c.className = 'card';
     if (dir === LOCAL) c.dataset.local = 1;
     c.innerHTML = `<iframe sandbox="allow-scripts" title="${T.anim} ${'ABC'[i]}" data-src="${set}/${dir}/${id}.html"></iframe><button aria-label="${T.pick} ${'ABC'[i]}"></button><div class="abc">${'ABC'[i]}</div><div class="tag">${name}</div>`;
-    c.querySelector('button').onclick = () => pick(c, dir === LOCAL);
+    c.querySelector('button').onclick = () => {
+      grid.querySelector('.card.sel')?.classList.remove('sel');
+      c.classList.add('sel');
+      $('sub').textContent = `${roundLine} · ${'ABC'[i]}`;
+      $('next').textContent = T.confirm;
+      $('next').hidden = false;
+    };
     return c;
   }));
   fit();
@@ -125,7 +133,13 @@ function finish() {
     <p style="margin-top:18px"><a href="${REPO}">${T.code}</a></p></div>`;
 }
 
-$('next').onclick = () => { if (++round < ROUNDS) show(); else finish(); };
+$('next').onclick = () => {
+  const card = $('grid').querySelector('.card.sel');
+  if (card) {
+    card.classList.remove('sel');
+    pick(card, Boolean(card.dataset.local));
+  } else if (++round < ROUNDS) show(); else finish();
+};
 $('note').innerHTML = `${T.note} <a href="${REPO}/tree/main/assets/compare">prompts + HTML</a>`;
 show();
 </script>

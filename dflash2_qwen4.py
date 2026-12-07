@@ -131,10 +131,10 @@ class DFlash2Qwen4Drafter:
     self._ingest_blk_graph: SimpleCUDAGraph | None = None
     self._draft_states: dict[int, tuple] = {}
     self._draft_states_short: dict[tuple[int, int], tuple] = {}
-    self._draft_tree_states: dict[int, tuple] = {}
+    self._draft_tree_states: dict[tuple[int, int], tuple] = {}
     self._ingest_batch_states: dict[tuple[int, int], tuple] = {}
     self._draft_dev_ptrs: dict[tuple[int, int], tuple[object, ...]] = {}
-    self._draft_tree_dev_ptrs: dict[int, tuple[object, ...]] = {}
+    self._draft_tree_dev_ptrs: dict[tuple[int, int], tuple[object, ...]] = {}
     self._ingest_dev_ptrs: dict[tuple[int, int], tuple[int, object, int, int]] = {}
 
     assert weight_fmt in ("mxfp8", "bf16"), f"Unsupported DFlash2 weight_fmt={weight_fmt}"
@@ -526,6 +526,10 @@ class DFlash2Qwen4Drafter:
     st = self._ensure_draft_state(int(S), draft_depth=draft_depth)
     return st[6], st[8], st[9]
 
+  def get_draft_tree_device_buffers(self, S: int, draft_depth: int | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    st = self._ensure_draft_tree_state(int(S), draft_depth=draft_depth)
+    return st[6], st[7], st[8], st[9]
+
   def ingest_taps_batch(
     self,
     slot_ids: list[int],
@@ -801,12 +805,15 @@ class DFlash2Qwen4Drafter:
     check(cuda.cuStreamSynchronize(stream))
     return h_walks.copy() if copy_outputs else h_walks
 
-  def _ensure_draft_tree_state(self, S: int):
-    st = self._draft_tree_states.get(S)
+  def _ensure_draft_tree_state(self, S: int, draft_depth: int | None = None):
+    d_eff = self.depth if draft_depth is None else int(draft_depth)
+    assert d_eff in (3, 7) and d_eff <= self.depth
+    tv_blk = d_eff + 1
+    key = (int(S), d_eff)
+    st = self._draft_tree_states.get(key)
     if st is None:
       dev = self.device
       dev_obj = Device[dev]
-      d_eff = self.depth
       M = S * self.block_size
       M_draft = S * d_eff
       ids_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
@@ -814,8 +821,10 @@ class DFlash2Qwen4Drafter:
       slot_meta_buf = Tensor.zeros(S, 3, dtype=dtypes.int32, device=dev).realize()
       anchors_buf = Tensor.zeros(S, dtype=dtypes.int32, device=dev).realize()
       keys_buf = Tensor.zeros(S, 7, dtype=dtypes.int32, device=dev).realize()
-      tree_toks_buf = Tensor.zeros(S, self.block_size, dtype=dtypes.int32, device=dev).realize()
-      tree_meta_buf = Tensor.zeros(S, self.block_size, 4, dtype=dtypes.int32, device=dev).realize()
+      tree_toks_buf = Tensor.zeros(S, tv_blk, dtype=dtypes.int32, device=dev).realize()
+      tree_meta_buf = Tensor.zeros(S, tv_blk, 4, dtype=dtypes.int32, device=dev).realize()
+      tree_cids_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.int32, device=dev).realize()
+      tree_cprobs_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.float32, device=dev).realize()
 
       alloc_ptrs: list[ctypes.c_void_p] = []
       try:
@@ -829,10 +838,14 @@ class DFlash2Qwen4Drafter:
         alloc_ptrs.append(p_anc)
         h_keys, p_keys = _alloc_pinned_np(dev_obj, (S, 7), np.int32)
         alloc_ptrs.append(p_keys)
-        h_ttoks, p_ttoks = _alloc_pinned_np(dev_obj, (S, self.block_size), np.int32)
+        h_ttoks, p_ttoks = _alloc_pinned_np(dev_obj, (S, tv_blk), np.int32)
         alloc_ptrs.append(p_ttoks)
-        h_tmeta, p_tmeta = _alloc_pinned_np(dev_obj, (S, self.block_size, 4), np.int32)
+        h_tmeta, p_tmeta = _alloc_pinned_np(dev_obj, (S, tv_blk, 4), np.int32)
         alloc_ptrs.append(p_tmeta)
+        h_tcids, p_tcids = _alloc_pinned_np(dev_obj, (S, d_eff, 16), np.int32)
+        alloc_ptrs.append(p_tcids)
+        h_tcprobs, p_tcprobs = _alloc_pinned_np(dev_obj, (S, d_eff, 16), np.float32)
+        alloc_ptrs.append(p_tcprobs)
 
         target = self.target
         assert target.embed_tokens_gpu is not None
@@ -869,29 +882,32 @@ class DFlash2Qwen4Drafter:
           y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
           logits = target._draft_lm_head(y_draft)
           g = self._lin(self.hproj, y_draft)
-          t_toks, t_meta = cuda_dflash2_top16_tree_select(
+          t_toks, t_meta, t_cids, t_cprobs = cuda_dflash2_top16_tree_select(
             logits, g, anchors_buf, self.pred_bf16, self.succ_bf16, keys_buf,
-            vocab_size=self.vocab_size, cap=self.cap,
+            vocab_size=self.vocab_size, cap=self.cap, block=tv_blk,
             tree_toks_buf=tree_toks_buf, tree_meta_buf=tree_meta_buf,
+            cand_ids_buf=tree_cids_buf, cand_probs_buf=tree_cprobs_buf,
           )
-          Tensor.realize(t_toks, t_meta)
+          Tensor.realize(t_toks, t_meta, t_cids, t_cprobs)
 
         dgraph = SimpleCUDAGraph(dev, _jit_draft_tree)
         st = (
           dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
-          tree_toks_buf, tree_meta_buf,
-          h_ids, h_bpos, h_smeta, h_anc, h_keys, h_ttoks, h_tmeta,
-          (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_ttoks, p_tmeta),
+          tree_toks_buf, tree_meta_buf, tree_cids_buf, tree_cprobs_buf,
+          h_ids, h_bpos, h_smeta, h_anc, h_keys, h_ttoks, h_tmeta, h_tcids, h_tcprobs,
+          (p_ids, p_bpos, p_smeta, p_anc, p_keys, p_ttoks, p_tmeta, p_tcids, p_tcprobs),
         )
-        self._draft_tree_states[S] = st
-        self._draft_tree_dev_ptrs[S] = (
+        self._draft_tree_states[key] = st
+        self._draft_tree_dev_ptrs[key] = (
           ids_buf.uop.buffer._buf, bpos_buf.uop.buffer._buf, slot_meta_buf.uop.buffer._buf,
           anchors_buf.uop.buffer._buf, keys_buf.uop.buffer._buf,
           tree_toks_buf.uop.buffer._buf, tree_meta_buf.uop.buffer._buf,
+          tree_cids_buf.uop.buffer._buf, tree_cprobs_buf.uop.buffer._buf,
           h_ids.ctypes.data, h_ids.nbytes, h_bpos.ctypes.data, h_bpos.nbytes,
           h_smeta.ctypes.data, h_smeta.nbytes, h_anc.ctypes.data, h_anc.nbytes,
           h_keys.ctypes.data, h_keys.nbytes,
           h_ttoks.ctypes.data, h_ttoks.nbytes, h_tmeta.ctypes.data, h_tmeta.nbytes,
+          h_tcids.ctypes.data, h_tcids.nbytes, h_tcprobs.ctypes.data, h_tcprobs.nbytes,
         )
       except BaseException:
         for p in alloc_ptrs:
@@ -904,20 +920,31 @@ class DFlash2Qwen4Drafter:
     slot_ids: list[int],
     pending_toks: list[int],
     anchors: list[int],
+    temps: list[float] | None = None,
+    seeds: list[int] | None = None,
+    *,
+    top_ps: list[float] | None = None,
+    min_ps: list[float] | None = None,
+    top_ks: list[int] | None = None,
     tree_temps: list[float] | None = None,
+    max_tv: int | None = None,
+    return_proposal: bool = False,
     on_gpu_launched: Callable[[], None] | None = None,
     copy_outputs: bool = True,
-  ) -> tuple[np.ndarray, np.ndarray]:
-    """Draft probability-guided T_v=8 trees in topological order (S, 8) + metadata (S, 8, 4)."""
+  ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Draft probability-guided or Gumbel-Top-K T_v in {4, 8} trees in topological order."""
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
     S = len(slot_ids)
     assert 1 <= S <= self.max_batch and self.block_size == 8
+    tv_i = 8 if max_tv is None else int(max_tv)
+    assert tv_i in (4, 8)
+    d_eff = tv_i - 1
     (
-      dgraph, _ib, _bb, _smb, _ab, _kb, _ttb, _tmb,
-      h_ids, h_bpos, h_smeta, h_anc, h_keys, h_ttoks, h_tmeta, _ptrs,
-    ) = self._ensure_draft_tree_state(S)
+      dgraph, _ib, _bb, _smb, _ab, _kb, _ttb, _tmb, _tcib, _tcpb,
+      h_ids, h_bpos, h_smeta, h_anc, h_keys, h_ttoks, h_tmeta, h_tcids, h_tcprobs, _ptrs,
+    ) = self._ensure_draft_tree_state(S, draft_depth=d_eff)
 
     for si, (slot, pend, anc) in enumerate(zip(slot_ids, pending_toks, anchors)):
       base_r = si * self.block_size
@@ -940,18 +967,31 @@ class DFlash2Qwen4Drafter:
       h_smeta[si, 1] = anc_i
       h_smeta[si, 2] = int(self.ring_from[slot])
       h_anc[si] = pend_i
-      tt = float(tree_temps[si]) if (tree_temps is not None and float(tree_temps[si]) > 1e-6) else 1.0
-      h_keys[si, :] = 0
-      h_keys[si, 2] = _f32_to_i32(1.0 / tt)
+      if temps is not None:
+        tp = float(temps[si])
+        inv_t = (1.0 / tp) if tp > 1e-6 else 0.0
+        sd = int(seeds[si]) if (seeds is not None and tp > 1e-6) else 0
+        lo, hi = _u64_to_i32_pair(sd)
+        h_keys[si, 0] = lo
+        h_keys[si, 1] = hi
+        h_keys[si, 2] = _f32_to_i32(inv_t)
+        h_keys[si, 3] = anc_i + 1
+        h_keys[si, 4] = _f32_to_i32(float(top_ps[si]) if top_ps is not None else 1.0)
+        h_keys[si, 5] = _f32_to_i32(float(min_ps[si]) if min_ps is not None else 0.0)
+        h_keys[si, 6] = int(top_ks[si]) if top_ks is not None else 0
+      else:
+        tt = float(tree_temps[si]) if (tree_temps is not None and float(tree_temps[si]) > 1e-6) else 1.0
+        h_keys[si, :] = 0
+        h_keys[si, 2] = _f32_to_i32(1.0 / tt)
 
     dev = Device[self.device]
     stream = dev.streams[0]
     check(cuda.cuCtxSetCurrent(dev.context))
     (
-      d_ids, d_bpos, d_smeta, d_anc, d_keys, d_ttoks, d_tmeta,
+      d_ids, d_bpos, d_smeta, d_anc, d_keys, d_ttoks, d_tmeta, d_tcids, d_tcprobs,
       hi_p, hi_nb, hb_p, hb_nb, hs_p, hs_nb, ha_p, ha_nb, hk_p, hk_nb,
-      htt_p, htt_nb, htm_p, htm_nb,
-    ) = self._draft_tree_dev_ptrs[S]
+      htt_p, htt_nb, htm_p, htm_nb, htci_p, htci_nb, htcp_p, htcp_nb,
+    ) = self._draft_tree_dev_ptrs[(S, d_eff)]
     check(cuda.cuMemcpyHtoDAsync_v2(d_ids, hi_p, hi_nb, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(d_bpos, hb_p, hb_nb, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(d_smeta, hs_p, hs_nb, stream))
@@ -960,10 +1000,17 @@ class DFlash2Qwen4Drafter:
     dgraph.run()
     check(cuda.cuMemcpyDtoHAsync_v2(htt_p, d_ttoks, htt_nb, stream))
     check(cuda.cuMemcpyDtoHAsync_v2(htm_p, d_tmeta, htm_nb, stream))
+    if return_proposal:
+      check(cuda.cuMemcpyDtoHAsync_v2(htci_p, d_tcids, htci_nb, stream))
+      check(cuda.cuMemcpyDtoHAsync_v2(htcp_p, d_tcprobs, htcp_nb, stream))
     if on_gpu_launched is not None:
       cuda.cuStreamQuery(stream)
       on_gpu_launched()
     check(cuda.cuStreamSynchronize(stream))
+    if return_proposal:
+      if copy_outputs:
+        return h_ttoks.copy(), h_tmeta.copy(), h_tcids.copy(), h_tcprobs.copy()
+      return h_ttoks, h_tmeta, h_tcids, h_tcprobs
     if copy_outputs:
       return h_ttoks.copy(), h_tmeta.copy()
     return h_ttoks, h_tmeta

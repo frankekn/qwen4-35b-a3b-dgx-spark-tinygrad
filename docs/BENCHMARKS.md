@@ -90,6 +90,42 @@ Isolated `M=1024` component gains: QSA `TQ4` (`q4_qsa_fp_gqa_tc_tq4` with 4-quer
 
 Lossless determinism and parity: `real_1k` vs `v0.3.0` `cos=1.0, max_abs=0.0`; `chunk=256` vs `chunk=1024` (`2,560` tok) `cos=1.0, max_abs=0.0`; `real_9k` run-to-run `cos=1.0, max_abs=0.0`; `4/4` `greedy_400` (`prose`, `code`, `math`, `structured`) exact match; `eval_gb10.py --mode fast` PASS (`nontie_min_cos=0.999977`, `b1 fixed8/adaptive exact64/96=true`, `PLE mincore_pages=0`); and all `175/175` kernels in `get_kernel_sources()` compile on `sm_121a` with `0B/0B` PTXAS spills. Decode paths are intentionally untouched in `v0.4.0` (tree verification landed in `v0.3.0` via opt-in `--dflash2-tree`).
 
+### E. `v0.5.0` Lossless Hybrid Tree+Block DFlash2 Verification (Adaptive `T_v in {4, 8}`)
+
+Measured apples-to-apples on the full 40-layer model (`max_context=12288`, `batch_size=4`, `MXFP8+NVFP4` DFlash2, lossless `fp16` QSA KV, `PLE mincore_pages = 0`, `top_p=0.95`, `top_k=20` for stochastic runs):
+
+#### 1. `B=1` Greedy (`400` tokens, exact 4/4 parity across all modes)
+
+| Prompt | `linear_adaptive` | `v0.5.0 tree4` | `v0.5.0 tree8` | `v0.5.0 tree_adaptive` | Best Gain vs Linear |
+|---|---:|---:|---:|---:|---:|
+| **`prose`** | `65.95 tok/s` (`acc=1.07`) | `77.43 tok/s` (`1.21`) | **`79.04 tok/s`** (`1.69`) | `76.26 tok/s` (`1.37`) | **`+19.8%`** |
+| **`code`** | `73.66 tok/s` (`acc=1.35`) | `79.61 tok/s` (`1.27`) | **`81.60 tok/s`** (`1.79`) | `79.61 tok/s` (`1.54`) | **`+10.8%`** |
+| **`math`** | `126.08 tok/s` (`acc=3.28`) | `115.05 tok/s` (`2.20`) | **`141.01 tok/s`** (`3.67`) | `137.35 tok/s` (`3.67`) | **`+11.8%`** |
+| **`structured`** | `135.53 tok/s` (`acc=3.46`) | `110.43 tok/s` (`2.18`) | `138.30 tok/s` (`3.81`) | **`140.79 tok/s`** (`3.75`) | **`+3.9%`** |
+
+#### 2. `B=1` Stochastic (`200` tokens, `T=0.6` and `T=0.9`, GPU `pp0` & penalized `pp15`)
+
+| Setting | Prompt | `linear_adaptive` | `v0.3.0 tree8` | `v0.5.0 tree4` | `v0.5.0 tree8` | `v0.5.0 tree_adaptive` |
+|---|---|---:|---:|---:|---:|---:|
+| **`T=0.9` (`pp0`, GPU accept)** | `prose` | `76.47 tok/s` | `—` | `84.65 tok/s` | `86.19 tok/s` | **`90.10 tok/s` (`+17.8%`)** |
+| **`T=0.9` (`pp0`, GPU accept)** | `code` | `81.67 tok/s` | `—` | **`90.41 tok/s` (`+10.7%`)** | `78.16 tok/s` | `89.24 tok/s` (`+9.3%`) |
+| **`T=0.9` (`pp0`, GPU accept)** | `math` | **`135.13 tok/s`** | `—` | `103.63 tok/s` | `132.70 tok/s` (`acc=3.44`) | `126.72 tok/s` |
+| **`T=0.6` (`pp0`, GPU accept)** | `prose` | `83.92 tok/s` | `—` | **`96.09 tok/s` (`+14.5%`)** | `91.45 tok/s` | `72.16 tok/s` |
+| **`T=0.6` (`pp0`, GPU accept)** | `code` | `86.55 tok/s` | `—` | **`103.55 tok/s` (`+19.6%`)** | `91.83 tok/s` | `92.48 tok/s` |
+| **`T=0.6` (`pp0`, GPU accept)** | `math` | `99.55 tok/s` | `—` | `97.95 tok/s` | `105.98 tok/s` | **`117.82 tok/s` (`+18.4%`)** |
+| **`T=0.9` (`pp15`, penalty)** | `prose` | `71.45 tok/s` | `62.22` (`-11.8%`) | `74.72 tok/s` | `70.53 tok/s` | **`80.38 tok/s` (`+12.5%`)** |
+| **`T=0.9` (`pp15`, penalty)** | `code` | `78.43 tok/s` | `72.71` (`-6.3%`) | **`84.57 tok/s` (`+7.8%`)** | `74.15 tok/s` | `80.85 tok/s` (`+3.1%`) |
+
+#### 3. `B=4` Batched (`200` tokens across all 4 prompts concurrently, aggregate steady `tok/s`)
+
+| Condition | `linear_tv4` | `linear_tv8` | `v0.5.0 tree4` | `v0.5.0 tree8` | Notes |
+|---|---:|---:|---:|---:|---|
+| **Greedy** | `202.11` (`49.26 ms`) | `187.13` (`63.87 ms`) | **`214.07`** (`48.18 ms`, **`+5.9%`**) | `203.81` (`65.07 ms`) | `4/4` exact parity (`tree4==tv4`, `tree8==tv8`) |
+| **`T=0.6` (`pp0`)** | `208.16` (`48.61 ms`) | `183.63` (`66.06 ms`) | `213.38` (`49.42 ms`, `+2.5%`) | **`213.54`** (`67.87 ms`, **`+2.6%`**, `acc=2.69`) | GPU `cuda_dflash2_accept_tree` + `tree_commit_dev` |
+| **`T=0.9` (`pp0`)** | `214.87` (`48.87 ms`) | `174.76` (`65.25 ms`) | `214.55` (`49.36 ms`) | **`215.78`** (`67.81 ms`, **`+0.4%`**, `acc=2.71`) | Eliminates `T_v=8` `B=4` `T=0.9` deficit |
+
+Sparse QSA `>2048` (`2,100`-token prompt -> `32` greedy tokens): exact match against `B=1` baseline for `linear`, `tree4`, and `tree8` (`sha256` prefix `312f751f8d6fbb43`). Unbiasedness & kernel audit: 50,000-trial CPU (`test_14`) and GPU (`test_15`) Monte Carlo checks both pass at `L1 < 0.025`; `T_v=4` conv1d/GDN/QSA & C `q4_ple_batch_tree_row_ids` pass (`test_16`); `186/186` audited `sm_121a` kernels in `get_kernel_sources()` compile at `0B/0B` PTXAS spills; and `eval_gb10.py --mode fast` passes (`nontie_min_cos=0.999977`, `b1 fixed8/adaptive exact64/96=true`, `PLE mincore_pages=0`).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep

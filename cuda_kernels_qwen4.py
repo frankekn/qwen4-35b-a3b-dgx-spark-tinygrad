@@ -17388,23 +17388,81 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
-_DFLASH2_SELECT_TMPL = """
+_DFLASH2_RACE_HELPERS = """
 #include <cuda_bf16.h>
-__device__ __forceinline__ unsigned long long df2_kmix(unsigned long long x) {{
+__device__ __forceinline__ unsigned long long df2_kmix(unsigned long long x) {
   x ^= x >> 30;
   x *= 0xBF58476D1CE4E5B9ull;
   x ^= x >> 27;
   x *= 0x94D049BB133111EBull;
   return x ^ (x >> 31);
-}}
-__device__ __forceinline__ float df2_race_u(unsigned long long seed, unsigned int pos, unsigned int id) {{
+}
+__device__ __forceinline__ float df2_race_u(unsigned long long seed, unsigned int pos, unsigned int id) {
   unsigned long long x = df2_kmix(seed + 0x9E3779B97F4A7C15ull);
   x = df2_kmix(x ^ ((unsigned long long)pos * 0xD1B54A32D192ED03ull));
   x = df2_kmix(x ^ (unsigned long long)id);
   float u = (float((unsigned int)(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
   return fminf(u, __uint_as_float(0x3F7FFFFFu));
-}}
+}
+__device__ __forceinline__ float df2_filter_top16(
+    float s_val, int id_c, int tid, int has_filter,
+    float draft_top_p, float draft_min_p, int draft_top_k,
+    float* __restrict__ p_raw_sh, int* __restrict__ keep_sh, int* __restrict__ ord_sh,
+    int& kept_out) {
+  constexpr int TOP = 16;
+  float max_s = s_val;
+  #pragma unroll
+  for (int o = 8; o > 0; o >>= 1) max_s = fmaxf(max_s, __shfl_xor_sync(0xffffu, max_s, o));
+  float w_val = expf(s_val - max_s);
+  float z = w_val;
+  #pragma unroll
+  for (int o = 8; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffu, z, o);
+  float p_val = w_val / z;
+  p_raw_sh[tid] = p_val;
 
+  const bool use_top_p = (has_filter != 0) && (draft_top_p > 0.0f && draft_top_p < 1.0f);
+  const bool use_min_p = (has_filter != 0) && (draft_min_p > 0.0f && draft_min_p < 1.0f);
+  const bool use_top_k = (has_filter != 0) && (draft_top_k > 0 && draft_top_k < TOP);
+  if (!use_top_p && !use_min_p && !use_top_k) {
+    keep_sh[tid] = 1;
+  } else {
+    int rank = 0;
+    #pragma unroll
+    for (int j = 0; j < TOP; ++j) {
+      float sj = __shfl_sync(0xffffu, s_val, j);
+      int idj = __shfl_sync(0xffffu, id_c, j);
+      if (sj > s_val || (sj == s_val && idj < id_c)) rank += 1;
+    }
+    ord_sh[rank] = tid;
+    keep_sh[tid] = 0;
+    __syncwarp(0xffffu);
+    if (tid == 0) {
+      int k_lim = use_top_k ? draft_top_k : TOP;
+      int first_c = ord_sh[0];
+      keep_sh[first_c] = 1;
+      float cum = p_raw_sh[first_c];
+      float p_max = cum;
+      for (int j = 1; j < k_lim; ++j) {
+        if (use_top_p && cum >= draft_top_p) break;
+        int c = ord_sh[j];
+        if (use_min_p && p_raw_sh[c] < draft_min_p * p_max) break;
+        keep_sh[c] = 1;
+        cum += p_raw_sh[c];
+      }
+    }
+    __syncwarp(0xffffu);
+  }
+  int kept = keep_sh[tid];
+  float z_keep = kept ? p_val : 0.0f;
+  #pragma unroll
+  for (int o = 8; o > 0; o >>= 1) z_keep += __shfl_xor_sync(0xffffu, z_keep, o);
+  kept_out = (kept != 0 && z_keep > 0.0f) ? 1 : 0;
+  return kept_out ? (p_val / z_keep) : 0.0f;
+}
+"""
+
+
+_DFLASH2_SELECT_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
     int* __restrict__ walks,
     float* __restrict__ chances,
@@ -17479,55 +17537,12 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
         float sv_c = HAS_CAP ? (CAP * tanhf(sc[tid] / CAP)) : sc[tid];
         float s_val = sv_c * inv_t;
-        float max_s = s_val;
-        #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) max_s = fmaxf(max_s, __shfl_xor_sync(0xffffu, max_s, o));
-        float w_val = expf(s_val - max_s);
-        float z = w_val;
-        #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffu, z, o);
-        float p_val = w_val / z;
-        p_raw_sh[tid] = p_val;
-
-        const bool use_top_p = HAS_FILTER && (draft_top_p > 0.0f && draft_top_p < 1.0f);
-        const bool use_min_p = HAS_FILTER && (draft_min_p > 0.0f && draft_min_p < 1.0f);
-        const bool use_top_k = HAS_FILTER && (draft_top_k > 0 && draft_top_k < TOP);
         int id_c = cand[(unsigned long long)r * 2 * TOP + tid];
-        if (!use_top_p && !use_min_p && !use_top_k) {{
-          keep_sh[tid] = 1;
-        }} else {{
-          int rank = 0;
-          #pragma unroll
-          for (int j = 0; j < TOP; ++j) {{
-            float sj = __shfl_sync(0xffffu, s_val, j);
-            int idj = __shfl_sync(0xffffu, id_c, j);
-            if (sj > s_val || (sj == s_val && idj < id_c)) rank += 1;
-          }}
-          ord_sh[rank] = tid;
-          keep_sh[tid] = 0;
-          __syncwarp(0xffffu);
-          if (tid == 0) {{
-            int k_lim = use_top_k ? draft_top_k : TOP;
-            int first_c = ord_sh[0];
-            keep_sh[first_c] = 1;
-            float cum = p_raw_sh[first_c];
-            float p_max = cum;
-            for (int j = 1; j < k_lim; ++j) {{
-              if (use_top_p && cum >= draft_top_p) break;
-              int c = ord_sh[j];
-              if (use_min_p && p_raw_sh[c] < draft_min_p * p_max) break;
-              keep_sh[c] = 1;
-              cum += p_raw_sh[c];
-            }}
-          }}
-          __syncwarp(0xffffu);
-        }}
-
-        int kept = keep_sh[tid];
-        float z_keep = kept ? p_val : 0.0f;
-        #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) z_keep += __shfl_xor_sync(0xffffu, z_keep, o);
-        q_sh[tid] = kept ? (p_val / z_keep) : 0.0f;
+        int kept = 0;
+        q_sh[tid] = df2_filter_top16(
+          s_val, id_c, tid, HAS_FILTER, draft_top_p, draft_min_p, draft_top_k,
+          p_raw_sh, keep_sh, ord_sh, kept
+        );
 
         float v_c = kept ? (s_val - logf(-logf(df2_race_u(seed, first_pos + (unsigned int)(t - 1), (unsigned int)id_c)))) : __uint_as_float(0xFF800000u);
         int b_idx = tid;
@@ -17583,7 +17598,7 @@ def build_dflash2_top16_srcs(
   cap_v = float(cap) if has_cap else 1.0
   has_filter = int(ks >= 7)
   ns_name = f"q4_df2_sel_d{d_i}_cap{int(cap_v) if has_cap else 0}" + (f"_ks{ks}" if ks != 4 else "")
-  ss = _DFLASH2_SELECT_TMPL.format(
+  ss = _DFLASH2_RACE_HELPERS + _DFLASH2_SELECT_TMPL.format(
     name=ns_name, block=d_i + 1, depth=d_i, has_cap=has_cap, cap=repr(cap_v),
     keys_stride=ks, has_filter=has_filter,
   )
@@ -18102,32 +18117,421 @@ def cuda_dflash2_accept_block(
   return res[0], res[1]
 
 
+_DFLASH2_ACCEPT_TREE_TMPL = """
+extern "C" __global__ void __launch_bounds__(32) {name}(
+    int* __restrict__ packed_out,
+    int* __restrict__ commit_meta_out,
+    int* __restrict__ ingest_meta_out,
+    const int* __restrict__ tree_toks,
+    const int* __restrict__ tree_meta,
+    const float* __restrict__ topv,
+    const int* __restrict__ topi,
+    const int* __restrict__ cids,
+    const float* __restrict__ cprobs,
+    const int* __restrict__ params) {{
+  constexpr int T_V = {T_V};
+  constexpr int DEPTH = T_V - 1;
+  constexpr int K_OUT = {K_OUT};
+  constexpr int Q_W = {Q_W};
+
+  int r = blockIdx.x;
+  int lane = threadIdx.x;
+  const int* pr = params + r * 9;
+  int slot_id = pr[0];
+  int anchor = pr[1];
+  int* packed = packed_out + r * (T_V + 3);
+  int* cmeta = commit_meta_out + r * 4;
+  int* imeta = ingest_meta_out + r * 4;
+
+  if (anchor < 0) {{
+    if (lane < T_V + 3) packed[lane] = 0;
+    if (lane == 0) {{
+      cmeta[0] = -1; cmeta[1] = 0; cmeta[2] = slot_id; cmeta[3] = -1;
+      imeta[0] = 0; imeta[1] = -1; imeta[2] = 0; imeta[3] = 0;
+    }}
+    return;
+  }}
+
+  float temp = __int_as_float(pr[2]);
+  float top_p = __int_as_float(pr[3]);
+  float min_p = __int_as_float(pr[4]);
+  int top_k = pr[5];
+  int has_q = pr[6];
+  unsigned int seed_lo = static_cast<unsigned int>(pr[7]);
+  unsigned int seed_hi = static_cast<unsigned int>(pr[8]);
+
+  __shared__ int ch_cnt[8];
+  __shared__ int ch_idx[64];
+  if (lane < 8) ch_cnt[lane] = 0;
+  __syncwarp();
+  if (lane == 0) {{
+    for (int t = 1; t < T_V; ++t) {{
+      int p = tree_meta[(r * T_V + t) * 4 + 0];
+      if (0 <= p && p < t) {{
+        int cnt = ch_cnt[p];
+        ch_idx[p * 8 + cnt] = t;
+        ch_cnt[p] = cnt + 1;
+      }}
+    }}
+  }}
+  __syncwarp();
+
+  if (temp <= 0.0f || top_k == 1) {{
+    if (lane == 0) {{
+      int cur = 0;
+      int n_acc = 0;
+      int path_pack = 0;
+      for (int step = 0; step < T_V; ++step) {{
+        int tok = topi[((unsigned long long)r * T_V + cur) * K_OUT];
+        packed[3 + step] = tok;
+        int matched = -1;
+        int nc = ch_cnt[cur];
+        for (int ci = 0; ci < nc; ++ci) {{
+          int ch = ch_idx[cur * 8 + ci];
+          if (tree_toks[r * T_V + ch] == tok) {{ matched = ch; break; }}
+        }}
+        if (matched < 0) break;
+        n_acc += 1;
+        cur = matched;
+        path_pack |= (cur & 7) << (3 * n_acc);
+      }}
+      packed[0] = n_acc;
+      packed[1] = cur;
+      packed[2] = path_pack;
+      cmeta[0] = anchor; cmeta[1] = n_acc + 1; cmeta[2] = slot_id; cmeta[3] = path_pack;
+      imeta[0] = slot_id; imeta[1] = anchor; imeta[2] = n_acc + 1; imeta[3] = 0;
+    }}
+    return;
+  }}
+
+  __shared__ float sh_p[DEPTH][K_OUT];
+  __shared__ int sh_id[DEPTH][K_OUT];
+  __shared__ int sh_kuse[DEPTH];
+  __shared__ float sh_w[DEPTH + 1];
+  __shared__ float sh_res[K_OUT];
+  __shared__ int sh_bon_id[K_OUT];
+  __shared__ int sh_qid[Q_W];
+  __shared__ float sh_qp[Q_W];
+  __shared__ int sh_chain[T_V];
+
+  float inv_t = (temp > 1e-30f) ? (1.0f / temp) : 1e30f;
+  int cur = 0;
+  int n_acc = 0;
+  int path_pack = 0;
+  int j0 = lane;
+  int j1 = lane + 32;
+
+  for (int step = 0; step < T_V; ++step) {{
+    int c_len_l0 = 0;
+    int is_chain_l0 = 0;
+    if (lane == 0) {{
+      int v = cur;
+      sh_chain[0] = v;
+      while (ch_cnt[v] == 1 && c_len_l0 < DEPTH) {{
+        v = ch_idx[v * 8];
+        sh_chain[++c_len_l0] = v;
+      }}
+      is_chain_l0 = (ch_cnt[v] == 0 && c_len_l0 >= 1 && has_q != 0) ? 1 : 0;
+    }}
+    __syncwarp();
+    int c_len = __shfl_sync(0xffffffffu, c_len_l0, 0);
+    bool is_chain = (__shfl_sync(0xffffffffu, is_chain_l0, 0) != 0);
+
+    if (is_chain) {{
+      float w_cur = 1.0f;
+      if (lane == 0) sh_w[0] = 1.0f;
+      __syncwarp();
+      for (int k = 0; k < c_len; ++k) {{
+        int node_k = sh_chain[k];
+        if (w_cur <= 0.0f || node_k >= DEPTH) {{
+          if (lane == 0) {{ sh_kuse[k] = 0; sh_w[k + 1] = 0.0f; }}
+          __syncwarp();
+          continue;
+        }}
+        int ku_k = df2_filter_row(
+          topv + ((unsigned long long)r * T_V + node_k) * K_OUT,
+          topi + ((unsigned long long)r * T_V + node_k) * K_OUT,
+          K_OUT, top_k, inv_t, min_p, top_p, lane, sh_p[k], sh_id[k]
+        );
+        if (lane == 0) sh_kuse[k] = ku_k;
+        int child_k = sh_chain[k + 1];
+        int tok = tree_toks[r * T_V + child_k];
+        float px0 = (j0 < ku_k && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
+        float px1 = (j1 < ku_k && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
+        float px = df2_warp_sum(px0 + px1);
+        float qp = 0.0f;
+        if (lane < Q_W) {{
+          unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
+          if (cids[qo] == tok) qp = cprobs[qo];
+        }}
+        float qx = df2_warp_sum(qp);
+        if (lane == 0) {{
+          w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
+          sh_w[k + 1] = w_cur;
+        }}
+        w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
+      }}
+
+      uint4 rnd_blk = df2_philox4x32_10(
+        static_cast<unsigned int>(r), static_cast<unsigned int>(lane),
+        static_cast<unsigned int>(anchor), static_cast<unsigned int>(3 + step), seed_lo, seed_hi
+      );
+      float u_all = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_blk.x, 0));
+      float u_tok = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_blk.y, 0));
+      float u_k = df2_u01_from_u32(rnd_blk.z);
+
+      int keep = 0;
+      int next_token = 0;
+      if (u_all < sh_w[c_len]) {{
+        keep = c_len;
+        int leaf_nd = sh_chain[c_len];
+        int ku_b = df2_filter_row(
+          topv + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
+          topi + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
+          K_OUT, top_k, inv_t, min_p, top_p, lane, sh_res, sh_bon_id
+        );
+        float pb0 = (j0 < ku_b) ? sh_res[j0] : 0.0f;
+        float pb1 = (j1 < ku_b) ? sh_res[j1] : 0.0f;
+        int ib0 = (j0 < ku_b) ? sh_bon_id[j0] : 0;
+        int ib1 = (j1 < ku_b) ? sh_bon_id[j1] : 0;
+        next_token = df2_sample_cat64(pb0, pb1, ib0, ib1, ku_b, u_tok, lane);
+      }} else {{
+        for (int k = c_len - 1; k >= 0; --k) {{
+          float wk = sh_w[k];
+          if (k > 0 && wk <= 0.0f) continue;
+          int node_k = sh_chain[k];
+          int ku_k = sh_kuse[k];
+          float pk0 = (j0 < ku_k) ? sh_p[k][j0] : 0.0f;
+          float pk1 = (j1 < ku_k) ? sh_p[k][j1] : 0.0f;
+          int ik0 = (j0 < ku_k) ? sh_id[k][j0] : 0;
+          int ik1 = (j1 < ku_k) ? sh_id[k][j1] : 0;
+
+          if (lane < Q_W) {{
+            unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
+            sh_qid[lane] = cids[qo];
+            sh_qp[lane] = cprobs[qo];
+          }}
+          __syncwarp();
+          float qm0 = 0.0f, qm1 = 0.0f;
+          if (j0 < ku_k) {{
+            #pragma unroll 4
+            for (int qi = 0; qi < Q_W; ++qi) {{
+              if (sh_qp[qi] > 0.0f && sh_qid[qi] == ik0) qm0 += sh_qp[qi];
+            }}
+          }}
+          if (j1 < ku_k) {{
+            #pragma unroll 4
+            for (int qi = 0; qi < Q_W; ++qi) {{
+              if (sh_qp[qi] > 0.0f && sh_qid[qi] == ik1) qm1 += sh_qp[qi];
+            }}
+          }}
+          float r0 = (j0 < ku_k) ? fmaxf(0.0f, wk * pk0 - qm0) : 0.0f;
+          float r1 = (j1 < ku_k) ? fmaxf(0.0f, wk * pk1 - qm1) : 0.0f;
+          float mass = df2_warp_sum(r0 + r1);
+          float u_keep_k = __shfl_sync(0xffffffffu, u_k, k);
+          bool take = (__shfl_sync(0xffffffffu, ((k == 0) || (mass > 0.0f && u_keep_k < fminf(1.0f, mass / (mass + (1.0f - wk))))) ? 1 : 0, 0) != 0);
+          if (take) {{
+            keep = k;
+            float pr0 = (mass > 0.0f) ? (r0 / mass) : pk0;
+            float pr1 = (mass > 0.0f) ? (r1 / mass) : pk1;
+            next_token = df2_sample_cat64(pr0, pr1, ik0, ik1, ku_k, u_tok, lane);
+            break;
+          }}
+          __syncwarp();
+        }}
+      }}
+      if (lane == 0) {{
+        for (int j = 0; j < keep; ++j) {{
+          int nd = sh_chain[j + 1];
+          packed[3 + step + j] = tree_toks[r * T_V + nd];
+          n_acc += 1;
+          cur = nd;
+          path_pack |= (cur & 7) << (3 * n_acc);
+        }}
+        packed[3 + step + keep] = next_token;
+      }}
+      break;
+    }}
+
+    int ku = df2_filter_row(
+      topv + ((unsigned long long)r * T_V + cur) * K_OUT,
+      topi + ((unsigned long long)r * T_V + cur) * K_OUT,
+      K_OUT, top_k, inv_t, min_p, top_p, lane, sh_p[0], sh_id[0]
+    );
+    float p0 = (j0 < ku) ? sh_p[0][j0] : 0.0f;
+    float p1 = (j1 < ku) ? sh_p[0][j1] : 0.0f;
+    int i0 = (j0 < ku) ? sh_id[0][j0] : 0;
+    int i1 = (j1 < ku) ? sh_id[0][j1] : 0;
+
+    int nc = ch_cnt[cur];
+    bool matched = false;
+    if (nc > 0 && cur < DEPTH && has_q != 0) {{
+      if (lane < Q_W) {{
+        unsigned long long qo = ((unsigned long long)r * DEPTH + cur) * Q_W + lane;
+        sh_qid[lane] = cids[qo];
+        sh_qp[lane] = cprobs[qo];
+      }}
+      __syncwarp();
+      float rem_q = df2_warp_sum((lane < Q_W) ? sh_qp[lane] : 0.0f);
+      for (int ci = 0; ci < nc; ++ci) {{
+        int ch = ch_idx[cur * 8 + ci];
+        int tok_c = tree_toks[r * T_V + ch];
+        float qp_l = (lane < Q_W && sh_qid[lane] == tok_c) ? sh_qp[lane] : 0.0f;
+        float q_raw = df2_warp_sum(qp_l);
+        float q_c = (rem_q > 1e-12f) ? (q_raw / rem_q) : 0.0f;
+        float pc0 = (j0 < ku && i0 == tok_c) ? p0 : 0.0f;
+        float pc1 = (j1 < ku && i1 == tok_c) ? p1 : 0.0f;
+        float p_c = df2_warp_sum(pc0 + pc1);
+
+        uint4 rnd_acc = df2_philox4x32_10(
+          static_cast<unsigned int>(r), static_cast<unsigned int>(cur * 8 + ci),
+          static_cast<unsigned int>(anchor), 1u, seed_lo, seed_hi
+        );
+        float u_acc = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_acc.x, 0));
+        if (q_c > 0.0f && (u_acc * q_c) < p_c) {{
+          if (lane == 0) packed[3 + step] = tok_c;
+          n_acc += 1;
+          cur = ch;
+          path_pack |= (cur & 7) << (3 * n_acc);
+          matched = true;
+          break;
+        }}
+        __syncwarp();
+        float qk0 = 0.0f, qk1 = 0.0f;
+        if (rem_q > 1e-12f) {{
+          float inv_rq = 1.0f / rem_q;
+          if (j0 < ku) {{
+            #pragma unroll 4
+            for (int qi = 0; qi < Q_W; ++qi) {{
+              if (sh_qp[qi] > 0.0f && sh_qid[qi] == i0) qk0 += sh_qp[qi];
+            }}
+            qk0 *= inv_rq;
+          }}
+          if (j1 < ku) {{
+            #pragma unroll 4
+            for (int qi = 0; qi < Q_W; ++qi) {{
+              if (sh_qp[qi] > 0.0f && sh_qid[qi] == i1) qk1 += sh_qp[qi];
+            }}
+            qk1 *= inv_rq;
+          }}
+        }}
+        float r0 = (j0 < ku) ? fmaxf(0.0f, p0 - qk0) : 0.0f;
+        float r1 = (j1 < ku) ? fmaxf(0.0f, p1 - qk1) : 0.0f;
+        float z = df2_warp_sum(r0 + r1);
+        if (z > 1e-12f) {{
+          float inv_z = 1.0f / z;
+          p0 = r0 * inv_z;
+          p1 = r1 * inv_z;
+        }}
+        if (lane < Q_W && sh_qid[lane] == tok_c) sh_qp[lane] = 0.0f;
+        rem_q = fmaxf(0.0f, rem_q - q_raw);
+        __syncwarp();
+      }}
+    }}
+    if (!matched) {{
+      uint4 rnd_bon = df2_philox4x32_10(
+        static_cast<unsigned int>(r), static_cast<unsigned int>(cur),
+        static_cast<unsigned int>(anchor), 2u, seed_lo, seed_hi
+      );
+      float u_bon = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_bon.x, 0));
+      int tok_bon = df2_sample_cat64(p0, p1, i0, i1, ku, u_bon, lane);
+      if (lane == 0) packed[3 + step] = tok_bon;
+      break;
+    }}
+  }}
+
+  if (lane == 0) {{
+    packed[0] = n_acc;
+    packed[1] = cur;
+    packed[2] = path_pack;
+    cmeta[0] = anchor; cmeta[1] = n_acc + 1; cmeta[2] = slot_id; cmeta[3] = path_pack;
+    imeta[0] = slot_id; imeta[1] = anchor; imeta[2] = n_acc + 1; imeta[3] = 0;
+  }}
+}}
+"""
+
+
+def build_dflash2_accept_tree_src(tv: int, k_out: int = 64, q_w: int = 16) -> tuple[str, str]:
+  tv_i = int(tv)
+  k_i = int(k_out)
+  qw_i = int(q_w)
+  assert tv_i in (4, 8) and 1 <= k_i <= 64 and 1 <= qw_i <= 32
+  name = f"q4_df2_accept_tree_t{tv_i}_k{k_i}_q{qw_i}"
+  src = _DFLASH2_ACCEPT_HELPERS + _DFLASH2_ACCEPT_TREE_TMPL.format(
+    name=name, T_V=tv_i, K_OUT=k_i, Q_W=qw_i,
+  )
+  return name, src
+
+
+def cuda_dflash2_accept_tree(
+    tree_toks: Tensor,
+    tree_meta: Tensor,
+    topv: Tensor,
+    topi: Tensor,
+    cids: Tensor,
+    cprobs: Tensor,
+    params: Tensor,
+    packed_out: Tensor,
+    commit_meta_out: Tensor,
+    ingest_meta_out: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+  """GPU-resident lossless stochastic/greedy Tree Verification outputting packed tokens and commit/ingest metadata."""
+  dev = topv.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_V = int(tree_toks.shape[0]), int(tree_toks.shape[1])
+  K_OUT = int(topv.shape[-1])
+  Q_W = int(cids.shape[-1])
+  assert T_V in (4, 8) and int(tree_meta.shape[0]) == B and int(tree_meta.shape[1]) == T_V
+  assert int(topv.numel()) == B * T_V * K_OUT and int(topi.numel()) == B * T_V * K_OUT
+  assert int(params.shape[0]) == B and int(params.shape[1]) == 9
+  assert int(packed_out.shape[0]) == B and int(packed_out.shape[1]) == T_V + 3
+  assert int(commit_meta_out.shape[0]) == B and int(commit_meta_out.shape[1]) == 4
+  assert int(ingest_meta_out.shape[0]) == B and int(ingest_meta_out.shape[1]) == 4
+  name, src = build_dflash2_accept_tree_src(T_V, k_out=K_OUT, q_w=Q_W)
+  lib = _compile_cuda(dev, name, src)
+  est = Estimates(ops=B * T_V * K_OUT * 14, mem=B * T_V * K_OUT * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(32, "lidx0")
+    gidx0 = UOp.special(B, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = packed_out.custom_kernel(
+    commit_meta_out, ingest_meta_out, tree_toks, tree_meta, topv, topi, cids, cprobs, params, fxn=fxn,
+  )
+  return res[0], res[1], res[2]
+
+
 # ==============================================================================
 # Lossless Probability-Guided Tree Verification Kernels (DFlash2 + GDN + PLE + QSA)
 # ==============================================================================
 
 _DFLASH2_TREE_SELECT_TMPL = """
-#include <cuda_bf16.h>
-extern "C" __global__ void __launch_bounds__(256) {name}(
+extern "C" __global__ void __launch_bounds__(256, 2) {name}(
     int* __restrict__ tree_toks,
     int* __restrict__ tree_meta,
+    int* __restrict__ cand_ids,
+    float* __restrict__ cand_probs,
     const int* __restrict__ anchors,
     const int* __restrict__ cand,
     const float* __restrict__ g,
     const __nv_bfloat16* __restrict__ pred,
     const __nv_bfloat16* __restrict__ succ,
     const int* __restrict__ keys) {{
-  constexpr int DEPTH = 7;
-  constexpr int BLOCK = 8;
+  constexpr int DEPTH = {depth};
+  constexpr int BLOCK = {block};
   constexpr int RANK = 256;
   constexpr int TOP = 16;
   constexpr int HAS_CAP = {has_cap};
   constexpr float CAP = {cap}f;
   constexpr int KEYS_STRIDE = {keys_stride};
+  constexpr int HAS_FILTER = {has_filter};
 
   __shared__ float pg[RANK];
   __shared__ float sc[TOP];
   __shared__ float cand_lp[DEPTH][TOP];
+  __shared__ float cand_q[DEPTH][TOP];
   __shared__ int cand_tok[DEPTH][TOP];
   __shared__ int cand_used[DEPTH][TOP];
   __shared__ int node_tok[BLOCK];
@@ -18136,6 +18540,10 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   __shared__ int node_mask[BLOCK];
   __shared__ int node_anc_pack[BLOCK];
   __shared__ float node_logp[BLOCK];
+  __shared__ float fail_prob[BLOCK];
+  __shared__ float p_raw_sh[TOP];
+  __shared__ int keep_sh[TOP];
+  __shared__ int ord_sh[TOP];
   __shared__ float red_lp[8];
   __shared__ int red_u[8];
   __shared__ int red_c[8];
@@ -18145,11 +18553,23 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   if (anchor < 0) {{
     if (tid < BLOCK) tree_toks[s * BLOCK + tid] = 0;
     if (tid < BLOCK * 4) tree_meta[s * BLOCK * 4 + tid] = 0;
+    if (tid < DEPTH * TOP) {{
+      cand_ids[(unsigned long long)s * DEPTH * TOP + tid] = 0;
+      cand_probs[(unsigned long long)s * DEPTH * TOP + tid] = 0.0f;
+    }}
     return;
   }}
 
-  float inv_t = __int_as_float(keys[s * KEYS_STRIDE + 2]);
-  if (!(inv_t > 0.0f)) inv_t = 1.0f;
+  const int* k_row = keys + s * KEYS_STRIDE;
+  float inv_t = __int_as_float(k_row[2]);
+  unsigned long long seed = (KEYS_STRIDE >= 2) ? (((unsigned long long)(unsigned int)k_row[1] << 32) | (unsigned long long)(unsigned int)k_row[0]) : 0ULL;
+  unsigned int first_pos = (KEYS_STRIDE >= 4) ? (unsigned int)k_row[3] : 0u;
+  float draft_top_p = HAS_FILTER ? __int_as_float(k_row[4]) : 0.0f;
+  float draft_min_p = HAS_FILTER ? __int_as_float(k_row[5]) : 0.0f;
+  int draft_top_k = HAS_FILTER ? k_row[6] : 0;
+  const bool is_stoch = (HAS_FILTER != 0) && (inv_t > 0.0f) && (draft_top_k != 1) && (seed != 0ULL) && ((draft_top_p > 0.0f) || (first_pos > 0u));
+  float inv_t_det = (inv_t > 0.0f) ? inv_t : 1.0f;
+
   if (tid == 0) {{
     node_tok[0] = anchor;
     node_parent[0] = -1;
@@ -18157,6 +18577,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     node_mask[0] = 1;
     node_anc_pack[0] = 0;
     node_logp[0] = 0.0f;
+    fail_prob[0] = 1.0f;
   }}
 
   for (int step = 0; step < DEPTH; ++step) {{
@@ -18179,82 +18600,167 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
       }}
       __syncthreads();
       if (tid < TOP) {{
+        int id_c = cand[(unsigned long long)r * 2 * TOP + tid];
         float sv_c = HAS_CAP ? (CAP * tanhf(sc[tid] / CAP)) : sc[tid];
-        float s_val = sv_c * inv_t;
-        float max_s = s_val;
-        #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) max_s = fmaxf(max_s, __shfl_xor_sync(0xffffu, max_s, o));
-        float ex = expf(s_val - max_s);
-        float z = ex;
-        #pragma unroll
-        for (int o = 8; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffu, z, o);
-        cand_lp[step][tid] = node_logp[step] + (s_val - max_s) - logf(z);
-        cand_tok[step][tid] = cand[(unsigned long long)r * 2 * TOP + tid];
-        cand_used[step][tid] = 0;
+        if (is_stoch) {{
+          float s_val = sv_c * inv_t;
+          int kept = 0;
+          float q_u = df2_filter_top16(
+            s_val, id_c, tid, HAS_FILTER, draft_top_p, draft_min_p, draft_top_k,
+            p_raw_sh, keep_sh, ord_sh, kept
+          );
+          cand_ids[((unsigned long long)s * DEPTH + step) * TOP + tid] = id_c;
+          cand_probs[((unsigned long long)s * DEPTH + step) * TOP + tid] = q_u;
+          cand_q[step][tid] = q_u;
+          cand_lp[step][tid] = kept
+            ? (logf(fmaxf(q_u, 1e-30f)) - logf(-logf(df2_race_u(seed, first_pos * 8u + (unsigned int)step, (unsigned int)id_c))))
+            : -3.402823466e+38f;
+          cand_tok[step][tid] = id_c;
+          cand_used[step][tid] = kept ? 0 : 1;
+        }} else {{
+          float s_val = sv_c * inv_t_det;
+          float max_s = s_val;
+          #pragma unroll
+          for (int o = 8; o > 0; o >>= 1) max_s = fmaxf(max_s, __shfl_xor_sync(0xffffu, max_s, o));
+          float ex = expf(s_val - max_s);
+          float z = ex;
+          #pragma unroll
+          for (int o = 8; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffu, z, o);
+          float q_det = ex / z;
+          cand_ids[((unsigned long long)s * DEPTH + step) * TOP + tid] = id_c;
+          cand_probs[((unsigned long long)s * DEPTH + step) * TOP + tid] = q_det;
+          cand_q[step][tid] = q_det;
+          cand_lp[step][tid] = node_logp[step] + (s_val - max_s) - logf(z);
+          cand_tok[step][tid] = id_c;
+          cand_used[step][tid] = 0;
+        }}
       }}
     }} else {{
       if (tid < TOP) {{
+        cand_ids[((unsigned long long)s * DEPTH + step) * TOP + tid] = 0;
+        cand_probs[((unsigned long long)s * DEPTH + step) * TOP + tid] = 0.0f;
         cand_lp[step][tid] = -3.402823466e+38f;
+        cand_q[step][tid] = 0.0f;
         cand_tok[step][tid] = 0;
         cand_used[step][tid] = 1;
       }}
     }}
     __syncthreads();
 
-    float my_lp = -3.402823466e+38f;
-    int my_u = 1024;
-    int my_c = 1024;
-    int total_cand = (step + 1) * TOP;
-    if (tid < total_cand) {{
-      int u = tid >> 4;
-      int c = tid & 15;
-      if (cand_used[u][c] == 0) {{
-        my_lp = cand_lp[u][c];
-        my_u = u;
-        my_c = c;
+    if (is_stoch) {{
+      if (tid == 0) {{
+        int bu = -1;
+        float best_sc = -1.0f;
+        for (int u = 0; u <= step; ++u) {{
+          if (node_depth[u] >= DEPTH) continue;
+          float mq = 0.0f;
+          for (int c = 0; c < TOP; ++c) {{
+            if (cand_used[u][c] == 0 && cand_q[u][c] > mq) mq = cand_q[u][c];
+          }}
+          if (mq <= 0.0f) continue;
+          float u_sc = fail_prob[u] * mq;
+          if (u_sc > best_sc) {{
+            best_sc = u_sc;
+            bu = u;
+          }}
+        }}
+        if (bu < 0) {{
+          for (int u = 0; u <= step; ++u) {{
+            if (node_depth[u] >= DEPTH) continue;
+            for (int c = 0; c < TOP; ++c) {{
+              if (cand_used[u][c] == 0) {{ bu = u; break; }}
+            }}
+            if (bu >= 0) break;
+          }}
+        }}
+        int bc = 0;
+        if (bu >= 0) {{
+          float blp = -3.402823466e+38f;
+          bool found_u = false;
+          for (int c = 0; c < TOP; ++c) {{
+            if (cand_used[bu][c] == 0) {{
+              float glp = cand_lp[bu][c];
+              if (!found_u || glp > blp) {{
+                blp = glp;
+                bc = c;
+                found_u = true;
+              }}
+            }}
+          }}
+        }} else {{
+          bu = 0;
+          for (int u = 0; u <= step; ++u) {{
+            if (node_depth[u] < DEPTH) {{ bu = u; break; }}
+          }}
+          bc = 0;
+        }}
+        cand_used[bu][bc] = 1;
+        int next_k = step + 1;
+        int nd = node_depth[bu] + 1;
+        node_tok[next_k] = cand_tok[bu][bc];
+        node_parent[next_k] = bu;
+        node_depth[next_k] = nd;
+        node_mask[next_k] = node_mask[bu] | (1 << next_k);
+        node_anc_pack[next_k] = node_anc_pack[bu] | (next_k << (3 * nd));
+        node_logp[next_k] = 0.0f;
+        fail_prob[next_k] = fail_prob[bu] * cand_q[bu][bc];
       }}
-    }}
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {{
-      float olp = __shfl_xor_sync(0xffffffffu, my_lp, o);
-      int ou = __shfl_xor_sync(0xffffffffu, my_u, o);
-      int oc = __shfl_xor_sync(0xffffffffu, my_c, o);
-      if (olp > my_lp || (olp == my_lp && (oc < my_c || (oc == my_c && ou < my_u)))) {{
-        my_lp = olp;
-        my_u = ou;
-        my_c = oc;
-      }}
-    }}
-    if (lane == 0) {{
-      red_lp[w] = my_lp;
-      red_u[w] = my_u;
-      red_c[w] = my_c;
-    }}
-    __syncthreads();
-    if (tid == 0) {{
-      float blp = red_lp[0];
-      int bu = red_u[0];
-      int bc = red_c[0];
-      #pragma unroll
-      for (int ww = 1; ww < 8; ++ww) {{
-        float olp = red_lp[ww];
-        int ou = red_u[ww];
-        int oc = red_c[ww];
-        if (olp > blp || (olp == blp && (oc < bc || (oc == bc && ou < bu)))) {{
-          blp = olp;
-          bu = ou;
-          bc = oc;
+    }} else {{
+      float my_lp = -3.402823466e+38f;
+      int my_u = 1024;
+      int my_c = 1024;
+      int total_cand = (step + 1) * TOP;
+      if (tid < total_cand) {{
+        int u = tid >> 4;
+        int c = tid & 15;
+        if (cand_used[u][c] == 0) {{
+          my_lp = cand_lp[u][c];
+          my_u = u;
+          my_c = c;
         }}
       }}
-      cand_used[bu][bc] = 1;
-      int next_k = step + 1;
-      int nd = node_depth[bu] + 1;
-      node_tok[next_k] = cand_tok[bu][bc];
-      node_parent[next_k] = bu;
-      node_depth[next_k] = nd;
-      node_mask[next_k] = node_mask[bu] | (1 << next_k);
-      node_anc_pack[next_k] = node_anc_pack[bu] | (next_k << (3 * nd));
-      node_logp[next_k] = blp;
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {{
+        float olp = __shfl_xor_sync(0xffffffffu, my_lp, o);
+        int ou = __shfl_xor_sync(0xffffffffu, my_u, o);
+        int oc = __shfl_xor_sync(0xffffffffu, my_c, o);
+        if (olp > my_lp || (olp == my_lp && (oc < my_c || (oc == my_c && ou < my_u)))) {{
+          my_lp = olp;
+          my_u = ou;
+          my_c = oc;
+        }}
+      }}
+      if (lane == 0) {{
+        red_lp[w] = my_lp;
+        red_u[w] = my_u;
+        red_c[w] = my_c;
+      }}
+      __syncthreads();
+      if (tid == 0) {{
+        float blp = red_lp[0];
+        int bu = red_u[0];
+        int bc = red_c[0];
+        #pragma unroll
+        for (int ww = 1; ww < 8; ++ww) {{
+          float olp = red_lp[ww];
+          int ou = red_u[ww];
+          int oc = red_c[ww];
+          if (olp > blp || (olp == blp && (oc < bc || (oc == bc && ou < bu)))) {{
+            blp = olp;
+            bu = ou;
+            bc = oc;
+          }}
+        }}
+        cand_used[bu][bc] = 1;
+        int next_k = step + 1;
+        int nd = node_depth[bu] + 1;
+        node_tok[next_k] = cand_tok[bu][bc];
+        node_parent[next_k] = bu;
+        node_depth[next_k] = nd;
+        node_mask[next_k] = node_mask[bu] | (1 << next_k);
+        node_anc_pack[next_k] = node_anc_pack[bu] | (next_k << (3 * nd));
+        node_logp[next_k] = blp;
+      }}
     }}
   }}
   __syncthreads();
@@ -18270,20 +18776,23 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
 
 def build_dflash2_top16_tree_srcs(
-    v_pad: int, vocab_size: int, cap: float = 0.0, keys_stride: int = 7,
+    v_pad: int, vocab_size: int, cap: float = 0.0, keys_stride: int = 7, block: int = 8,
 ) -> tuple[str, str, str, str, str, str]:
   chunks = ceildiv(vocab_size, 4096)
   ks = int(keys_stride)
-  assert chunks <= 64 and ks in (4, 7)
+  blk = int(block)
+  assert chunks <= 64 and ks in (4, 7) and blk in (4, 8)
   np_name = f"q4_df2_top16_p_{v_pad}_{vocab_size}"
   sp = _DFLASH2_TOP16_PART_TMPL.format(name=np_name, v_pad=v_pad, v_real=vocab_size)
   nm_name = f"q4_df2_top16_m_{chunks}"
   sm = _DFLASH2_TOP16_MERGE_TMPL.format(name=nm_name, chunks=chunks)
   has_cap = int(cap > 0.0)
   cap_v = float(cap) if has_cap else 1.0
-  ns_name = f"q4_df2_tree_sel_cap{int(cap_v) if has_cap else 0}_ks{ks}"
-  ss = _DFLASH2_TREE_SELECT_TMPL.format(
-    name=ns_name, has_cap=has_cap, cap=repr(cap_v), keys_stride=ks,
+  has_filter = int(ks >= 7)
+  ns_name = f"q4_df2_tree_sel_cap{int(cap_v) if has_cap else 0}_ks{ks}" + (f"_b{blk}" if blk != 8 else "")
+  ss = _DFLASH2_RACE_HELPERS + _DFLASH2_TREE_SELECT_TMPL.format(
+    name=ns_name, block=blk, depth=blk - 1, has_cap=has_cap, cap=repr(cap_v),
+    keys_stride=ks, has_filter=has_filter,
   )
   return np_name, sp, nm_name, sm, ns_name, ss
 
@@ -18291,19 +18800,24 @@ def build_dflash2_top16_tree_srcs(
 def cuda_dflash2_top16_tree_select(
     logits_f32: Tensor, g_f32: Tensor, anchors_i32: Tensor,
     pred_bf16: Tensor, succ_bf16: Tensor, keys_i32: Tensor,
-    vocab_size: int = 248320, cap: float = 0.0,
+    vocab_size: int = 248320, cap: float = 0.0, block: int = 8,
     tree_toks_buf: Tensor | None = None, tree_meta_buf: Tensor | None = None,
-) -> tuple[Tensor, Tensor]:
-  """Build probability-guided T_v=8 tree in topological order per request slot."""
+    cand_ids_buf: Tensor | None = None, cand_probs_buf: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+  """Build probability-guided or Gumbel-Top-K T_v in {4, 8} tree in topological order per request slot."""
+  blk = int(block)
+  depth = blk - 1
   R, v_pad = int(logits_f32.shape[0]), int(logits_f32.shape[1])
   keys_stride = int(keys_i32.shape[1])
-  assert R % 7 == 0 and int(g_f32.shape[0]) == R and int(g_f32.shape[1]) == 256
+  assert blk in (4, 8) and R % depth == 0 and int(g_f32.shape[0]) == R and int(g_f32.shape[1]) == 256
   assert keys_stride in (4, 7)
-  S = R // 7
+  S = R // depth
   chunks = ceildiv(vocab_size, 4096)
   dev = logits_f32.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
-  np_name, sp, nm_name, sm, ns_name, ss = build_dflash2_top16_tree_srcs(v_pad, vocab_size, cap, keys_stride=keys_stride)
+  np_name, sp, nm_name, sm, ns_name, ss = build_dflash2_top16_tree_srcs(
+    v_pad, vocab_size, cap, keys_stride=keys_stride, block=blk,
+  )
   lib_p = _compile_cuda(dev, np_name, sp)
   lib_m = _compile_cuda(dev, nm_name, sm)
   lib_s = _compile_cuda(dev, ns_name, ss)
@@ -18332,19 +18846,21 @@ def cuda_dflash2_top16_tree_select(
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sm), UOp(Ops.BINARY, arg=lib_m)))
 
   cand_out = cand.custom_kernel(res_p[0], res_p[1], fxn=fxn_m)[0]
-  ttb = tree_toks_buf if tree_toks_buf is not None else Tensor.empty((S, 8), dtype=dtypes.int32, device=dev)
-  tmb = tree_meta_buf if tree_meta_buf is not None else Tensor.empty((S, 8, 4), dtype=dtypes.int32, device=dev)
-  est_s = Estimates(ops=S * 7 * 16 * 512, mem=S * 7 * 16 * 512)
+  ttb = tree_toks_buf if tree_toks_buf is not None else Tensor.empty((S, blk), dtype=dtypes.int32, device=dev)
+  tmb = tree_meta_buf if tree_meta_buf is not None else Tensor.empty((S, blk, 4), dtype=dtypes.int32, device=dev)
+  cib = cand_ids_buf if cand_ids_buf is not None else Tensor.empty((S, depth, 16), dtype=dtypes.int32, device=dev)
+  cpb = cand_probs_buf if cand_probs_buf is not None else Tensor.empty((S, depth, 16), dtype=dtypes.float32, device=dev)
+  est_s = Estimates(ops=S * depth * 16 * 512, mem=S * depth * 16 * 512)
 
-  def fxn_s(ttu: UOp, tmu: UOp, au: UOp, cu: UOp, gu: UOp, pu: UOp, su: UOp, ku: UOp) -> UOp:
+  def fxn_s(ttu: UOp, tmu: UOp, ciu: UOp, cpu: UOp, au: UOp, cu: UOp, gu: UOp, pu: UOp, su: UOp, ku: UOp) -> UOp:
     lidx = UOp.special(256, "lidx0")
     gidx0 = UOp.special(S, "gidx0")
-    sink = UOp.sink(ttu.base, tmu.base, au.base, cu.base, gu.base, pu.base, su.base, ku.base,
+    sink = UOp.sink(ttu.base, tmu.base, ciu.base, cpu.base, au.base, cu.base, gu.base, pu.base, su.base, ku.base,
                     lidx, gidx0, arg=KernelInfo(name=ns_name, estimates=est_s))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=ss), UOp(Ops.BINARY, arg=lib_s)))
 
-  res_s = ttb.custom_kernel(tmb, anchors_i32, cand_out, g_c, pred_bf16, succ_bf16, keys_i32, fxn=fxn_s)
-  return res_s[0], res_s[1]
+  res_s = ttb.custom_kernel(tmb, cib, cpb, anchors_i32, cand_out, g_c, pred_bf16, succ_bf16, keys_i32, fxn=fxn_s)
+  return res_s[0], res_s[1], res_s[2], res_s[3]
 
 
 _CAUSAL_CONV1D_SILU_VERIFY_TREE_TMPL = """
@@ -18452,7 +18968,7 @@ def cuda_causal_conv1d_silu_verify_tree(
   C, K = (int(d) for d in weight.shape)
   s_len = (K - 1) * dilation
   xs = int(x.shape[2]) if x_stride is None else int(x_stride)
-  assert xs >= C and T_v == 8 and stv >= T_v and int(state_slots.shape[0]) >= max_batch * stv
+  assert xs >= C and T_v in (4, 8) and stv >= T_v and int(state_slots.shape[0]) >= max_batch * stv
   assert tuple(int(d) for d in state_slots.shape[1:]) == (s_len, C)
   assert int(meta_buf.numel()) >= B * 4 and int(tree_meta.numel()) >= B * T_v * 4
 
@@ -18489,7 +19005,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
     const int* __restrict__ meta_buf,
     const int* __restrict__ prev_commit_meta,
     const int* __restrict__ tree_meta) {{
-  constexpr int T_V = 8;
+  constexpr int T_V = {T_V};
   constexpr int CACHE_TV = {CACHE_TV};
   constexpr int H_K = {H_K};
   constexpr int H_V = {H_V};
@@ -18658,12 +19174,14 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 
 def build_gdn_recurrence_verify_ro_fused_tree_src(cache_tv: int, H_K: int, H_V: int,
                                                   ba_stride: int, b_off: int, a_off: int,
-                                                  prev_stride: int = 5) -> tuple[str, str]:
+                                                  prev_stride: int = 5, t_v: int = 8) -> tuple[str, str]:
   ps = int(prev_stride)
-  assert ps in (4, 5)
-  name = f"q4_gdn_ver_ro_tree_c{cache_tv}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}_p{ps}"
+  tv_i = int(t_v)
+  assert ps in (4, 5) and tv_i in (4, 8)
+  tv_tag = f"_t{tv_i}" if tv_i != 8 else ""
+  name = f"q4_gdn_ver_ro_tree{tv_tag}_c{cache_tv}_{H_K}_{H_V}_{ba_stride}_{b_off}_{a_off}_p{ps}"
   src = _COMMON_DECODE_HELPERS + _GDN_RECURRENCE_VERIFY_RO_FUSED_TREE_TMPL.format(
-    name=name, CACHE_TV=cache_tv, H_K=H_K, H_V=H_V,
+    name=name, T_V=tv_i, CACHE_TV=cache_tv, H_K=H_K, H_V=H_V,
     ba_stride=ba_stride, b_off=b_off, a_off=a_off, prev_stride=ps,
   )
   return name, src
@@ -18676,11 +19194,11 @@ def cuda_gdn_recurrence_verify_ro_fused_tree(
     h_k: int, h_v: int,
     ba_stride: int | None = None, b_offset: int = 0, a_offset: int = 0,
 ) -> tuple[Tensor, Tensor, Tensor]:
-  """Fused deferred-commit + T_v=8 tree GDN verify using 2-bank step_cache and register-cached states."""
+  """Fused deferred-commit + T_v in {4, 8} tree GDN verify using 2-bank step_cache and register-cached states."""
   dev = conv_out.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B, T_v, C = (int(d) for d in conv_out.shape)
-  assert T_v == 8 and step_cache.ndim == 4 and int(step_cache.shape[1]) == 2
+  assert T_v in (4, 8) and step_cache.ndim == 4 and int(step_cache.shape[1]) == 2
   cache_tv = int(step_cache.shape[2])
   cache_stride = h_k * 128 + h_v * 128 + 2 * h_v
   assert C == h_k * 256 + h_v * 128 and h_v % h_k == 0 and h_v % 2 == 0 and cache_tv >= T_v
@@ -18691,7 +19209,7 @@ def cuda_gdn_recurrence_verify_ro_fused_tree(
   assert prev_stride in (4, 5) and int(tree_meta.numel()) >= B * T_v * 4
 
   name, src = build_gdn_recurrence_verify_ro_fused_tree_src(
-    cache_tv, h_k, h_v, stride_use, b_offset, a_offset, prev_stride=prev_stride,
+    cache_tv, h_k, h_v, stride_use, b_offset, a_offset, prev_stride=prev_stride, t_v=T_v,
   )
   lib = _compile_cuda_fp4(dev, name, src)
 
@@ -19828,13 +20346,15 @@ def cuda_qsa_tree_commit_kv(
 
 def cuda_qsa_tree_commit_idx_ring(
     idx_k_ring: Tensor, tree_ikv_buf: Tensor, commit_meta: Tensor,
+    t_per_req: int | None = None,
 ) -> Tensor:
   """Copy winning tree path's idx K vectors into idx_k_ring slots."""
   dev = idx_k_ring.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B = int(commit_meta.shape[0])
   RING_SIZE, IDX_HD = int(idx_k_ring.shape[1]), int(idx_k_ring.shape[2])
-  T_per_req = int(tree_ikv_buf.shape[1])
+  T_per_req = int(tree_ikv_buf.shape[1]) if t_per_req is None else int(t_per_req)
+  assert 1 <= T_per_req <= int(tree_ikv_buf.shape[1])
   name, src = build_qsa_tree_commit_ring_src(T_per_req, IDX_HD, RING_SIZE)
   lib = _compile_cuda(dev, name, src)
   est = Estimates(ops=B * 8 * IDX_HD, mem=B * 8 * IDX_HD * 4)
@@ -20118,23 +20638,34 @@ def get_kernel_sources() -> dict[str, str]:
     "gdn_cprep_wy_smemq_64": build_gdn_chunkwise_srcs(64, 16, 32, 12352, 12288, 12320, use_slot_id=True)[1],
     "gdn_cstate_tf32_opt_64": build_gdn_chunkwise_srcs(64, 16, 32, 12352, 12288, 12320, use_slot_id=True)[3],
     "df2_tree_sel_cap0_ks7": build_dflash2_top16_tree_srcs(248320, 248320, 0.0, keys_stride=7)[5],
+    "df2_tree_sel_cap0_ks7_b4": build_dflash2_top16_tree_srcs(248320, 248320, 0.0, keys_stride=7, block=4)[5],
+    "df2_accept_tree_t4_k64": build_dflash2_accept_tree_src(4, k_out=64, q_w=16)[1],
+    "df2_accept_tree_t8_k64": build_dflash2_accept_tree_src(8, k_out=64, q_w=16)[1],
     "df2_conv1d_tree_d1_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 1, 12352)[1],
+    "df2_conv1d_tree_d1_t4_b4": build_causal_conv1d_silu_verify_tree_src(4, 4, 8192, 4, 1, 12352, state_t_v=8)[1],
     "df2_conv1d_tree_d3_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 3, 8192)[1],
+    "df2_conv1d_tree_d3_t4_b4": build_causal_conv1d_silu_verify_tree_src(4, 4, 8192, 4, 3, 8192, state_t_v=8)[1],
     "df2_gdn_ver_ro_tree_c8_p5": build_gdn_recurrence_verify_ro_fused_tree_src(8, 16, 32, 12352, 12288, 12320, prev_stride=5)[1],
+    "df2_gdn_ver_ro_tree_t4_c8_p5": build_gdn_recurrence_verify_ro_fused_tree_src(8, 16, 32, 12352, 12288, 12320, prev_stride=5, t_v=4)[1],
     "df2_gdn_commit_bk_p5": build_gdn_recurrence_commit_src(8, 16, 32, banked=True, commit_stride=5)[1],
     "df2_qsa_prep_tree_fp16": build_qsa_prep_cache_fused_tree_src(8, 16, 2, 256, 64, 4, 128, 262144, 1e-6, kv_format="fp16")[1],
+    "df2_qsa_prep_tree_t4_fp16": build_qsa_prep_cache_fused_tree_src(4, 16, 2, 256, 64, 4, 128, 262144, 1e-6, kv_format="fp16")[1],
     "df2_qsa_prep_tree_nvfp4": build_qsa_prep_cache_fused_tree_src(8, 16, 2, 256, 64, 4, 128, 262144, 1e-6, kv_format="nvfp4")[1],
     "df2_qsa_idx_score_comm_tree": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 65536, 1040, 1e-6, T_per_req=8)[1],
+    "df2_qsa_idx_score_comm_tree_t4": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 65536, 1040, 1e-6, T_per_req=4)[1],
     "df2_qsa_idx_score_extra_tree": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 65536, 1040, 1e-6, T_per_req=8)[3],
     "df2_qsa_idx_topk_tree": build_qsa_idx_radix_topk_tree_src(2048, 4, 65536, T_per_req=8)[1],
     "df2_qsa_fd_s1_tree_fp16": build_qsa_flash_decode_gqa_tree_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=8, kv_format="fp16")[1],
+    "df2_qsa_fd_s1_tree_t4_fp16": build_qsa_flash_decode_gqa_tree_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=4, kv_format="fp16")[1],
     "df2_qsa_fd_s1_tree_nvfp4": build_qsa_flash_decode_gqa_tree_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=8, kv_format="nvfp4")[1],
     "df2_qsa_flash_tree_fp16": build_qsa_flash_attn_tree_src(16, 2, 256, 262144, 4, 512, T_per_req=8, kv_format="fp16")[1],
     "df2_qsa_flash_tree_nvfp4": build_qsa_flash_attn_tree_src(16, 2, 256, 262144, 4, 512, T_per_req=8, kv_format="nvfp4")[1],
     "df2_qsa_tr_cm_kv_fp16": build_qsa_tree_commit_kv_src(2, 256, 262144, kv_format="fp16")[1],
     "df2_qsa_tr_cm_kv_nvfp4": build_qsa_tree_commit_kv_src(2, 256, 262144, kv_format="nvfp4")[1],
     "df2_qsa_tr_cm_ring": build_qsa_tree_commit_ring_src(8, 128, 1040)[1],
+    "df2_qsa_tr_cm_ring_t4": build_qsa_tree_commit_ring_src(4, 128, 1040)[1],
     "df2_taps_tr_cm": build_taps_tree_commit_src(8, 5, 2048)[1],
+    "df2_taps_tr_cm_t4": build_taps_tree_commit_src(4, 5, 2048)[1],
   }
   out.update(get_bf16x_kernel_sources())
   return out

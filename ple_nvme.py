@@ -830,6 +830,53 @@ void q4_ple_batch_row_ids_i32_cols(
   }
 }
 
+void q4_ple_batch_tree_row_ids(
+  int32_t B, int32_t T, int32_t col_start, int32_t n_prev, int32_t H, int64_t eos,
+  const int32_t *tokens, const int32_t *parents, const int64_t *init_prev,
+  const int64_t *multipliers, const int64_t *sizes, const int64_t *offsets,
+  int64_t *out_rids
+) {
+  int32_t hpo = H / n_prev;
+  int32_t T_out = T - col_start;
+  int64_t prev_toks[16];
+  int64_t anc[16];
+  for (int32_t b = 0; b < B; b++) {
+    const int32_t *btoks = tokens + (size_t)b * (size_t)T;
+    const int32_t *bpars = parents + (size_t)b * (size_t)T;
+    const int64_t *hist_prev = init_prev + (size_t)b * (size_t)n_prev;
+    int64_t *bout = out_rids + (size_t)b * (size_t)T_out * (size_t)H;
+    for (int32_t t = col_start; t < T; t++) {
+      int64_t tok = (int64_t)btoks[t];
+      int32_t na = 0;
+      int32_t p = bpars[t];
+      while (p >= 0 && p < T && na < n_prev) {
+        anc[na++] = (int64_t)btoks[p];
+        p = bpars[p];
+      }
+      int32_t hp_i = 0;
+      for (int32_t k = 0; k < n_prev; k++) prev_toks[k] = eos;
+      for (int32_t order = 0; order < n_prev; order++) {
+        int64_t v = (order < na) ? anc[order] : hist_prev[hp_i++];
+        if (v == eos) break;
+        prev_toks[order] = v;
+      }
+      uint64_t umixed = (uint64_t)tok * (uint64_t)multipliers[0];
+      int64_t *tout = bout + (size_t)(t - col_start) * (size_t)H;
+      for (int32_t order = 0; order < n_prev; order++) {
+        umixed ^= (uint64_t)prev_toks[order] * (uint64_t)multipliers[order + 1];
+        int64_t s = (int64_t)umixed;
+        int32_t base_h = order * hpo;
+        for (int32_t h = base_h; h < base_h + hpo; h++) {
+          int64_t sz = sizes[h];
+          int64_t rem = s % sz;
+          if (rem < 0) rem += sz;
+          tout[h] = offsets[h] + rem;
+        }
+      }
+    }
+  }
+}
+
 void q4_ple_scatter_delta(
   int32_t B, int32_t T, int32_t H, int32_t rb,
   const uint8_t *col0_buf, const uint8_t *delta_buf, uint8_t *out_buf
@@ -1392,6 +1439,12 @@ def _load_ple_fast_lib() -> ctypes.CDLL | None:
         ctypes.c_void_p,
       ]
       lib.q4_ple_batch_row_ids_i32_cols.restype = None
+      lib.q4_ple_batch_tree_row_ids.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p,
+      ]
+      lib.q4_ple_batch_tree_row_ids.restype = None
       lib.q4_ple_scatter_delta.argtypes = [
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -1975,6 +2028,53 @@ def batch_tree_row_ids(
         for h in range(base_h, base_h + heads_per_order):
           out_np[b, t, h] = offs_i[h] + (signed % sizes_i[h])
   return out_np
+
+
+def batch_tree_row_ids_fast(
+  tokens_arr: np.ndarray,
+  parents_arr: np.ndarray,
+  prev_arr: np.ndarray,
+  eos: int,
+  multipliers: Sequence[int],
+  sizes: Sequence[int],
+  offsets: Sequence[int],
+  col_start: int = 0,
+) -> np.ndarray:
+  """C-accelerated batch tree rolling n-gram hash supporting optional col_start > 0."""
+  toks_c = np.ascontiguousarray(tokens_arr, dtype=np.int32)
+  pars_c = np.ascontiguousarray(parents_arr, dtype=np.int32)
+  prev_c = np.ascontiguousarray(prev_arr, dtype=np.int64)
+  B, T = int(toks_c.shape[0]), int(toks_c.shape[1])
+  cs = int(col_start)
+  H = len(sizes)
+  n_prev = len(multipliers) - 1
+  assert 0 <= cs <= T
+  if B == 0 or T == cs:
+    return np.empty((B, 0, H), dtype=np.int64)
+  lib = _load_ple_fast_lib()
+  if lib is not None and 1 <= n_prev <= 16:
+    mult_np = np.asarray(multipliers, dtype=np.int64)
+    sizes_np = np.asarray(sizes, dtype=np.int64)
+    off_np = np.asarray(offsets, dtype=np.int64)
+    out_np = np.empty((B, T - cs, H), dtype=np.int64)
+    lib.q4_ple_batch_tree_row_ids(
+      B, T, cs, n_prev, H, int(eos),
+      toks_c.ctypes.data, pars_c.ctypes.data, prev_c.ctypes.data,
+      mult_np.ctypes.data, sizes_np.ctypes.data, off_np.ctypes.data,
+      out_np.ctypes.data,
+    )
+    return out_np
+  eos_i = int(eos)
+  histories: list[list[int]] = []
+  for b in range(B):
+    hist_b: list[int] = []
+    for k in range(n_prev - 1, -1, -1):
+      v = int(prev_c[b, k])
+      if v != eos_i:
+        hist_b.append(v)
+    histories.append(hist_b)
+  rids = batch_tree_row_ids(toks_c.tolist(), pars_c.tolist(), histories, eos_i, multipliers, sizes, offsets)
+  return rids[:, cs:, :] if cs > 0 else rids
 
 
 class _DirectFileReader:
@@ -2655,8 +2755,9 @@ class PLEStorage:
     out_arr: np.ndarray,
     col0_buf: np.ndarray | None = None,
     prev_arr: np.ndarray | None = None,
+    parents_arr: np.ndarray | None = None,
   ) -> np.ndarray:
-    """Compute batch_row_ids + lookup PLE rows directly into caller buffer in C."""
+    """Compute batch_row_ids (linear or tree) + lookup PLE rows directly into caller buffer in C."""
     B, T = int(tokens_arr.shape[0]), int(tokens_arr.shape[1])
     H = len(sizes)
     n_prev = len(multipliers) - 1
@@ -2711,7 +2812,10 @@ class PLEStorage:
                 prev_np[b, 0] = t_i
       assert self._meta_mult_np is not None and self._meta_sizes_np is not None and self._meta_off_np is not None
 
-      if tokens_arr.dtype == np.int32 and tokens_arr.flags.c_contiguous:
+      if (
+        tokens_arr.dtype == np.int32 and tokens_arr.flags.c_contiguous
+        and (parents_arr is None or (parents_arr.dtype == np.int32 and parents_arr.flags.c_contiguous and parents_arr.shape == tokens_arr.shape))
+      ):
         use_delta = (col0_buf is not None and T > 1 and col0_buf.size >= B * H * self.row_bytes and col0_buf.flags.c_contiguous)
         col_start = 1 if use_delta else 0
         T_out = T - col_start
@@ -2719,12 +2823,20 @@ class PLEStorage:
         if self._rids_scratch.size < n_rids:
           self._rids_scratch = np.empty(n_rids, dtype=np.int64)
         rids_view = self._rids_scratch[:n_rids].reshape(B, T_out, H)
-        self._c_lib.q4_ple_batch_row_ids_i32_cols(
-          B, T, col_start, n_prev, H, int(eos),
-          tokens_arr.ctypes.data, prev_np.ctypes.data,
-          self._meta_mult_np.ctypes.data, self._meta_sizes_np.ctypes.data, self._meta_off_np.ctypes.data,
-          rids_view.ctypes.data,
-        )
+        if parents_arr is not None:
+          self._c_lib.q4_ple_batch_tree_row_ids(
+            B, T, col_start, n_prev, H, int(eos),
+            tokens_arr.ctypes.data, parents_arr.ctypes.data, prev_np.ctypes.data,
+            self._meta_mult_np.ctypes.data, self._meta_sizes_np.ctypes.data, self._meta_off_np.ctypes.data,
+            rids_view.ctypes.data,
+          )
+        else:
+          self._c_lib.q4_ple_batch_row_ids_i32_cols(
+            B, T, col_start, n_prev, H, int(eos),
+            tokens_arr.ctypes.data, prev_np.ctypes.data,
+            self._meta_mult_np.ctypes.data, self._meta_sizes_np.ctypes.data, self._meta_off_np.ctypes.data,
+            rids_view.ctypes.data,
+          )
         if use_delta:
           assert col0_buf is not None
           need_d = n_rids * self.row_bytes
@@ -2739,6 +2851,9 @@ class PLEStorage:
           return out_arr
         return self.lookup_rows_into(rids_view, out_arr)
 
+      if parents_arr is not None:
+        rids = batch_tree_row_ids(tokens_arr.tolist(), parents_arr.tolist(), histories, eos, multipliers, sizes, offsets)
+        return self.lookup_rows_into(rids, out_arr)
       toks_c = np.ascontiguousarray(tokens_arr, dtype=np.int64)
       n_rids = B * T * H
       if self._rids_scratch.size < n_rids:
@@ -2752,7 +2867,11 @@ class PLEStorage:
       )
       return self.lookup_rows_into(rids_view, out_arr)
 
-    rids = batch_row_ids(tokens_arr.tolist(), histories, eos, multipliers, sizes, offsets)
+    rids = (
+      batch_tree_row_ids(tokens_arr.tolist(), parents_arr.tolist(), histories, eos, multipliers, sizes, offsets)
+      if parents_arr is not None
+      else batch_row_ids(tokens_arr.tolist(), histories, eos, multipliers, sizes, offsets)
+    )
     return self.lookup_rows_into(rids, out_arr)
 
   def lookup_rows_raw(self, row_indices: np.ndarray) -> np.ndarray:

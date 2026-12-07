@@ -18,6 +18,7 @@ MTP_K="${MTP_K:-2}"
 DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
 DFLASH2_FMT="${DFLASH2_FMT:-mxfp8}"
 ADAPTIVE_TV="${ADAPTIVE_TV:-1}"
+DFLASH2_TREE="${DFLASH2_TREE:-0}"
 DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
 KV_FORMAT="${KV_FORMAT:-fp16}"
 DEVICE_ACCEPT="${DEVICE_ACCEPT:-1}"
@@ -99,6 +100,9 @@ build_cmd() {
     SERVER_CMD+=(--dflash2 "$DFLASH2" --dflash2-fmt "$DFLASH2_FMT")
     if [[ "$ADAPTIVE_TV" == "0" ]]; then
       SERVER_CMD+=(--no-adaptive-tv)
+    fi
+    if [[ "$DFLASH2_TREE" == "1" ]]; then
+      SERVER_CMD+=(--dflash2-tree)
     fi
   fi
 }

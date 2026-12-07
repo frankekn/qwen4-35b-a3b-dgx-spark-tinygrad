@@ -17,6 +17,7 @@ from bf16x_qwen4 import cuda_bf16x_hc_down_inj, pack_bf16_to_bf16x
 from cuda_kernels_qwen4 import (
   cuda_bf16_linear,
   cuda_causal_conv1d_silu_verify_tree,
+  cuda_dflash2_accept_tree,
   cuda_dflash2_attn,
   cuda_dflash2_block_qkv,
   cuda_dflash2_conv,
@@ -77,6 +78,7 @@ from ple_nvme import (
   PLEStorage,
   batch_row_ids,
   batch_tree_row_ids,
+  batch_tree_row_ids_fast,
   count_resident_pages,
 )
 from quant_sm121 import dequant_mxfp8, dequant_nvfp4, quantize_mxfp8_np, quantize_nvfp4_cuda, quantize_nvfp4_np
@@ -2056,7 +2058,7 @@ class TestDFlash2Qwen4(unittest.TestCase):
     for tree_temp in (1.0, 0.6):
       inv_t_bits = int(np.array([1.0 / tree_temp], dtype=np.float32).view(np.int32)[0])
       keys_np = np.array([[11, 22, inv_t_bits, 0, 0, 0, 0], [33, 44, inv_t_bits, 0, 0, 0, 0]], dtype=np.int32)
-      tt_t, tm_t = cuda_dflash2_top16_tree_select(
+      tt_t, tm_t, *_ = cuda_dflash2_top16_tree_select(
         Tensor(logits_np, device="CUDA").realize(),
         Tensor(g_np, device="CUDA").realize(),
         Tensor(anc_np, dtype=dtypes.int32, device="CUDA").realize(),
@@ -2578,8 +2580,8 @@ class TestDFlash2Qwen4(unittest.TestCase):
       res_tr = m_df.generate_dflash2(prompt1, max_new_tokens=24, stop_ids=set(), tree_mode=True)
       self.assertEqual(res_tr["tokens"], gold1, f"Graph 4L {kv_format} tree_mode=True must match B=1")
       self.assertTrue(res_tr["tree_mode"])
-      self.assertTrue(m_df.dflash2._draft_tree_states[1][0].is_captured)
-      self.assertTrue(m_df._dflash2_tree_verify_runners[1][0].is_captured)
+      self.assertTrue(m_df.dflash2._draft_tree_states[(1, 7)][0].is_captured)
+      self.assertTrue(m_df._dflash2_tree_verify_runners[(1, 8)][0].is_captured)
       self.assertEqual(len(m_df._gdn_pending), 0)
 
       # 3. Forced non-diagonal branching tree acceptance ([0,2,5], [0,3,6,7], [0]) + sync_state_slot_to_base handoff
@@ -2720,6 +2722,436 @@ class TestDFlash2Qwen4(unittest.TestCase):
         c0 += 1
     rate0 = c0 / 4096.0
     self.assertLess(abs(rate0 - 0.5), 0.025, f"Tree penalized stochastic root marginal shifted: {rate0:.4f}")
+
+  def test_14_tree_stochastic_unbiased_cpu(self):
+    rng = np.random.default_rng(202612071)
+    vocab = 8
+    parents = np.array([-1, 0, 0, 0, 1, 2, 4, 5], dtype=np.int32)
+    base_logits = np.array([
+      [2.1, 1.8, 1.5, 0.9, 0.6, 0.3, -0.2, -0.8],
+      [1.2, 2.3, 0.7, 1.1, 0.2, -0.1, -0.4, -0.7],
+      [0.8, 0.9, 2.2, 1.4, 0.1, -0.2, -0.5, -0.9],
+      [0.4, 1.3, 0.9, 2.0, 0.2, 0.1, -0.3, -0.6],
+      [1.5, 1.1, 0.4, 0.2, 2.1, 0.6, -0.2, -0.5],
+      [0.5, 1.9, 0.8, 0.3, 0.1, 1.7, -0.1, -0.4],
+      [1.0, 0.7, 1.8, 0.4, 0.2, 0.1, 1.6, -0.3],
+      [0.9, 0.6, 0.5, 1.9, 0.1, 0.2, -0.2, 1.4],
+    ], dtype=np.float32)
+
+    q_raw_probs = np.array([
+      [0.05, 0.35, 0.30, 0.15, 0.08, 0.04, 0.02, 0.01],
+      [0.10, 0.40, 0.15, 0.15, 0.10, 0.05, 0.03, 0.02],
+      [0.12, 0.18, 0.38, 0.16, 0.08, 0.04, 0.02, 0.02],
+      [0.08, 0.22, 0.20, 0.34, 0.08, 0.04, 0.02, 0.02],
+      [0.24, 0.20, 0.12, 0.10, 0.24, 0.05, 0.03, 0.02],
+      [0.10, 0.32, 0.18, 0.12, 0.08, 0.14, 0.04, 0.02],
+      [0.18, 0.14, 0.32, 0.12, 0.08, 0.06, 0.07, 0.03],
+      [0.16, 0.14, 0.12, 0.32, 0.08, 0.06, 0.04, 0.08],
+    ], dtype=np.float32)
+    cids = np.broadcast_to(np.arange(vocab, dtype=np.int32)[None, :], (7, vocab)).copy()
+    cprobs = q_raw_probs[:7].copy()
+
+    def _exact_filtered_p(row_logits: np.ndarray, temp: float, top_p: float, top_k: int, min_p: float,
+                          rep_pen: float = 1.0, pres_pen: float = 0.0, seen: set[int] | None = None) -> np.ndarray:
+      l = row_logits.astype(np.float64).copy()
+      if seen:
+        for t in seen:
+          l[t] = (l[t] / rep_pen if l[t] > 0 else l[t] * rep_pen) - pres_pen
+      order = np.argsort(-l, kind="stable")[:top_k]
+      lv = l[order] / temp
+      lv -= np.max(lv)
+      probs = np.exp(lv)
+      probs /= np.sum(probs)
+      keep = probs >= min_p * probs[0]
+      if np.any(keep):
+        probs = probs[keep]
+        order = order[keep]
+        probs /= np.sum(probs)
+      cs = np.cumsum(probs)
+      cut = int(np.searchsorted(cs, top_p, side="left")) + 1
+      order = order[:cut]
+      probs = probs[:cut]
+      probs /= np.sum(probs)
+      out = np.zeros(vocab, dtype=np.float64)
+      out[order] = probs
+      return out
+
+    n_trials = 50000
+    for name, seen_s, rep_p, pres_p in (
+      ("unpenalized", None, 1.0, 0.0),
+      ("penalized", {1, 3}, 1.2, 1.5),
+    ):
+      temp, top_p, top_k, min_p = 0.9, 0.95, 6, 0.05
+      p_target = _exact_filtered_p(base_logits[0], temp, top_p, top_k, min_p, rep_p, pres_p, seen_s)
+      counts = np.zeros(vocab, dtype=np.int64)
+      all_ids = np.arange(vocab, dtype=np.int32)
+      top_i = np.argsort(-base_logits, axis=-1)[:, :vocab].astype(np.int32)
+      top_v = np.take_along_axis(base_logits, top_i, axis=-1)
+      # Sample trees without replacement at nodes 0, 1, 2 for children [1,2,3], [4,6], [5,7]
+      for _ in range(n_trials):
+        t_toks = np.zeros(8, dtype=np.int32)
+        c0 = rng.choice(all_ids, size=3, replace=False, p=q_raw_probs[0])
+        c1 = rng.choice(all_ids, size=2, replace=False, p=q_raw_probs[1])
+        c2 = rng.choice(all_ids, size=2, replace=False, p=q_raw_probs[2])
+        t_toks[1], t_toks[2], t_toks[3] = c0[0], c0[1], c0[2]
+        t_toks[4], t_toks[6] = c1[0], c1[1]
+        t_toks[5], t_toks[7] = c2[0], c2[1]
+        emitted, n_acc, win_path, _ = _verify_dflash2_tree_step(
+          t_toks, parents, top_v, top_i, lambda l_arr=base_logits: l_arr,
+          temperature=temp, top_p=top_p, top_k=top_k, min_p=min_p,
+          rep_pen=rep_p, pres_pen=pres_p, seen_tokens=seen_s,
+          top_k_out=vocab, rng=rng, cand_ids=cids, cand_probs=cprobs,
+        )
+        self.assertEqual(len(emitted), n_acc + 1)
+        self.assertEqual(len(win_path), n_acc + 1)
+        counts[emitted[0]] += 1
+      emp = counts / float(n_trials)
+      l1 = float(np.sum(np.abs(emp - p_target)))
+      self.assertLess(l1, 0.025, f"CPU stochastic tree ({name}) L1={l1:.5f} >= 0.025 (emp={emp}, ref={p_target})")
+
+    # Greedy parity check with cand_ids/probs provided
+    top_i = np.argsort(-base_logits, axis=-1)[:, :vocab].astype(np.int32)
+    top_v = np.take_along_axis(base_logits, top_i, axis=-1)
+    t_toks_g = np.array([0, 0, 1, 2, 1, 2, 0, 3], dtype=np.int32)
+    g1 = _verify_dflash2_tree_step(
+      t_toks_g, parents, top_v, top_i, lambda l_arr=base_logits: l_arr,
+      0.0, 1.0, 0, 0.0, 1.0, 0.0, None, vocab, None, cand_ids=None, cand_probs=None,
+    )
+    g2 = _verify_dflash2_tree_step(
+      t_toks_g, parents, top_v, top_i, lambda l_arr=base_logits: l_arr,
+      0.0, 1.0, 0, 0.0, 1.0, 0.0, None, vocab, None, cand_ids=cids, cand_probs=cprobs,
+    )
+    self.assertEqual(g1, g2)
+
+  def test_15_tree_stochastic_unbiased_gpu_device_accept(self):
+    rng = np.random.default_rng(202612072)
+    vocab_r, k_out, rank = 64, 64, 256
+    temp, top_p, top_k, min_p = 0.9, 0.92, 12, 0.04
+    pred_f32 = (rng.standard_normal((vocab_r, rank)) * 0.25).astype(np.float32)
+    succ_f32 = (rng.standard_normal((vocab_r, rank)) * 0.25).astype(np.float32)
+    pred_t = Tensor(_f32_to_bf16_u16(pred_f32), dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+    succ_t = Tensor(_f32_to_bf16_u16(succ_f32), dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+
+    # Fixed per-node target logits across slots so root token marginal matches exact target p_target
+    base_targ = (rng.standard_normal((8, vocab_r)) * 1.4).astype(np.float32)
+    topi_row = np.argsort(-base_targ, axis=-1, kind="stable")[:, :k_out].astype(np.int32)
+    topv_row = np.take_along_axis(base_targ, topi_row, axis=-1)
+
+    # Compute exact filtered target distribution for root row 0
+    lv0 = topv_row[0, :top_k].astype(np.float64) / temp
+    lv0 -= np.max(lv0)
+    p0 = np.exp(lv0)
+    p0 /= np.sum(p0)
+    ord0 = topi_row[0, :top_k]
+    km = p0 >= min_p * p0[0]
+    if np.any(km):
+      p0 = p0[km]
+      ord0 = ord0[km]
+      p0 /= np.sum(p0)
+    cs0 = np.cumsum(p0)
+    cut0 = int(np.searchsorted(cs0, top_p, side="left")) + 1
+    p0 = p0[:cut0]
+    ord0 = ord0[:cut0]
+    p0 /= np.sum(p0)
+    p_target = np.zeros(vocab_r, dtype=np.float64)
+    p_target[ord0] = p0
+
+    for blk in (8, 4):
+      depth = blk - 1
+      # Greedy + anchor<0 zeroing check first on B=3 (slot 2 padded anchor=-1)
+      b_g = 3
+      d_lg = (rng.standard_normal((b_g * depth, vocab_r)) * 1.2).astype(np.float32)
+      d_g = (rng.standard_normal((b_g * depth, rank)) * 0.2).astype(np.float32)
+      anc_g = np.array([5, 11, -1], dtype=np.int32)
+      keys_g = np.zeros((b_g, 7), dtype=np.int32)
+      tt_g, tm_g, ci_g, cp_g = cuda_dflash2_top16_tree_select(
+        Tensor(d_lg, device="CUDA").realize(), Tensor(d_g, device="CUDA").realize(),
+        Tensor(anc_g, dtype=dtypes.int32, device="CUDA").realize(), pred_t, succ_t,
+        Tensor(keys_g, dtype=dtypes.int32, device="CUDA").realize(),
+        vocab_size=vocab_r, cap=0.0, block=blk,
+      )
+      tv_g = np.broadcast_to(topv_row[None, :blk, :], (b_g, blk, k_out)).copy()
+      ti_g = np.broadcast_to(topi_row[None, :blk, :], (b_g, blk, k_out)).copy()
+      par_g = np.zeros((b_g, 9), dtype=np.int32)
+      for r in range(b_g):
+        par_g[r, 0] = r + 1
+        par_g[r, 1] = int(anc_g[r])
+      pk_g = Tensor.zeros((b_g, blk + 3), dtype=dtypes.int32, device="CUDA").realize()
+      cm_g = Tensor.zeros((b_g, 4), dtype=dtypes.int32, device="CUDA").realize()
+      im_g = Tensor.zeros((b_g, 4), dtype=dtypes.int32, device="CUDA").realize()
+      pk_g, cm_g, im_g = cuda_dflash2_accept_tree(
+        tt_g, tm_g, Tensor(tv_g, device="CUDA").realize(), Tensor(ti_g, dtype=dtypes.int32, device="CUDA").realize(),
+        ci_g, cp_g, Tensor(par_g, dtype=dtypes.int32, device="CUDA").realize(), pk_g, cm_g, im_g,
+      )
+      Tensor.realize(pk_g, cm_g, im_g, tt_g, tm_g)
+      pk_np, cm_np, im_np = pk_g.numpy(), cm_g.numpy(), im_g.numpy()
+      tt_np, tm_np = tt_g.numpy(), tm_g.numpy()
+      np.testing.assert_array_equal(pk_np[2], 0)
+      np.testing.assert_array_equal(cm_np[2], np.array([-1, 0, 3, -1], dtype=np.int32))
+      np.testing.assert_array_equal(im_np[2], np.array([0, -1, 0, 0], dtype=np.int32))
+      for r in range(2):
+        em_ref, acc_ref, wp_ref, pack_ref = _verify_dflash2_tree_step(
+          tt_np[r], tm_np[r, :, 0], tv_g[r], ti_g[r], lambda r_i=r: base_targ[:blk],
+          0.0, 1.0, 0, 0.0, 1.0, 0.0, None, k_out, None,
+        )
+        self.assertEqual(int(pk_np[r, 0]), acc_ref)
+        self.assertEqual(int(pk_np[r, 1]), wp_ref[-1])
+        self.assertEqual(int(pk_np[r, 2]), pack_ref)
+        self.assertEqual(pk_np[r, 3 : 3 + acc_ref + 1].tolist(), em_ref)
+        self.assertEqual(cm_np[r].tolist(), [int(anc_g[r]), acc_ref + 1, r + 1, pack_ref])
+        self.assertEqual(im_np[r].tolist(), [r + 1, int(anc_g[r]), acc_ref + 1, 0])
+
+      # 50,000-trial GPU stochastic tree unbiasedness test (B=500 x 100 rounds)
+      B_mc, n_rounds = 500, 100
+      d_lg_mc = Tensor((rng.standard_normal((B_mc * depth, vocab_r)) * 1.1).astype(np.float32), device="CUDA").realize()
+      d_g_mc = Tensor((rng.standard_normal((B_mc * depth, rank)) * 0.2).astype(np.float32), device="CUDA").realize()
+      anc_mc_np = np.full((B_mc,), 25, dtype=np.int32)
+      anc_mc = Tensor(anc_mc_np, dtype=dtypes.int32, device="CUDA").realize()
+      tv_mc = Tensor(np.broadcast_to(topv_row[None, :blk, :], (B_mc, blk, k_out)).copy(), device="CUDA").realize()
+      ti_mc = Tensor(np.broadcast_to(topi_row[None, :blk, :], (B_mc, blk, k_out)).copy(), dtype=dtypes.int32, device="CUDA").realize()
+      inv_t_b = np.float32(1.0 / temp).view(np.int32).item()
+      tp_b = np.float32(top_p).view(np.int32).item()
+      mp_b = np.float32(min_p).view(np.int32).item()
+      t_b = np.float32(temp).view(np.int32).item()
+
+      counts = np.zeros(vocab_r, dtype=np.int64)
+      pk_mc = Tensor.zeros((B_mc, blk + 3), dtype=dtypes.int32, device="CUDA").realize()
+      cm_mc = Tensor.zeros((B_mc, 4), dtype=dtypes.int32, device="CUDA").realize()
+      im_mc = Tensor.zeros((B_mc, 4), dtype=dtypes.int32, device="CUDA").realize()
+      for rd in range(n_rounds):
+        keys_np = np.zeros((B_mc, 7), dtype=np.int32)
+        par_np = np.zeros((B_mc, 9), dtype=np.int32)
+        dsd = rng.integers(1, (1 << 62), size=B_mc, dtype=np.int64)
+        asd = rng.integers(1, (1 << 62), size=B_mc, dtype=np.int64)
+        keys_np[:, 0] = (dsd & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        keys_np[:, 1] = ((dsd >> 32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        keys_np[:, 2] = inv_t_b
+        keys_np[:, 3] = 26 + rd
+        keys_np[:, 4] = tp_b
+        keys_np[:, 5] = mp_b
+        keys_np[:, 6] = top_k
+
+        par_np[:, 0] = np.arange(B_mc, dtype=np.int32) % 4
+        par_np[:, 1] = 25 + rd
+        par_np[:, 2] = t_b
+        par_np[:, 3] = tp_b
+        par_np[:, 4] = mp_b
+        par_np[:, 5] = top_k
+        par_np[:, 6] = 1
+        par_np[:, 7] = (asd & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        par_np[:, 8] = ((asd >> 32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+
+        tt_mc, tm_mc, ci_mc, cp_mc = cuda_dflash2_top16_tree_select(
+          d_lg_mc, d_g_mc, anc_mc, pred_t, succ_t, Tensor(keys_np, dtype=dtypes.int32, device="CUDA").realize(),
+          vocab_size=vocab_r, cap=0.0, block=blk,
+        )
+        pk_mc, cm_mc, im_mc = cuda_dflash2_accept_tree(
+          tt_mc, tm_mc, tv_mc, ti_mc, ci_mc, cp_mc,
+          Tensor(par_np, dtype=dtypes.int32, device="CUDA").realize(), pk_mc, cm_mc, im_mc,
+        )
+        Tensor.realize(pk_mc, cm_mc, im_mc)
+        em0 = pk_mc.numpy()[:, 3]
+        counts += np.bincount(em0, minlength=vocab_r)[:vocab_r]
+      emp = counts / float(B_mc * n_rounds)
+      l1 = float(np.sum(np.abs(emp - p_target)))
+      self.assertLess(l1, 0.025, f"GPU tree accept block={blk} L1={l1:.5f} >= 0.025")
+
+  def test_16_tree_tv4_kernels_and_ple_c_parity(self):
+    rng = np.random.default_rng(202612073)
+
+    # 1. C batch_tree_row_ids_fast exact parity (col_start=0 and col_start=1, branching + EOS resets)
+    eos_t = 999
+    mults_p = [23703573157769, 20109073645365, 8052911324071]
+    sizes_p = [251] * 16
+    offs_p = [i * 251 for i in range(16)]
+    pars_arr = np.array([
+      [-1, 0, 0, 2, 1, 4, 0, 5],
+      [-1, 0, 1, 0, 3, 2, 5, 6],
+    ], dtype=np.int32)
+    toks_arr = np.array([
+      [12, 34, 999, 78, 56, 91, 102, 113],
+      [21, 999, 65, 87, 109, 121, 133, 145],
+    ], dtype=np.int32)
+    prev_arr = np.array([[4, 3], [8, eos_t]], dtype=np.int64)
+    hists_py = [[1, 2, 3, 4], [5, eos_t, 8]]
+    rids_py = batch_tree_row_ids(toks_arr.tolist(), pars_arr.tolist(), hists_py, eos_t, mults_p, sizes_p, offs_p)
+    rids_c0 = batch_tree_row_ids_fast(toks_arr, pars_arr, prev_arr, eos_t, mults_p, sizes_p, offs_p, col_start=0)
+    rids_c1 = batch_tree_row_ids_fast(toks_arr, pars_arr, prev_arr, eos_t, mults_p, sizes_p, offs_p, col_start=1)
+    np.testing.assert_array_equal(rids_c0, rids_py)
+    np.testing.assert_array_equal(rids_c1, rids_py[:, 1:, :])
+
+    # 2. T_v=4 conv1d_silu_verify_tree & GDN verify_ro_fused_tree (chained T_v=4 -> T_v=8 -> T_v=4)
+    pars4 = np.array([[-1, 0, 0, 1], [-1, 0, 1, 2]], dtype=np.int32)
+    tm4 = np.zeros((2, 4, 4), dtype=np.int32)
+    for r in range(2):
+      for t in range(4):
+        p = int(pars4[r, t])
+        path = [0] if t == 0 else [0, t] if p == 0 else ([0, 1, 3] if r == 0 else [0, 1, 2, 3])
+        if r == 1 and t == 2:
+          path = [0, 1, 2]
+        elif r == 1 and t == 1:
+          path = [0, 1]
+        msk = sum(1 << nd for nd in path)
+        pck = sum((nd & 7) << (3 * d) for d, nd in enumerate(path))
+        tm4[r, t] = (p, len(path) - 1, msk, pck)
+    tm4_t = Tensor(tm4, dtype=dtypes.int32, device="CUDA").realize()
+
+    C_c, K_c, D_c = 256, 4, 1
+    s_len = K_c - 1
+    w_conv = (rng.standard_normal((C_c, K_c)) * 0.25).astype(np.float32)
+    st0 = (rng.standard_normal((2 * 8, s_len, C_c)) * 0.2).astype(np.float32)
+    x4 = (rng.standard_normal((2, 4, C_c)) * 0.3).astype(np.float32)
+    meta4 = Tensor(np.array([[10, 4, 0, 0], [20, 4, 1, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    out4_c, _st4_c = cuda_causal_conv1d_silu_verify_tree(
+      Tensor(x4, device="CUDA").realize(), Tensor(w_conv, device="CUDA").realize(),
+      Tensor(st0.copy(), device="CUDA").realize(), meta4, tm4_t,
+      max_batch=2, dilation=D_c, x_stride=C_c, state_t_v=8,
+    )
+    out4_np = out4_c.realize().numpy()
+    wf64 = w_conv.astype(np.float64)
+    paths4 = ([[0], [0, 1], [0, 2], [0, 1, 3]], [[0], [0, 1], [0, 1, 2], [0, 1, 2, 3]])
+    for r in range(2):
+      for t in range(4):
+        st_cur = st0[r].astype(np.float64).copy()
+        y_ref = None
+        for nd in paths4[r][t]:
+          xv = x4[r, nd].astype(np.float64)
+          acc = wf64[:, K_c - 1] * xv + sum(wf64[:, j] * st_cur[s_len - (K_c - 1 - j)] for j in range(K_c - 1))
+          y_ref = acc / (1.0 + np.exp(-acc))
+          st_cur = np.concatenate([st_cur[1:], xv[None, :]], axis=0)
+        np.testing.assert_allclose(out4_np[r, t], y_ref, rtol=1e-4, atol=1e-4)
+
+    # 3. T_v=4 GDN verify_ro_fused_tree + T_v=4 QSA prep/topk/attn/commit parity
+    h_k_g, h_v_g = 4, 8
+    conv_dg = h_k_g * 256 + h_v_g * 128
+    v_dg = h_v_g * 128
+    tot_dg = conv_dg + v_dg + 2 * h_v_g
+    cstr_g = h_k_g * 128 + h_v_g * 128 + 2 * h_v_g
+    na_g = (-np.exp(rng.uniform(-2.5, -0.5, (h_v_g,)))).astype(np.float32)
+    dt_g = rng.uniform(-0.4, 0.4, (h_v_g,)).astype(np.float32)
+    st_g = (rng.standard_normal((2, h_v_g, 128, 128)) * 0.1).astype(np.float32)
+    sc_g = Tensor.zeros((2, 2, 8, cstr_g), dtype=dtypes.float32, device="CUDA").realize()
+    c_g4 = (rng.standard_normal((2, 4, conv_dg)) * 0.2).astype(np.float32)
+    f_g4 = (rng.standard_normal((2, 4, tot_dg)) * 0.25).astype(np.float32)
+    gp_g4 = Tensor(np.array([[-1, 0, 0, 0, -1], [-1, 0, 0, 0, -1]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    o_g4, sc_g, st_g_t = cuda_gdn_recurrence_verify_ro_fused_tree(
+      Tensor(c_g4, device="CUDA").realize(), Tensor(f_g4, device="CUDA").realize(), Tensor(f_g4, device="CUDA").realize(),
+      Tensor(na_g, device="CUDA").realize(), Tensor(dt_g, device="CUDA").realize(),
+      Tensor(st_g.copy(), device="CUDA").realize(), sc_g, meta4, gp_g4, tm4_t,
+      h_k=h_k_g, h_v=h_v_g, ba_stride=tot_dg, b_offset=conv_dg + v_dg, a_offset=conv_dg + v_dg + h_v_g,
+    )
+    o_g4_np = o_g4.realize().numpy()
+    grp_g = h_v_g // h_k_g
+    for r in range(2):
+      for t in range(4):
+        S_r = st_g[r].astype(np.float64).copy()
+        o_ref = None
+        for nd in paths4[r][t]:
+          c_row, f_row = c_g4[r, nd].astype(np.float64), f_g4[r, nd].astype(np.float64)
+          o_ref = np.zeros((h_v_g, 128), dtype=np.float64)
+          for hv in range(h_v_g):
+            hk = hv // grp_g
+            qv = c_row[hk * 128 : (hk + 1) * 128]
+            kv = c_row[h_k_g * 128 + hk * 128 : h_k_g * 128 + (hk + 1) * 128]
+            vv = c_row[h_k_g * 256 + hv * 128 : h_k_g * 256 + (hv + 1) * 128]
+            qn = qv / np.sqrt(np.sum(qv * qv) + 1e-6) * (128 ** -0.5)
+            kn = kv / np.sqrt(np.sum(kv * kv) + 1e-6)
+            bt = 1.0 / (1.0 + np.exp(-f_row[conv_dg + v_dg + hv]))
+            xa = f_row[conv_dg + v_dg + h_v_g + hv] + float(dt_g[hv])
+            decay = np.exp(float(na_g[hv]) * (xa if xa > 20.0 else np.log1p(np.exp(xa))))
+            S_r[hv] = S_r[hv] * decay
+            S_r[hv] += np.outer(vv - S_r[hv] @ kn, kn) * bt
+            o_ref[hv] = S_r[hv] @ qn
+        assert o_ref is not None
+        np.testing.assert_allclose(o_g4_np[r, t], o_ref, rtol=5e-4, atol=5e-4)
+
+    # T_v=4 QSA prep/attn/commit with tree_ikv_buf allocated at max T=8 (stride check!)
+    H_Q, H_KV, HD, ROPE_D = 16, 2, 256, 64
+    IDX_H, IDX_HD, CR_q, BUDGET_q, MAX_C, RING_S = 4, 128, 4, 8, 64, 1040
+    qkvi_dim = 2 * H_Q * HD + 2 * H_KV * HD + (IDX_H + 1) * IDX_HD
+    qn_t = Tensor((rng.standard_normal((HD,)) * 0.2 + 1.0).astype(np.float32), device="CUDA").realize()
+    kn_t = Tensor((rng.standard_normal((HD,)) * 0.2 + 1.0).astype(np.float32), device="CUDA").realize()
+    iqn_t = Tensor((rng.standard_normal((IDX_HD,)) * 0.2 + 1.0).astype(np.float32), device="CUDA").realize()
+    ikn_t = Tensor((rng.standard_normal((IDX_HD,)) * 0.2 + 1.0).astype(np.float32), device="CUDA").realize()
+    th_p = rng.uniform(-1.0, 1.0, (MAX_C, ROPE_D)).astype(np.float32)
+    rc_t, rs_t = Tensor(np.cos(th_p), device="CUDA").realize(), Tensor(np.sin(th_p), device="CUDA").realize()
+    t_kk = Tensor.zeros((2, H_KV, MAX_C, HD), dtype=dtypes.float16, device="CUDA").realize()
+    t_kv = Tensor.zeros((2, H_KV, MAX_C, HD), dtype=dtypes.float16, device="CUDA").realize()
+    t_ir = Tensor.zeros((2, RING_S, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+    t_ib = Tensor.zeros((2, MAX_C // CR_q, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+    t_ikv = Tensor.zeros((2, 8, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()  # T=8 allocated buffer!
+    SP_Q = 10
+    qkvi_pf = (rng.standard_normal((2, SP_Q, qkvi_dim)) * 0.3).astype(np.float32)
+    qkvi_4 = (rng.standard_normal((2, 4, qkvi_dim)) * 0.3).astype(np.float32)
+    qkvi_post4 = (rng.standard_normal((2, 1, qkvi_dim)) * 0.3).astype(np.float32)
+
+    def _qsa_step_ref(kk, kv, ir, ib, x_t, sp_p, nv_p, sl_p):
+      if nv_p == 1:
+        pos_t = Tensor(np.array([sp_p, 1, sl_p], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+        use_sl, bm = True, False
+      else:
+        pos_t = Tensor(np.array([[sp_p, nv_p, sl_p, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+        use_sl, bm = False, True
+      q_, g_, iq_, kk, kv, ir = cuda_qsa_prep_and_cache_update_fused(
+        x_t, qn_t, kn_t, iqn_t, rc_t, rs_t, kk, kv, ir, pos_t,
+        H_Q, H_KV, HD, ROPE_D, IDX_H, IDX_HD, use_slot_id=use_sl, batch_meta=bm,
+      )
+      ib = cuda_qsa_update_idx_blocks(
+        ir, ib, ikn_t, rc_t, rs_t, pos_t,
+        nv_p, CR_q, IDX_HD, ROPE_D, use_slot_id=use_sl, batch_meta=bm,
+      )
+      sb, sm = cuda_qsa_indexer_topk(
+        iq_, ib, pos_t,
+        BUDGET_q, CR_q, IDX_H, IDX_HD, use_slot_id=use_sl, batch_meta=bm,
+      )
+      ao = cuda_qsa_flash_attn(
+        q_, g_, kk, kv, sb, sm, pos_t,
+        H_Q, H_KV, HD, CR_q, BUDGET_q // CR_q, use_slot_id=use_sl, batch_meta=bm,
+      )
+      Tensor.realize(ao, kk, kv, ir, ib)
+      return ao.numpy(), kk, kv, ir, ib
+
+    for r in range(2):
+      _, t_kk, t_kv, t_ir, t_ib = _qsa_step_ref(t_kk, t_kv, t_ir, t_ib, Tensor(qkvi_pf[r : r + 1], device="CUDA").realize(), 0, SP_Q, r)
+    meta4_qsa = Tensor(np.array([[SP_Q, 4, 0, 0], [SP_Q, 4, 1, 0]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    q4, g4, iq4, t_kk, t_kv, t_ikv, _, _ = cuda_qsa_prep_and_cache_update_fused_tree(
+      Tensor(qkvi_4, device="CUDA").realize(), qn_t, kn_t, iqn_t, rc_t, rs_t,
+      t_kk, t_kv, t_ikv, meta4_qsa, tm4_t, H_Q, H_KV, HD, ROPE_D, IDX_H, IDX_HD,
+    )
+    sb4, sm4 = cuda_qsa_indexer_topk_tree(
+      iq4, t_ib, t_ir, t_ikv, ikn_t, rc_t, rs_t, meta4_qsa, tm4_t, BUDGET_q, CR_q, IDX_H, IDX_HD, ROPE_D,
+    )
+    ao4 = cuda_qsa_flash_attn_tree(q4, g4, t_kk, t_kv, sb4, sm4, meta4_qsa, tm4_t, H_Q, H_KV, HD, CR_q, BUDGET_q // CR_q)
+    Tensor.realize(ao4, t_kk, t_kv, t_ikv)
+
+    win4 = ([0, 1, 3], [0, 1, 2, 3])
+    cmeta4 = Tensor(np.array([
+      [SP_Q, len(win4[0]), 0, int(tm4[0, 3, 3])],
+      [SP_Q, len(win4[1]), 1, int(tm4[1, 3, 3])],
+    ], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    t_kk, t_kv, _, _ = cuda_qsa_tree_commit_kv(t_kk, t_kv, cmeta4)
+    t_ir = cuda_qsa_tree_commit_idx_ring(t_ir, t_ikv, cmeta4, t_per_req=4)
+    t_ib = cuda_qsa_update_idx_blocks(
+      t_ir, t_ib, ikn_t, rc_t, rs_t, cmeta4, T=4, compress_ratio=CR_q, idx_head_dim=IDX_HD,
+      rope_dim=ROPE_D, batch_meta=True, B_eff=2,
+    )
+    Tensor.realize(t_kk, t_kv, t_ir, t_ib)
+
+    ao4_np = ao4.numpy()
+    for r in range(2):
+      l_kk = Tensor.zeros((2, H_KV, MAX_C, HD), dtype=dtypes.float16, device="CUDA").realize()
+      l_kv = Tensor.zeros((2, H_KV, MAX_C, HD), dtype=dtypes.float16, device="CUDA").realize()
+      l_ir = Tensor.zeros((2, RING_S, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+      l_ib = Tensor.zeros((2, MAX_C // CR_q, IDX_HD), dtype=dtypes.float16, device="CUDA").realize()
+      _, l_kk, l_kv, l_ir, l_ib = _qsa_step_ref(l_kk, l_kv, l_ir, l_ib, Tensor(qkvi_pf[r : r + 1], device="CUDA").realize(), 0, SP_Q, r)
+      ao_win_last = None
+      for di, nd in enumerate(win4[r]):
+        ao_win_last, l_kk, l_kv, l_ir, l_ib = _qsa_step_ref(l_kk, l_kv, l_ir, l_ib, Tensor(qkvi_4[r : r + 1, nd : nd + 1].copy(), device="CUDA").realize(), SP_Q + di, 1, r)
+      assert ao_win_last is not None
+      np.testing.assert_allclose(ao4_np[r, 3], ao_win_last[0, 0], rtol=2e-4, atol=2e-4)
+      ao_ref_p, l_kk, l_kv, l_ir, l_ib = _qsa_step_ref(l_kk, l_kv, l_ir, l_ib, Tensor(qkvi_post4[r : r + 1], device="CUDA").realize(), SP_Q + len(win4[r]), 1, r)
+      ao_got_p, t_kk, t_kv, t_ir, t_ib = _qsa_step_ref(t_kk, t_kv, t_ir, t_ib, Tensor(qkvi_post4[r : r + 1], device="CUDA").realize(), SP_Q + len(win4[r]), 1, r)
+      np.testing.assert_allclose(ao_got_p, ao_ref_p, rtol=2e-4, atol=2e-4)
 
 
 if __name__ == "__main__":

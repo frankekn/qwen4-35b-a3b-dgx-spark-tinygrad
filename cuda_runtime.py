@@ -1479,6 +1479,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     self._p_acc_packed = None
     self.accept_params_buf = None
     self.accept_packed_buf = None
+    self.accept_cmeta_buf = None
     self._ev_accept_done = None
     self.gexec_verify_pre = None
     self.gexec_verify_post = None
@@ -1585,10 +1586,13 @@ class Qwen4DFlash2VerifyGraphRunner:
       from tinygrad.runtime.autogen import cuda
       from tinygrad.runtime.ops_cuda import check
 
+      packed_cols = (self.t_v + 3) if self.tree_mode else (self.t_v + 1)
       self.accept_params_buf = Tensor.zeros((self.batch_size, 9), dtype=dtypes.int32, device=self.device).realize()
-      self.accept_packed_buf = Tensor.zeros((self.batch_size, self.t_v + 1), dtype=dtypes.int32, device=self.device).realize()
+      self.accept_packed_buf = Tensor.zeros((self.batch_size, packed_cols), dtype=dtypes.int32, device=self.device).realize()
+      if self.tree_mode:
+        self.accept_cmeta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=self.device).realize()
       self._h_acc_params, self._p_acc_params = _alloc_pinned_np(self.dev, (self.batch_size, 9), np.int32)
-      self._h_acc_packed, self._p_acc_packed = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v + 1), np.int32)
+      self._h_acc_packed, self._p_acc_packed = _alloc_pinned_np(self.dev, (self.batch_size, packed_cols), np.int32)
       self._d_acc_params = self.accept_params_buf.uop.buffer._buf
       self._d_acc_packed = self.accept_packed_buf.uop.buffer._buf
       self._hap_ptr, self._hap_nb = self._h_acc_params.ctypes.data, self._h_acc_params.nbytes
@@ -1764,6 +1768,8 @@ class Qwen4DFlash2VerifyGraphRunner:
     ple_lookup_into_fn=None,
     meta_preloaded: bool = False,
     on_vpost_launched=None,
+    tree_meta: np.ndarray | None = None,
+    run_tree_commit_dev_fn=None,
   ) -> tuple[np.ndarray, Tensor, dict[str, float]]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -1772,6 +1778,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     t0, t1 = self._launch_verify_graphs(
       verify_pre_jit, verify_post_jit, slot_ids, cand_toks_arr, seq_positions, prev_slots, ple_lookup_fn,
       gdn_prev_meta=gdn_prev_meta, ple_lookup_into_fn=ple_lookup_into_fn, meta_preloaded=meta_preloaded,
+      tree_meta=tree_meta,
     )
     assert self._h_acc_params is not None and self._h_acc_packed is not None and self._ev_accept_done is not None
     self._h_acc_params[:] = accept_params_np
@@ -1779,6 +1786,8 @@ class Qwen4DFlash2VerifyGraphRunner:
     accept_graph.run()
     check(cuda.cuMemcpyDtoHAsync_v2(self._hpak_ptr, self._d_acc_packed, self._hpak_nb, self.stream))
     check(cuda.cuEventRecord(self._ev_accept_done, self.stream))
+    if run_tree_commit_dev_fn is not None:
+      run_tree_commit_dev_fn()
     run_ingest_dev_fn()
     cuda.cuStreamQuery(self.stream)
     if on_vpost_launched is not None:
@@ -1838,6 +1847,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     self._h_vlogits = None
     self._h_acc_params = None
     self._h_acc_packed = None
+    self.accept_cmeta_buf = None
     for p_attr in (
       "_p_cand", "_p_vmeta", "_p_gpmeta", "_p_tmeta", "_p_ple", "_p_vtopv", "_p_vtopi", "_p_vlogits",
       "_p_acc_params", "_p_acc_packed",

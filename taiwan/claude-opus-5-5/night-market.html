@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Taiwan Night Market</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{display:block}</style></head>
+<body><canvas id="c"></canvas><script>
+const c=document.getElementById('c'),x=c.getContext('2d');
+let w,h,cx,hy,f,T=0,ga=1;
+function rs(){w=c.width=innerWidth;h=c.height=innerHeight;cx=w/2;hy=h*0.43;f=h*0.8}
+addEventListener('resize',rs);rs();
+const N=14,S=3,Z=N*S,L=2.3,E=1.65,NE=0.3;
+const names=['臭豆腐','珍珠奶茶','大雞排','蚵仔煎','滷肉飯','小籠包','烤香腸','鹽酥雞','豆花','刈包','牛肉麵','胡椒餅','地瓜球','芒果冰'];
+const vn=['夜市','飲料','牛排','小吃','甜品','烤肉','冰品','麵線'];
+const pal=[['#e8141c','#fff6d0'],['#ffd400','#c00010'],['#fffaf0','#d4141c'],['#ff7a00','#ffffff'],['#ffe9a0','#b0001a'],['#c8102e','#ffd84a']];
+const awp=[['#d8202a','#f4efe6'],['#e8b818','#c01818'],['#f2ece0','#d8202a'],['#c81830','#ffcc33']];
+const FT='"PingFang TC","Microsoft JhengHei","Noto Sans CJK TC","Noto Sans TC",sans-serif';
+function hs(n){const s=Math.sin(n*127.1+311.7)*43758.5453;return s-Math.floor(s)}
+const P=(X,Y,z)=>{const k=f/z;return[cx+X*k,hy+(E-Y)*k,k]};
+function Q(X0,Y0,X1,Y1,a,b,col){a=Math.max(a,NE);if(b<=a)return;const p=[P(X0,Y0,a),P(X0,Y0,b),P(X1,Y1,b),P(X1,Y1,a)];x.fillStyle=col;x.beginPath();p.forEach((q,i)=>x[i?'lineTo':'moveTo'](q[0],q[1]));x.fill()}
+function glow(px,py,r,col,a){x.globalAlpha=ga*a;x.fillStyle=col;x.beginPath();x.arc(px,py,r,0,7);x.fill();x.globalAlpha=ga}
+function sign(X0,X1,Y0,Y1,z,bg,fg,t,vert,fl){
+if(z<NE+0.25)return;const a=P(X0,Y1,z),b=P(X1,Y0,z),k=a[2];
+const l=Math.min(a[0],b[0]),wd=Math.abs(b[0]-a[0]),tp=a[1],ht=b[1]-a[1];
+x.shadowColor=bg;x.shadowBlur=Math.min(45,k*0.7)*fl;x.fillStyle=bg;x.fillRect(l,tp,wd,ht);x.shadowBlur=0;
+x.strokeStyle=fg;x.lineWidth=Math.max(1,k*0.03);x.strokeRect(l+k*.06,tp+k*.06,wd-k*.12,ht-k*.12);
+x.fillStyle=fg;x.textAlign='center';x.textBaseline='middle';
+if(k>3){if(!vert){const fs=Math.min(ht*.6,wd*.84/t.length);x.font='bold '+fs+'px '+FT;x.fillText(t,l+wd/2,tp+ht/2+fs*.04)}
+else{const n=t.length,fs=Math.min(wd*.68,ht*.82/n);x.font='bold '+fs+'px '+FT;for(let j=0;j<n;j++)x.fillText(t[j],l+wd/2,tp+ht*(j+.5)/n)}}
+if(fl<1){x.fillStyle='rgba(10,4,6,.62)';x.fillRect(l,tp,wd,ht)}}
+function stall(s,i,za){
+const id=i*2+(s>0?1:0),h1=hs(id),h2=hs(id+.37),h3=hs(id+.71),zb=za+S*0.97,sl=s*L,cf=s*(L-0.6);
+const p=pal[id%pal.length],ap=awp[(id*3)%awp.length];
+Q(sl,2.9,sl,8,za,za+S,'#150b12');
+Q(sl,4.3,sl,5.1,za+.5,za+1.3,h1>.4?'#ffb35a':'#2a1822');
+Q(sl,4.3,sl,5.1,za+1.7,za+2.5,h2>.5?'#ffd890':'#2a1822');
+Q(sl,5.7,sl,6.5,za+.5,za+1.3,h3>.6?'#ff9a6a':'#24141c');
+Q(sl,0,sl,2.95,za,zb,`hsl(${25+h1*25},75%,${32+h2*14}%)`);
+Q(sl,1.6,sl,1.68,za+.2,zb-.2,'#5a2a14');
+x.globalCompositeOperation='lighter';
+Q(cf,0,s*(L-1.7),0,za,zb,'rgba(255,150,60,.10)');
+for(const dz of[.8,2.1]){if(za+dz>NE+.1){const q=P(s*(L-.3),2.45,za+dz);glow(q[0],q[1],q[2]*.35,'#ffc070',.3);glow(q[0],q[1],Math.max(1.5,q[2]*.05),'#fff4d0',1)}}
+x.globalCompositeOperation='source-over';
+Q(sl,1,cf,1,za+.1,zb-.1,'#efd6aa');
+Q(cf,0,cf,1,za+.1,zb-.1,`hsl(${h3*30},55%,18%)`);
+Q(cf,.6,cf,.9,za+.1,zb-.1,p[0]);
+for(let q=0;q<5;q++)Q(sl,2.95,s*(L-.95),2.55,za+q*S/5,za+(q+1)*S/5,q%2?ap[1]:ap[0]);
+Q(s*(L-.95),2.55,s*(L-.95),2.38,za,zb,ap[0]);
+const zp=za+S*.5,px=s*(L-.32);
+if(zp>NE+.2){const q=P(px,1,zp),k=q[2];
+x.fillStyle='#6d7278';x.fillRect(q[0]-.2*k,q[1]-.26*k,.4*k,.26*k);
+x.fillStyle='#c9ced4';x.beginPath();x.ellipse(q[0],q[1]-.26*k,.2*k,.05*k,0,0,7);x.fill();
+for(let j=0;j<6;j++){const u=(T*.32+j/6+h1)%1,sx=px-s*u*.5+Math.sin(u*5+j*2+T)*.18*u,sp=P(sx,1.25+u*2.1,zp),r=(.12+u*.5)*k,
+g=x.createRadialGradient(sp[0],sp[1],0,sp[0],sp[1],r);g.addColorStop(0,`rgba(255,250,245,${.3*Math.sin(u*Math.PI)})`);g.addColorStop(1,'rgba(255,250,245,0)');
+x.fillStyle=g;x.beginPath();x.arc(sp[0],sp[1],r,0,7);x.fill()}}
+const fl=h2<.3?((Math.sin(T*23+id)>.55&&Math.sin(T*2.7+id*2)>-.2)?0.3:1):(0.92+0.08*Math.sin(T*9+id));
+if(h3>.45){const v=vn[id%vn.length],vp=pal[(id+2)%pal.length];sign(s*(L-.75),s*(L-.05),4,6.3,za+.25,vp[0],vp[1],v,1,h1<.2?fl:1)}
+sign(s*(L-1.7),s*(L-.1),3.05,3.85,za+.05,p[0],p[1],names[(id*5)%names.length],0,fl)}
+function person(i,z){if(z<1)return;const a=Math.min(1,(z-1)/1.3);x.globalAlpha=ga*a;
+const X=(hs(i*7.3)-.5)*2.2+Math.sin(T*.4+i)*.15,b=Math.abs(Math.sin(T*3+i))*.03,hd=P(X,1.56+b,z),k=hd[2],t=P(X,1.02+b,z),lg=P(X,.75,z),ft=P(X,0,z);
+x.fillStyle='#0b0609';x.strokeStyle='rgba(255,170,90,.45)';x.lineWidth=1;
+x.fillRect(lg[0]-.14*k,lg[1],.28*k,ft[1]-lg[1]);
+x.beginPath();x.ellipse(t[0],t[1],.24*k,.38*k,0,0,7);x.fill();x.stroke();
+x.beginPath();x.arc(hd[0],hd[1],.12*k,0,7);x.fill();x.stroke();x.globalAlpha=ga}
+function lights(z,sag,ph){if(z<NE+.1)return;const k0=f/z;
+x.strokeStyle='#22141a';x.lineWidth=Math.max(1,k0*.012);x.beginPath();
+const pts=[];for(let u=0;u<=20;u++){const v=u/20,X=-L+2*L*v,Y=3.98-sag*(1-(2*v-1)**2);const q=P(X,Y,z);pts.push([X,Y]);x[u?'lineTo':'moveTo'](q[0],q[1])}x.stroke();
+x.globalCompositeOperation='lighter';
+for(let b=1;b<20;b+=2){const q=P(pts[b][0],pts[b][1]-.07,z),tw=.75+.25*Math.sin(T*3+b*1.7+ph),col=b%6==3?'#ff5a40':'#ffcf80';
+glow(q[0],q[1],q[2]*.32,col,.16*tw);glow(q[0],q[1],q[2]*.12,col,.35*tw);glow(q[0],q[1],Math.max(1.2,q[2]*.04),'#fff8e0',1)}
+x.globalCompositeOperation='source-over'}
+function frame(ms){T=ms/1000;const cam=T*1.1;ga=1;x.globalAlpha=1;
+let g=x.createLinearGradient(0,0,0,hy);g.addColorStop(0,'#05030a');g.addColorStop(1,'#3a1420');x.fillStyle=g;x.fillRect(0,0,w,hy);
+g=x.createLinearGradient(0,hy,0,h);g.addColorStop(0,'#4a2418');g.addColorStop(1,'#0d0709');x.fillStyle=g;x.fillRect(0,hy,w,h-hy);
+g=x.createRadialGradient(cx,hy,0,cx,hy,h*.4);g.addColorStop(0,'rgba(255,170,90,.7)');g.addColorStop(1,'rgba(255,120,60,0)');x.fillStyle=g;x.fillRect(0,0,w,h);
+const sl=[];for(let i=0;i<N;i++)sl.push([i,((i*S-cam)%Z+Z)%Z-S]);sl.sort((a,b)=>b[1]-a[1]);
+for(const[i,za]of sl){ga=Math.max(0,Math.min(1,(Z-S-za)/9));x.globalAlpha=ga;
+stall(-1,i,za);stall(1,i,za);person(i,za+2.2);lights(za+1.5,.35,i);lights(za,.55,i+3)}
+x.globalAlpha=1;
+g=x.createRadialGradient(cx,h*.5,h*.3,cx,h*.5,h*.95);g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(0,0,0,.65)');x.fillStyle=g;x.fillRect(0,0,w,h);
+requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>

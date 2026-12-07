@@ -1,0 +1,132 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>Jiufen Night</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#0a0810}
+canvas{display:block}</style></head>
+<body><canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d'),W=1280,H=720;
+// rain drops
+const rain=[];for(let i=0;i<260;i++)rain.push({x:Math.random()*W,y:Math.random()*H,l:8+Math.random()*12,s:7+Math.random()*6});
+// lanterns: rows along eaves on both sides
+const lant=[];
+function addRow(bx,by,n,dx,dy,r){for(let i=0;i<n;i++)lant.push({x:bx+dx*i,y:by+dy*i,r:r,ph:Math.random()*6.28,sp:.8+Math.random()*.6});}
+// left side building eaves (ascending to right/up)
+addRow(70,250,6,70,-22,15);
+addRow(50,470,6,72,-20,17);
+// right side
+addRow(760,130,7,65,-14,14);
+addRow(820,360,6,68,-16,16);
+addRow(900,560,5,70,-14,18);
+
+function roundrect(a,b,w,h,r){x.beginPath();x.moveTo(a+r,b);x.arcTo(a+w,b,a+w,b+h,r);x.arcTo(a+w,b+h,a,b+h,r);x.arcTo(a,b+h,a,b,r);x.arcTo(a,b,a+w,b,r);x.closePath();}
+
+function drawBuilding(bx,by,bw,bh,dir){
+ // body (dark wood, several stories)
+ x.fillStyle='#241a14';x.fillRect(bx,by,bw,bh);
+ // stories / windows glowing
+ for(let fy=by+30;fy<by+bh-20;fy+=55){
+  for(let fx=bx+12;fx<bx+bw-24;fx+=40){
+   x.fillStyle='rgba(255,180,90,'+(0.25+0.4*Math.sin(fx+fy))+')';
+   x.fillRect(fx,fy,26,34);
+  }
+  // balcony rail
+  x.strokeStyle='#17110c';x.lineWidth=4;
+  x.beginPath();x.moveTo(bx,fy+40);x.lineTo(bx+bw,fy+40);x.stroke();
+  // roof eave line
+ }
+ // tiled roof
+ x.fillStyle='#14100d';
+ x.beginPath();
+ if(dir>0){x.moveTo(bx-18,by);x.lineTo(bx+bw,by);x.lineTo(bx+bw,by-26);x.lineTo(bx-14,by-6);}
+ else{x.moveTo(bx,by);x.lineTo(bx+bw+18,by);x.lineTo(bx+bw+14,by-6);x.lineTo(bx,by-26);}
+ x.closePath();x.fill();
+}
+
+function drawStairs(t){
+ // central steep stone stairway, perspective narrowing upward
+ const topy=120,boty=720,cx=W*0.5;
+ for(let i=0;i<34;i++){
+  const p=i/34,p2=(i+1)/34;
+  const y=boty+(topy-boty)*p, y2=boty+(topy-boty)*p2;
+  const wtop=360*(1-p)+40, wbot=360*(1-p2)+40;
+  const sh=(Math.sin(i)*0.5+0.5);
+  x.fillStyle='rgb('+(40+sh*20)+','+(36+sh*16)+','+(44+sh*14)+')';
+  x.beginPath();x.moveTo(cx-wtop/2,y);x.lineTo(cx+wtop/2,y);
+  x.lineTo(cx+wbot/2,y2);x.lineTo(cx-wbot/2,y2);x.closePath();x.fill();
+  // wet reflection shimmer on step front
+  x.fillStyle='rgba(255,150,70,'+(0.05+0.05*Math.sin(t*2+i))+')';
+  x.fillRect(cx-wtop/2,y,wtop,2);
+ }
+}
+
+function lantern(l,t){
+ const sway=Math.sin(t*l.sp+l.ph)*6;
+ const lx=l.x+sway, ly=l.y+Math.abs(sway)*0.3, r=l.r;
+ // cord
+ x.strokeStyle='#120d0a';x.lineWidth=2;
+ x.beginPath();x.moveTo(l.x,l.y-r-18);x.lineTo(lx,ly-r);x.stroke();
+ // top cap
+ x.fillStyle='#1a1410';x.fillRect(lx-r*0.4,ly-r-6,r*0.8,6);
+ // glow
+ const g=x.createRadialGradient(lx,ly,2,lx,ly,r*2.4);
+ g.addColorStop(0,'rgba(255,170,90,.9)');g.addColorStop(.4,'rgba(255,90,50,.5)');g.addColorStop(1,'rgba(255,60,40,0)');
+ x.fillStyle=g;x.beginPath();x.arc(lx,ly,r*2.4,0,6.28);x.fill();
+ // body
+ x.fillStyle='#e23322';x.beginPath();x.ellipse(lx,ly,r*0.95,r,0,0,6.28);x.fill();
+ x.fillStyle='rgba(255,220,150,.55)';x.beginPath();x.ellipse(lx,ly,r*0.5,r*0.7,0,0,6.28);x.fill();
+ // ribs
+ x.strokeStyle='rgba(120,20,10,.6)';x.lineWidth=1;
+ for(let k=-1;k<2;k++){x.beginPath();x.ellipse(lx,ly,r*0.5+k*r*0.3,r,0,0,6.28);x.stroke();}
+ // tassel
+ x.strokeStyle='#d4b000';x.beginPath();x.moveTo(lx,ly+r);x.lineTo(lx,ly+r+10);x.stroke();
+ return {lx:lx,ly:ly,r:r};
+}
+
+function frame(ts){
+ const t=ts/1000;
+ // sky
+ const sg=x.createLinearGradient(0,0,0,H);
+ sg.addColorStop(0,'#15121f');sg.addColorStop(.5,'#1d1622');sg.addColorStop(1,'#0c0a10');
+ x.fillStyle=sg;x.fillRect(0,0,W,H);
+ // distant hillside glow
+ x.fillStyle='rgba(60,40,70,.4)';x.beginPath();x.moveTo(0,160);x.quadraticCurveTo(640,60,1280,150);x.lineTo(1280,0);x.lineTo(0,0);x.fill();
+
+ drawStairs(t);
+
+ // buildings left & right (tall, several stories)
+ drawBuilding(0,210,210,510,1);
+ drawBuilding(0,430,150,290,1);
+ drawBuilding(1080,110,200,610,-1);
+ drawBuilding(1140,330,140,390,-1);
+ // mid buildings framing stairs
+ drawBuilding(150,330,170,390,1);
+ drawBuilding(960,250,160,470,-1);
+
+ // lanterns + collect positions for reflections
+ const refs=[];
+ for(const l of lant){refs.push(lantern(l,t));}
+
+ // wet reflections on steps
+ x.save();x.globalCompositeOperation='lighter';
+ for(const r of refs){
+  if(r.ly>540)continue;
+  const ry=r.ly+(720-r.ly)*0.9+Math.sin(t*3+r.lx)*4;
+  const g=x.createRadialGradient(r.lx,ry,2,r.lx,ry,r.r*2.5);
+  g.addColorStop(0,'rgba(255,140,70,'+(0.25+0.08*Math.sin(t*4+r.lx))+')');
+  g.addColorStop(1,'rgba(255,80,40,0)');
+  x.fillStyle=g;x.beginPath();x.ellipse(r.lx,ry,r.r*1.6,r.r*3.2,0,0,6.28);x.fill();
+ }
+ x.restore();
+
+ // rain
+ x.strokeStyle='rgba(180,195,220,.35)';x.lineWidth=1;
+ for(const d of rain){
+  x.beginPath();x.moveTo(d.x,d.y);x.lineTo(d.x-2,d.y+d.l);x.stroke();
+  d.y+=d.s;d.x-=0.6;if(d.y>H){d.y=-10;d.x=Math.random()*W;}
+ }
+ // misty foreground
+ x.fillStyle='rgba(40,35,50,.25)';x.fillRect(0,640,W,80);
+
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>

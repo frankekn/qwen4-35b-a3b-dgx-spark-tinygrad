@@ -1,0 +1,66 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000}
+canvas{display:block}
+</style></head><body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720,cx=640,horizon=250,focal=520,camH=1.6;
+function proj(wx,wy,z){const s=focal/z;return{x:cx+wx*s,y:horizon+(camH-wy)*s,s:s};}
+const pal=[['#ff2b2b','#fff'],['#ffd21a','#c01020'],['#ffffff','#e11'],['#ff3d7f','#fff'],['#ff8a00','#fff'],['#2ad0ff','#fff'],['#ffe36b','#b01010']];
+let stalls=[],strings=[],last=0;
+function mk(side,z){const p=pal[Math.floor(Math.random()*pal.length)];return{x:side*3.3,z:z,sc:p[0],tc:p[1],seed:Math.random()*99,nc:2+Math.floor(Math.random()*2)};}
+for(let z=4;z<72;z+=5){stalls.push(mk(-1,z));stalls.push(mk(1,z+2.5));}
+for(let z=3;z<72;z+=5)strings.push({z:z,seed:Math.random()*99});
+function flick(sd,t){let f=.82+.18*Math.sin(t*9+sd);if(Math.sin(t*2.3+sd*1.7)>.93)f*=.35;return f;}
+function bg(t){
+ let g=x.createLinearGradient(0,0,0,horizon);
+ g.addColorStop(0,'#090a16');g.addColorStop(1,'#271b30');x.fillStyle=g;x.fillRect(0,0,W,horizon);
+ let r=x.createRadialGradient(cx,horizon,0,cx,horizon,320);
+ r.addColorStop(0,'rgba(255,170,90,.55)');r.addColorStop(1,'rgba(255,170,90,0)');x.fillStyle=r;x.fillRect(0,0,W,H);
+ let g2=x.createLinearGradient(0,horizon,0,H);
+ g2.addColorStop(0,'#2b1d16');g2.addColorStop(1,'#0b0705');x.fillStyle=g2;x.fillRect(0,horizon,W,H-horizon);
+ let rr=x.createRadialGradient(cx,horizon,10,cx,H,520);
+ rr.addColorStop(0,'rgba(255,150,70,.28)');rr.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=rr;x.fillRect(0,horizon,W,H-horizon);
+}
+function drawStall(s,t){
+ const z=s.z,sc=focal/z,w=1.45*sc;
+ const g=proj(s.x,0,z),r=proj(s.x,2.5,z),st=proj(s.x,3.3,z),aw=proj(s.x,3.65,z);
+ const L=g.x-w,R=g.x+w;if(R<-60||L>W+60)return;
+ let bg=x.createLinearGradient(0,r.y,0,g.y);
+ bg.addColorStop(0,'#1e140e');bg.addColorStop(1,'rgba(255,150,60,.92)');
+ x.fillStyle=bg;x.fillRect(L,r.y,R-L,g.y-r.y);
+ x.fillStyle='rgba(255,185,90,.45)';x.fillRect(L,g.y-(g.y-r.y)*.28,R-L,(g.y-r.y)*.28);
+ const f=flick(s.seed,t),sh=r.y-st.y;
+ x.save();x.shadowColor=s.sc;x.shadowBlur=26*Math.min(1,sc/30);
+ x.globalAlpha=f;x.fillStyle=s.sc;x.fillRect(L,st.y,R-L,sh);x.restore();
+ x.globalAlpha=f;x.fillStyle=s.tc;
+ for(let i=0;i<s.nc;i++){const cw=(R-L)/(s.nc+.5),ccx=L+cw*(i+.6);x.fillRect(ccx-cw*.25,st.y+sh*.25,cw*.5,sh*.5);}
+ x.globalAlpha=1;
+ x.fillStyle=s.sc;x.fillRect(L-4,aw.y,R-L+8,st.y-aw.y);
+ x.fillStyle='#160d07';x.fillRect(L-3,st.y,4,g.y-st.y);x.fillRect(R-1,st.y,4,g.y-st.y);
+ if(z<28){x.save();x.globalCompositeOperation='lighter';const k=Math.min(1,sc/16);
+  for(let i=0;i<4;i++){const ph=(t*.25+i*.3+s.seed)%1;const sy=(g.y-sh*.3)-ph*120*k;
+   x.globalAlpha=(1-ph)*.16;x.fillStyle='#fff';x.beginPath();
+   x.arc(g.x+Math.sin(t*2+i+s.seed)*16*k,sy,(7+ph*22)*k*.9,0,7);x.fill();}
+  x.restore();}
+}
+function drawString(s,t){
+ const z=s.z;if(z<1)return;const sc=focal/z,n=9,pts=[];
+ for(let i=0;i<=n;i++){const u=i/n,wx=-4.6+u*9.2,sag=Math.sin(u*Math.PI)*.5;pts.push(proj(wx,4.4-sag,z));}
+ x.strokeStyle='rgba(15,12,8,.7)';x.lineWidth=Math.max(.8,sc*.04);
+ x.beginPath();pts.forEach((p,i)=>i?x.lineTo(p.x,p.y):x.moveTo(p.x,p.y));x.stroke();
+ x.save();for(let i=0;i<=n;i++){const p=pts[i],f=flick(s.seed+i*1.3,t),rad=Math.max(1.1,sc*.14);
+  x.globalAlpha=f;x.shadowColor='#ffcf7a';x.shadowBlur=rad*2.2;x.fillStyle='#fff3cf';
+  x.beginPath();x.arc(p.x,p.y,rad,0,7);x.fill();}x.restore();
+}
+function loop(ts){const t=ts/1000,dt=last?Math.min(.05,t-last):0;last=t;const sp=4;
+ for(const s of stalls){s.z-=sp*dt;if(s.z<1.45){s.z+=70;const p=pal[Math.floor(Math.random()*pal.length)];s.sc=p[0];s.tc=p[1];s.seed=Math.random()*99;s.nc=2+Math.floor(Math.random()*2);}}
+ for(const s of strings){s.z-=sp*dt;if(s.z<1)s.z+=70;}
+ bg(t);
+ stalls.slice().sort((a,b)=>b.z-a.z).forEach(s=>drawStall(s,t));
+ strings.slice().sort((a,b)=>b.z-a.z).forEach(s=>drawString(s,t));
+ requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></body></html>

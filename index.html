@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Which one ran on a desk?</title>
+<meta property="og:title" content="Which one ran on a desk?">
+<meta property="og:description" content="Same prompt, three models. One is an open 35B model on a single DGX Spark, two are Claude Opus. Can you tell which?">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#121216;color:#eee;font:16px/1.5 system-ui,sans-serif}
+header,footer{max-width:1500px;margin:auto;padding:14px 16px}
+footer .btn{margin:0}
+h1{font-size:22px;margin:0 0 4px}
+p{margin:0;color:#aaa}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:1500px;margin:auto;padding:0 16px}
+@media(max-width:800px){#grid{grid-template-columns:1fr}}
+.card{position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:8px;background:#000;outline:3px solid transparent}
+.card iframe{position:absolute;top:0;left:0;width:1280px;height:720px;border:0;transform-origin:0 0;pointer-events:none}
+.card button{position:absolute;inset:0;width:100%;background:none;border:0;cursor:pointer}
+.card button:focus-visible{outline:3px solid #8ab4ff;outline-offset:-3px}
+.card .tag,.card .abc{position:absolute;left:8px;top:8px;padding:2px 10px;border-radius:6px;background:#000c;font-weight:600;font-size:14px}
+.card .tag{display:none}
+.done .tag{display:block}.done button,.done .abc{display:none}
+.local{outline-color:#3ddc84}.wrong{outline-color:#ff5c5c}
+.end{grid-column:1/-1;padding:40px 0;text-align:center}
+.end h2{font-size:56px;margin:0}
+.btn{font:inherit;font-weight:600;padding:10px 18px;margin:14px 6px 0;border-radius:8px;border:0;background:#3ddc84;color:#000;cursor:pointer;text-decoration:none;display:inline-block}
+small{color:#888;display:block;margin-top:10px}
+a{color:#8ab4ff}
+</style>
+<header><h1 id="h"></h1><p id="sub"></p></header>
+<main id="grid"></main>
+<footer><button id="next" class="btn" hidden></button><small id="note"></small></footer>
+<script>
+const REPO = 'https://github.com/frankekn/qwen4-35b-a3b-dgx-spark-tinygrad';
+const requestedRounds = Number(new URLSearchParams(location.search).get('n'));
+const ROUNDS = Number.isInteger(requestedRounds) && requestedRounds >= 1 && requestedRounds <= 14 ? requestedRounds : 7;
+const zh = navigator.language.toLowerCase().startsWith('zh');
+const T = zh ? {
+  q: '同一題，三個模型各寫一個會動的網頁。哪一個是在桌上那台電腦跑的？',
+  yes: '答對了', no: '不是這個', next: '下一題', result: '看結果', again: '再玩一次', pick: '選', anim: '動畫', tap: '點你覺得是的那一個',
+  end: n => `${ROUNDS} 題裡你認出 ${n} 題`,
+  what: '綠框是 Qwen4-35B-A3B，開源模型，跑在一台 DGX Spark 上。另外兩個是 Claude Opus 4.8 和 Opus 5.5。',
+  share: n => `同一題三個 AI 畫的動畫，我 ${ROUNDS} 題認出 ${n} 題是桌上那台跑的。你分得出來嗎？`,
+  shareBtn: '分享到 X', code: '引擎的程式碼',
+  note: '每題每個模型只跑一次。有 5 個網頁做了小幅修正才順利播放，原檔都在 repo。',
+} : {
+  q: 'Same prompt, three models, one animated page each. Which one ran on a desk?',
+  yes: 'Correct', no: 'Not that one', next: 'Next', result: 'See result', again: 'Play again', pick: 'Pick', anim: 'Animation', tap: 'tap your guess',
+  end: n => `You spotted the local model on ${n} of ${ROUNDS}`,
+  what: 'Green is Qwen4-35B-A3B, an open model running on one DGX Spark. The other two are Claude Opus 4.8 and Opus 5.5.',
+  share: n => `Same prompt, three models. I spotted the one running on a desk ${n}/${ROUNDS} times. Can you tell a local 35B model from Claude Opus?`,
+  shareBtn: 'Share on X', code: 'The engine',
+  note: 'One run per model per prompt. Five pages received small fixes to run. The originals are in the repo.',
+};
+const MODELS = [
+  ['qwen4-35b-a3b', 'Qwen4-35B-A3B · one DGX Spark'],
+  ['claude-opus-4-8', 'Claude Opus 4.8 · API'],
+  ['claude-opus-5-5', 'Claude Opus 5.5 · API'],
+];
+const LOCAL = MODELS[0][0];
+const PROMPTS = [
+  ['japan', 'osaka-sakura', 'Osaka Castle in spring'], ['japan', 'fuji-torii', 'Mt. Fuji and a torii at dusk'],
+  ['japan', 'koi-pond', 'Koi pond from above'], ['japan', 'shinkansen-fuji', 'Shinkansen passing Fuji'],
+  ['japan', 'kinkakuji-momiji', 'Kinkaku-ji in autumn'], ['japan', 'fushimi-inari', 'Fushimi Inari torii tunnel'],
+  ['japan', 'pelican-bicycle', 'Pelican riding a bicycle'],
+  ['taiwan', 'taipei101-fireworks', 'Taipei 101 New Year fireworks'], ['taiwan', 'sun-moon-lake', 'Sun Moon Lake at dawn'],
+  ['taiwan', 'bubble-tea', 'Bubble tea from above'], ['taiwan', 'alishan-train', 'Alishan forest train'],
+  ['taiwan', 'jiufen-lanterns', 'Jiufen teahouse at night'], ['taiwan', 'night-market', 'Night market walk'],
+  ['taiwan', 'bear-scooter', 'Formosan black bear on a scooter'],
+];
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const order = shuffle(PROMPTS.slice()).slice(0, ROUNDS);
+const $ = id => document.getElementById(id);
+let round = 0, score = 0;
+
+// The pages are drawn for 1280x720, so scale the whole iframe down to the card.
+function fit() { for (const f of document.querySelectorAll('.card iframe')) f.style.transform = `scale(${f.parentNode.clientWidth / 1280})`; }
+addEventListener('resize', fit);
+
+function show() {
+  const [set, id, title] = order[round];
+  $('h').textContent = T.q;
+  $('sub').textContent = `${round + 1}/${ROUNDS} · ${title} · ${T.tap}`;
+  $('next').hidden = true;
+  const grid = $('grid');
+  grid.replaceChildren(...shuffle(MODELS.slice()).map(([dir, name], i) => {
+    const c = document.createElement('div');
+    c.className = 'card';
+    if (dir === LOCAL) c.dataset.local = 1;
+    c.innerHTML = `<iframe sandbox="allow-scripts" title="${T.anim} ${'ABC'[i]}" data-src="${set}/${dir}/${id}.html"></iframe><button aria-label="${T.pick} ${'ABC'[i]}"></button><div class="abc">${'ABC'[i]}</div><div class="tag">${name}</div>`;
+    c.querySelector('button').onclick = () => pick(c, dir === LOCAL);
+    return c;
+  }));
+  fit();
+  const frames = grid.querySelectorAll('iframe[data-src]');
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      for (const frame of frames) {
+        if (frame.isConnected) frame.src = frame.dataset.src;
+      }
+    });
+  });
+}
+
+function pick(card, ok) {
+  if (ok) score++; else card.classList.add('wrong');
+  for (const c of document.querySelectorAll('.card')) { c.classList.add('done'); if (c.dataset.local) c.classList.add('local'); }
+  $('sub').textContent = `${ok ? T.yes : T.no} · ${score}/${round + 1}`;
+  $('next').textContent = round + 1 < ROUNDS ? T.next : T.result;
+  $('next').hidden = false;
+  $('next').focus();
+}
+
+function finish() {
+  const url = location.origin + location.pathname;
+  const x = `https://x.com/intent/post?text=${encodeURIComponent(T.share(score))}&url=${encodeURIComponent(url)}`;
+  $('h').textContent = T.end(score);
+  $('sub').textContent = T.what;
+  $('next').hidden = true;
+  $('grid').innerHTML = `<div class="end"><h2 id="final">${score}/${ROUNDS}</h2>
+    <a class="btn" href="${x}" target="_blank" rel="noopener">${T.shareBtn}</a>
+    <button class="btn" onclick="location.reload()">${T.again}</button>
+    <p style="margin-top:18px"><a href="${REPO}">${T.code}</a></p></div>`;
+}
+
+$('next').onclick = () => { if (++round < ROUNDS) show(); else finish(); };
+$('note').innerHTML = `${T.note} <a href="${REPO}/tree/main/assets/compare">prompts + HTML</a>`;
+show();
+</script>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:#000;overflow:hidden}canvas{display:block;width:1280px;height:720px}</style></head>
+<body><canvas id="c" width="1280" height="720"></canvas>
+<script>
+const c=document.getElementById('c'),g=c.getContext('2d');
+const CW=1280,CH=720,F=430,EYE=1.5,HW=1.45,PW=.24,SP=1,K=56,LOOP=7;
+const V=[236,74,34],VS=[172,44,20],BK=[24,21,20],BA=[64,57,52],DK=[15,26,19];
+const mix=(a,t)=>`rgb(${(a[0]+(DK[0]-a[0])*t)|0},${(a[1]+(DK[1]-a[1])*t)|0},${(a[2]+(DK[2]-a[2])*t)|0})`;
+const cl=(x,a,b)=>x<a?a:x>b?b:x;
+const mod=(a,b)=>((a%b)+b)%b;
+const hash=i=>mod(Math.sin(i*127.1+1.7)*43758.5453,1);
+let CX=640,CY=340;
+const X=(x,s)=>CX+x*s, Y=(y,s)=>CY+(EYE-y)*s;
+
+function panel(z,fg){
+ const s1=F/z,s2=F/(z+SP),a=(0.13*(1-fg)).toFixed(3);
+ g.fillStyle=`rgba(${V[0]},${V[1]},${V[2]},${a})`;
+ for(let q=-1;q<=1;q+=2){
+  g.beginPath();
+  g.moveTo(X(q*HW,s1),Y(0.15,s1)); g.lineTo(X(q*HW,s2),Y(0.15,s2));
+  g.lineTo(X(q*HW,s2),Y(3.3,s2)); g.lineTo(X(q*HW,s1),Y(3.3,s1));
+  g.closePath(); g.fill();
+ }
+}
+function gate(z,fg){
+ const s=F/z,v=mix(V,fg),vs=mix(VS,fg),bl=mix(BK,fg),ba=mix(BA,fg);
+ const y0=Y(0,s),top=Y(3.06,s);
+ // lower crossbeam
+ const n1=Y(2.22,s),n2=Y(2.02,s);
+ g.fillStyle=vs; g.fillRect(X(-HW-.12,s),n2,(2*HW+.24)*s,n1-n2);
+ // pillars
+ for(let q=-1;q<=1;q+=2){
+  const xa=X(q<0?-HW:HW-PW,s),w=PW*s;
+  g.fillStyle=v; g.fillRect(xa,top,w,y0-top);
+  g.fillStyle=vs; g.fillRect(q<0?xa+w*.62:xa,top,w*.38,y0-top);
+  g.fillStyle=ba; g.fillRect(xa-w*.14,Y(.2,s),w*1.28,y0-Y(.2,s));
+ }
+ // shimaki
+ const m1=Y(2.99,s),m2=Y(2.88,s);
+ g.fillStyle=vs; g.fillRect(X(-HW-.2,s),m2,(2*HW+.4)*s,m1-m2);
+ // kasagi (top lintel) + black cap
+ const kw=(2*HW+.86)*s,kx=X(-HW-.43,s);
+ const k1=Y(3.24,s),k2=Y(2.99,s),c1=Y(3.36,s),c2=Y(3.24,s);
+ g.fillStyle=v; g.fillRect(kx,k2,kw,k1-k2);
+ g.fillStyle=bl; g.fillRect(kx-.04*s,c1,kw+.08*s,c2-c1);
+ g.fillStyle=vs; g.fillRect(kx,k1,kw,k2-k1);
+}
+function frame(now){
+ const ph=mod(now/1000,LOOP)/LOOP, trav=ph*7, off=trav%1;
+ CX=640+Math.sin(ph*6.2832)*5; CY=340+Math.sin(ph*6.2832*7)*2.6;
+ // background
+ let bg=g.createLinearGradient(0,0,0,CH);
+ bg.addColorStop(0,'#0a1610');bg.addColorStop(.46,'#16261a');bg.addColorStop(1,'#0a120c');
+ g.fillStyle=bg; g.fillRect(0,0,CW,CH);
+ // forest floor
+ g.fillStyle='#0d1a12'; g.fillRect(0,CY-6,CW,CH);
+ // stone path
+ const zs=F/0.5,zf=F/60;
+ let pg=g.createLinearGradient(0,Y(0,zf),0,Y(0,zs));
+ pg.addColorStop(0,'#1d2620');pg.addColorStop(.35,'#54514a');pg.addColorStop(1,'#8d867a');
+ g.fillStyle=pg; g.beginPath();
+ g.moveTo(X(-1.75,zs),Y(0,zs)); g.lineTo(X(1.75,zs),Y(0,zs));
+ g.lineTo(X(1.75,zf),Y(0,zf)); g.lineTo(X(-1.75,zf),Y(0,zf));
+ g.closePath(); g.fill();
+ // dark depth at vanishing point
+ let rg=g.createRadialGradient(CX,CY+6,4,CX,CY+6,150);
+ rg.addColorStop(0,'rgba(5,10,8,.92)');rg.addColorStop(1,'rgba(5,10,8,0)');
+ g.fillStyle=rg; g.fillRect(CX-160,CY-150,320,320);
+ // gates far -> near
+ for(let k=K;k>=1;k--){
+  const z=k*SP-off;
+  let fg=cl((z-2)/23,0,1); fg=fg*fg*(3-2*fg);
+  // slab seams
+  const s=F/z,y=Y(0,s),lw=Math.max(.6,.035*s);
+  g.strokeStyle=`rgba(22,28,22,${(.7*(1-fg)).toFixed(3)})`; g.lineWidth=lw;
+  g.beginPath(); g.moveTo(X(-1.75,s),y); g.lineTo(X(1.75,s),y); g.stroke();
+  panel(z,fg); gate(z,fg);
+ }
+ // dust motes
+ for(let i=0;i<34;i++){
+  const a1=hash(i*3+1),a2=hash(i*3+2);
+  const z=0.8+mod(a1*3.5-trav,3.5), s=F/z;
+  const px=X((a2*2-1)*1.25,s),py=Y(0.4+a1*2.5,s),r=Math.max(1,s*.013);
+  g.fillStyle=`rgba(255,238,205,${(.45*(1-z/4.4)).toFixed(3)})`; g.fillRect(px,py,r,r);
+ }
+ // sunlight shafts
+ g.globalCompositeOperation='lighter';
+ const sx=[150,300,455,640,790,940,1105,1225];
+ for(let i=0;i<sx.length;i++){
+  const w=13+hash(i)*22, d=90+hash(i+9)*90;
+  const fl=.30+.70*Math.pow(.5+.5*Math.sin(ph*6.2832*(1+i%3)+i*1.7),1.6);
+  const a=(0.16*fl*(i==3?0.55:1)).toFixed(3);
+  let lg=g.createLinearGradient(0,-20,0,540);
+  lg.addColorStop(0,`rgba(255,224,168,${a})`);
+  lg.addColorStop(.55,`rgba(255,206,140,${(a*.8).toFixed(3)})`);
+  lg.addColorStop(1,'rgba(255,200,130,0)');
+  g.fillStyle=lg; g.beginPath();
+  g.moveTo(sx[i],-20); g.lineTo(sx[i]+w,-20);
+  g.lineTo(sx[i]+w+d,540); g.lineTo(sx[i]+d,540); g.closePath(); g.fill();
+ }
+ g.fillStyle=`rgba(255,190,120,${(0.030+0.020*(.5+.5*Math.sin(ph*6.2832*3))).toFixed(3)})`;
+ g.fillRect(0,0,CW,CH);
+ g.globalCompositeOperation='source-over';
+ // canopy shade
+ let cg=g.createLinearGradient(0,0,0,200);
+ cg.addColorStop(0,'rgba(7,15,10,.96)');cg.addColorStop(.55,'rgba(8,17,11,.55)');cg.addColorStop(1,'rgba(8,17,11,0)');
+ g.fillStyle=cg; g.fillRect(0,0,CW,200);
+ // vignette
+ let vg=g.createRadialGradient(640,370,220,640,370,760);
+ vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(0,0,0,.62)');
+ g.fillStyle=vg; g.fillRect(0,0,CW,CH);
+ requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pelican Cyclist</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#aee3f5}
+canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const cv=document.getElementById('c'),x=cv.getContext('2d');
+const W=1280,H=720;
+let t=0;
+// positions
+const wy=535,wr=92,rearX=490,frontX=830;
+const crank={x:660,y:560};
+const seat={x:618,y:440},bar={x:815,y:420},hip={x:632,y:432};
+
+function lerp(a,b,s){return a+(b-a)*s}
+function clamp(v,a,b){return v<a?a:v>b?b:v}
+
+function ik(hx,hy,fx,fy,l1,l2,sign){
+  let dx=fx-hx,dy=fy-hy,d=Math.hypot(dx,dy);
+  d=Math.min(d,l1+l2-0.5);
+  let a=Math.atan2(dy,dx);
+  let ca=clamp((l1*l1+d*d-l2*l2)/(2*l1*d),-1,1);
+  let ang=Math.acos(ca)*sign;
+  return{kx:hx+l1*Math.cos(a+ang),ky:hy+l1*Math.sin(a+ang)};
+}
+
+function wheel(cx,cy,r,ang){
+  x.save();x.translate(cx,cy);
+  x.beginPath();x.arc(0,0,r,0,7);x.lineWidth=9;x.strokeStyle='#2b2b2b';x.stroke();
+  x.lineWidth=3;x.strokeStyle='#7a5a2a';x.beginPath();x.arc(0,0,r-7,0,7);x.stroke();
+  x.rotate(ang);x.lineWidth=2;x.strokeStyle='#d9d9d9';
+  for(let i=0;i<14;i++){x.rotate(Math.PI*2/14);x.beginPath();x.moveTo(0,0);x.lineTo(r-8,0);x.stroke();}
+  x.fillStyle='#444';x.beginPath();x.arc(0,0,7,0,7);x.fill();
+  x.restore();
+}
+
+function leg(fx,fy,sign,shade){
+  let k=ik(hip.x,hip.y,fx,fy,95,95,1);
+  x.lineCap='round';
+  x.strokeStyle=shade;x.lineWidth=11;
+  x.beginPath();x.moveTo(hip.x,hip.y);x.lineTo(k.kx,k.ky);x.lineTo(fx,fy);x.stroke();
+  // webbed foot
+  x.fillStyle='#ff8a1e';
+  x.beginPath();x.moveTo(fx,fy);x.lineTo(fx+16,fy+5);x.lineTo(fx-2,fy+10);x.closePath();x.fill();
+}
+
+function cloud(cx,cy,s){
+  x.fillStyle='rgba(255,255,255,.9)';
+  for(let d of[[0,0,40],[34,8,30],[-32,8,28],[12,-14,26],[-12,-10,24]]){
+    x.beginPath();x.arc(cx+d[0]*s,cy+d[1]*s,d[2]*s,0,7);x.fill();}
+}
+
+function draw(){
+  t+=0.016;
+  const spin=t*7;            // wheel/pedal angle
+  const scroll=t*430;        // background speed
+  // sky
+  let g=x.createLinearGradient(0,0,0,440);
+  g.addColorStop(0,'#5fb6e6');g.addColorStop(1,'#bfe9f7');
+  x.fillStyle=g;x.fillRect(0,0,W,440);
+  // sun
+  x.fillStyle='#fff3b0';x.beginPath();x.arc(140,110,55,0,7);x.fill();
+  // clouds
+  for(let i=0;i<5;i++){let cx=((i*340-scroll*0.3)%(W+300)+W+300)%(W+300)-150;cloud(cx,70+i%3*55,1);}
+  // grass
+  x.fillStyle='#6fc24a';x.fillRect(0,440,W,180);
+  x.fillStyle='#5aa83c';
+  for(let i=0;i<40;i++){let gx=((i*80-scroll)%(W+80)+W+80)%(W+80)-40;x.beginPath();x.moveTo(gx,610);x.lineTo(gx+8,578);x.lineTo(gx+16,610);x.fill();}
+  // road
+  let rg=x.createLinearGradient(0,600,0,720);rg.addColorStop(0,'#555');rg.addColorStop(1,'#3a3a3a');
+  x.fillStyle=rg;x.fillRect(0,600,W,120);
+  x.strokeStyle='#ffd24a';x.lineWidth=7;x.setLineDash([55,45]);
+  x.lineDashOffset=-scroll;x.beginPath();x.moveTo(0,662);x.lineTo(W,662);x.stroke();x.setLineDash([]);
+
+  // bob for liveliness
+  let bob=Math.sin(spin)*2.5;
+  x.save();x.translate(0,bob);
+
+  // shadow
+  x.fillStyle='rgba(0,0,0,.18)';x.beginPath();x.ellipse(660,648,210,16,0,0,7);x.fill();
+
+  wheel(rearX,wy,wr,spin);wheel(frontX,wy,wr,spin);
+
+  // frame
+  x.lineCap='round';x.strokeStyle='#d33';x.lineWidth=9;
+  x.beginPath();
+  x.moveTo(rearX,wy);x.lineTo(crank.x,crank.y);
+  x.lineTo(seat.x,seat.y);x.moveTo(crank.x,crank.y);x.lineTo(bar.x,bar.y);
+  x.moveTo(seat.x,seat.y);x.lineTo(bar.x,bar.y);
+  x.moveTo(bar.x,bar.y);x.lineTo(frontX,wy);
+  x.stroke();
+  // seat
+  x.fillStyle='#222';x.beginPath();x.ellipse(seat.x,seat.y-4,24,8,0,0,7);x.fill();
+  // handlebar grip
+  x.strokeStyle='#222';x.lineWidth=7;x.beginPath();x.moveTo(bar.x,bar.y);x.lineTo(bar.x+22,bar.y-10);x.stroke();
+
+  // pedal positions
+  const pr=34;
+  let p1={x:crank.x+pr*Math.cos(spin),y:crank.y+pr*Math.sin(spin)};
+  let p2={x:crank.x-pr*Math.cos(spin),y:crank.y-pr*Math.sin(spin)};
+  x.strokeStyle='#111';x.lineWidth=6;
+  x.beginPath();x.moveTo(crank.x,crank.y);x.lineTo(p1.x,p1.y);x.moveTo(crank.x,crank.y);x.lineTo(p2.x,p2.y);x.stroke();
+
+  // far leg
+  leg(p2.x,p2.y,-1,'#e07a12');
+
+  // ---- Pelican ----
+  // tail
+  x.fillStyle='#f2f2f2';x.beginPath();x.moveTo(560,360);x.lineTo(515,345);x.lineTo(520,385);x.closePath();x.fill();
+  // body
+  x.fillStyle='#ffffff';x.strokeStyle='#dcdcdc';x.lineWidth=2;
+  x.beginPath();x.ellipse(632,372,92,62,-0.12,0,7);x.fill();x.stroke();
+  // wing on handlebar
+  x.fillStyle='#f4f4f4';
+  x.beginPath();x.moveTo(640,340);x.quadraticCurveTo(760,350,bar.x+8,bar.y-14);
+  x.quadraticCurveTo(720,400,650,392);x.closePath();x.fill();x.stroke();
+  x.strokeStyle='#d7d7d7';x.lineWidth=2;
+  for(let i=0;i<4;i++){x.beginPath();x.moveTo(680+i*20,355+i*4);x.lineTo(bar.x,bar.y-8);x.stroke();}
+  // neck + head
+  x.fillStyle='#ffffff';x.strokeStyle='#dcdcdc';x.lineWidth=2;
+  x.beginPath();x.moveTo(690,345);x.quadraticCurveTo(735,300,748,320);
+  x.quadraticCurveTo(730,360,700,372);x.closePath();x.fill();x.stroke();
+  x.beginPath();x.arc(748,320,30,0,7);x.fill();x.stroke();
+  // eye
+  x.fillStyle='#222';x.beginPath();x.arc(760,312,4.5,0,7);x.fill();
+  x.fillStyle='#fff';x.beginPath();x.arc(761.5,310.5,1.5,0,7);x.fill();
+  // beak upper
+  x.fillStyle='#ff8c1a';x.strokeStyle='#e06d00';x.lineWidth=2;
+  x.beginPath();x.moveTo(772,308);x.lineTo(878,322);x.lineTo(772,330);x.closePath();x.fill();x.stroke();
+  // pouch
+  x.fillStyle='#ffb347';
+  x.beginPath();x.moveTo(772,330);x.quadraticCurveTo(840,378,872,326);
+  x.lineTo(772,322);x.closePath();x.fill();x.stroke();
+
+  // near leg
+  leg(p1.x,p1.y,1,'#ff9a2e');
+
+  x.restore();
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>

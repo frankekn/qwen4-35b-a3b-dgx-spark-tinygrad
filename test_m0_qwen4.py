@@ -768,6 +768,160 @@ class TestM0Qwen4(unittest.TestCase):
       st.close()
       test_bin.unlink(missing_ok=True)
 
+  def test_10_qsa_1m_step1_and_step2_exact_parity(self):
+    from tinygrad.renderer import Estimates
+    from tinygrad.uop.ops import KernelInfo, Ops, UOp
+    from cuda_kernels_qwen4 import (
+      _compile_cuda,
+      build_qsa_idx_radix_topk_src,
+      build_qsa_idx_score_src,
+      ceildiv,
+    )
+
+    rng = np.random.default_rng(202612)
+    BUDGET, CR, BLOCK_TOPK = 2048, 4, 512
+
+    def _ref_topk_from_scores(sc_np: np.ndarray, ep_list: list[int]) -> tuple[np.ndarray, np.ndarray]:
+      n_rows = len(ep_list)
+      sb_ref = np.zeros((n_rows, BLOCK_TOPK), dtype=np.int32)
+      sm_ref = np.zeros((n_rows, 2), dtype=np.int32)
+      for r, ep in enumerate(ep_list):
+        if ep <= BUDGET:
+          sm_ref[r] = [-1, 0]
+          continue
+        nb = ep // CR
+        kp = min(BLOCK_TOPK, nb)
+        sm_ref[r] = [kp, nb * CR]
+        if nb <= BLOCK_TOPK:
+          sb_ref[r, :nb] = np.arange(nb, dtype=np.int32)
+          continue
+        s = np.where(sc_np[r, :nb] <= 0.0, np.float32(0.0), sc_np[r, :nb]).astype(np.float32)
+        nth = np.partition(s, nb - kp)[nb - kp]
+        hi = np.where(s > nth)[0].astype(np.int32)
+        eq = np.where(s == nth)[0].astype(np.int32)
+        if len(hi) + len(eq) <= kp:
+          sb_ref[r, :kp] = np.sort(np.concatenate([hi, eq]))
+        else:
+          sb_ref[r, :kp] = np.concatenate([hi, eq[: kp - len(hi)]])
+      return sb_ref, sm_ref
+
+    # Step 1: 1M T=1 == T=4 == T=8 0-ULP + reference sel_blocks, plus nb=512, ties, overflow CAP=8192
+    k1m = rng.normal(0.0, 0.4, (1, 262144, 128)).astype(np.float16)
+    k1m_d = Tensor(k1m, device="CUDA").realize()
+    iq8 = rng.normal(0.0, 0.4, (1, 8, 4, 128)).astype(np.float32)
+    sc1 = Tensor.zeros((1, 262144), dtype=dtypes.float32, device="CUDA").realize()
+    sb1, sm1 = cuda_qsa_indexer_topk(
+      Tensor(np.ascontiguousarray(iq8[:, 7:8]), device="CUDA").realize(), k1m_d,
+      Tensor(np.array([1047552 + 7, 1, 0, 0], dtype=np.int32), device="CUDA").realize(),
+      BUDGET, CR, 4, 128, idx_scores_buf=sc1,
+    )
+    sc4 = Tensor.zeros((4, 262144), dtype=dtypes.float32, device="CUDA").realize()
+    sb4, sm4 = cuda_qsa_indexer_topk(
+      Tensor(np.ascontiguousarray(iq8[:, 4:8]), device="CUDA").realize(), k1m_d,
+      Tensor(np.array([1047552 + 4, 4, 0, 0], dtype=np.int32), device="CUDA").realize(),
+      BUDGET, CR, 4, 128, idx_scores_buf=sc4, batch_meta=True,
+    )
+    sc8 = Tensor.zeros((8, 262144), dtype=dtypes.float32, device="CUDA").realize()
+    sb8, sm8 = cuda_qsa_indexer_topk(
+      Tensor(iq8, device="CUDA").realize(), k1m_d,
+      Tensor(np.array([1047552, 8, 0, 0], dtype=np.int32), device="CUDA").realize(),
+      BUDGET, CR, 4, 128, idx_scores_buf=sc8, batch_meta=True,
+    )
+    # Also test scratch-only T=1 at 1M against exact reference
+    sb1_sc, sm1_sc = cuda_qsa_indexer_topk(
+      Tensor(np.ascontiguousarray(iq8[:, 7:8]), device="CUDA").realize(), k1m_d,
+      Tensor(np.array([1047552 + 7, 1, 0, 0], dtype=np.int32), device="CUDA").realize(),
+      BUDGET, CR, 4, 128, scratch={},
+    )
+    Tensor.realize(sb1, sm1, sb4, sm4, sb8, sm8, sb1_sc, sm1_sc)
+    nb1 = (1047552 + 8) // CR
+    s1_np = sc1.numpy()[:, :nb1]
+    self.assertTrue(np.array_equal(s1_np[0], sc4.numpy()[3, :nb1]))
+    self.assertTrue(np.array_equal(s1_np[0], sc8.numpy()[7, :nb1]))
+    self.assertTrue(np.array_equal(sb1.numpy()[0], sb8.numpy()[7]))
+    self.assertTrue(np.array_equal(sb4.numpy()[3], sb8.numpy()[7]))
+    self.assertTrue(np.array_equal(sb1_sc.numpy()[0], sb8.numpy()[7]))
+    sb_ref_1, sm_ref_1 = _ref_topk_from_scores(s1_np, [1047560])
+    self.assertTrue(np.array_equal(sb1.numpy(), sb_ref_1))
+    self.assertTrue(np.array_equal(sm1.numpy(), sm_ref_1))
+    # Verify exact old _QSA_IDX_SCORE_TMPL + _QSA_IDX_RADIX_TOPK_TMPL parity at T=1 1M
+    ns_old, ss_old = build_qsa_idx_score_src(BUDGET, CR, 4, 128, 262144, BT=1)
+    nt_old, st_old = build_qsa_idx_radix_topk_src(BUDGET, CR, 262144, T_SUB_OFF=0)
+    ls_old = _compile_cuda("CUDA", ns_old, ss_old)
+    lt_old = _compile_cuda("CUDA", nt_old, st_old)
+    sc_old = Tensor.zeros((1, 262144), dtype=dtypes.float32, device="CUDA")
+    sb_old = Tensor.zeros((1, 512), dtype=dtypes.int32, device="CUDA")
+    sm_old = Tensor.zeros((1, 2), dtype=dtypes.int32, device="CUDA")
+    pos1_d = Tensor(np.array([1047552 + 7, 1, 0, 0], dtype=np.int32), device="CUDA").realize()
+    iq1_d = Tensor(np.ascontiguousarray(iq8[:, 7:8]), device="CUDA").realize()
+    sc_old = sc_old.custom_kernel(iq1_d, k1m_d, pos1_d, fxn=lambda *u: UOp(Ops.PROGRAM, src=(
+      (sk := UOp.sink(*(x.base for x in u), UOp.special(128, "lidx0"), UOp.special(ceildiv(262144, 4), "gidx0"), UOp.special(1, "gidx1"), arg=KernelInfo(name=ns_old, estimates=Estimates(ops=1, mem=1)))),
+      UOp(Ops.LINEAR, src=(*sk.src, sk)), UOp(Ops.SOURCE, arg=ss_old), UOp(Ops.BINARY, arg=ls_old),
+    )))[0]
+    res_old = sb_old.custom_kernel(sm_old, sc_old, pos1_d, fxn=lambda *u: UOp(Ops.PROGRAM, src=(
+      (sk := UOp.sink(*(x.base for x in u), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(1, "gidx1"), arg=KernelInfo(name=nt_old, estimates=Estimates(ops=1, mem=1)))),
+      UOp(Ops.LINEAR, src=(*sk.src, sk)), UOp(Ops.SOURCE, arg=st_old), UOp(Ops.BINARY, arg=lt_old),
+    )))
+    Tensor.realize(res_old[0], res_old[1])
+    self.assertTrue(np.array_equal(sb1_sc.numpy(), res_old[0].numpy()))
+    self.assertTrue(np.array_equal(sm1_sc.numpy(), res_old[1].numpy()))
+    del k1m_d, sc1, sc4, sc8, sc_old, sb_old, sm_old
+
+    # Step 1 overflow CAP=8192 & nb=512
+    k_ovf = np.zeros((1, 32768, 128), dtype=np.float16)
+    k_ovf[:, :200, :] = np.float16(0.5)
+    k_ovf[:, 200:12000, :] = np.float16(0.25)
+    iq_ovf = Tensor(np.ones((1, 1, 4, 128), dtype=np.float32) * 0.25, device="CUDA").realize()
+    sc_ovf = Tensor.zeros((1, 32768), dtype=dtypes.float32, device="CUDA").realize()
+    sb_ovf, sm_ovf = cuda_qsa_indexer_topk(
+      iq_ovf, Tensor(k_ovf, device="CUDA").realize(),
+      Tensor(np.array([65536, 1, 0, 0], dtype=np.int32), device="CUDA").realize(),
+      BUDGET, CR, 4, 128, idx_scores_buf=sc_ovf, scratch={},
+    )
+    Tensor.realize(sb_ovf, sm_ovf)
+    sb_r_ovf, sm_r_ovf = _ref_topk_from_scores(sc_ovf.numpy(), [65537])
+    self.assertTrue(np.array_equal(sb_ovf.numpy(), sb_r_ovf))
+    self.assertTrue(np.array_equal(sm_ovf.numpy(), sm_r_ovf))
+
+    # Step 2 Prefill T=1024: cross_2048 (incl t=248 nb=512 zero ties), graph_partial_300, all_equal_fb, and 1M
+    pf_cases = [
+      ("cross_2048", 1800, 1024, 1024, 2048, rng.normal(0.0, 0.5, (1, 1024, 4, 128)).astype(np.float32), rng.normal(0.0, 0.5, (1, 2048, 128)).astype(np.float16), False, True),
+      ("partial_300", 8192, 1024, 300, 4096, rng.normal(0.0, 0.5, (1, 1024, 4, 128)).astype(np.float32), rng.normal(0.0, 0.5, (1, 4096, 128)).astype(np.float16), False, True),
+      ("all_equal_fb", 8192, 128, 128, 4096, np.ones((1, 128, 4, 128), dtype=np.float32) * 0.125, np.ones((1, 4096, 128), dtype=np.float16) * np.float16(0.25), False, False),
+      ("1M", 1047552, 1024, 1024, 262144, rng.normal(0.0, 0.4, (1, 1024, 4, 128)).astype(np.float32), k1m, True, True),
+    ]
+    for label, pos0, t_buf, n_tok, m_blks, iq_np, k_np, use_sl, expect_no_fb in pf_cases:
+      iq_d = Tensor(iq_np, device="CUDA").realize()
+      k_d = Tensor(k_np, device="CUDA").realize()
+      pos_d = Tensor(np.array([pos0, n_tok, 0, 0], dtype=np.int32), device="CUDA").realize()
+      pf_sc: dict = {}
+      got_sb, got_sm = cuda_qsa_indexer_topk(iq_d, k_d, pos_d, BUDGET, CR, 4, 128, use_slot_id=use_sl, scratch=pf_sc)
+      ref_dummy = Tensor.empty((t_buf, m_blks), dtype=dtypes.float32, device="CUDA")
+      ref_sb, ref_sm = cuda_qsa_indexer_topk(iq_d, k_d, pos_d, BUDGET, CR, 4, 128, idx_scores_buf=ref_dummy, use_slot_id=use_sl)
+      Tensor.realize(got_sb, got_sm, ref_sb, ref_sm)
+      fb_cnt = int(next(iter(pf_sc.values()))["fb_cnt"].numpy()[0])
+      if expect_no_fb:
+        self.assertEqual(fb_cnt, 0, f"{label}: expected fb_cnt=0, got {fb_cnt}")
+      self.assertTrue(np.array_equal(got_sm.numpy()[:n_tok], ref_sm.numpy()[:n_tok]), f"{label}: sel_meta mismatch")
+      gsb, rsb = got_sb.numpy(), ref_sb.numpy()
+      sm_np = ref_sm.numpy()
+      for t in range(n_tok):
+        kp = int(sm_np[t, 0])
+        if kp > 0:
+          self.assertTrue(np.array_equal(gsb[t, :kp], rsb[t, :kp]), f"{label}: sel_blocks mismatch at t={t}")
+
+    # Multi-layer shared scratch dict in one lazy graph must use distinct scratch_key per layer
+    ml_sc: dict = {}
+    k_ml = Tensor(rng.normal(0.0, 0.4, (1, 4096, 128)).astype(np.float16), device="CUDA").realize()
+    iq_ml = Tensor(rng.normal(0.0, 0.4, (1, 1, 4, 128)).astype(np.float32), device="CUDA").realize()
+    pos_ml = Tensor(np.array([3000, 1, 0, 0], dtype=np.int32), device="CUDA").realize()
+    sb_l0, sm_l0 = cuda_qsa_indexer_topk(iq_ml, k_ml, pos_ml, BUDGET, CR, 4, 128, use_slot_id=True, scratch=ml_sc, scratch_key=0)
+    iq_ml2 = iq_ml + (sb_l0.sum().cast(dtypes.float32) * 0.0)
+    sb_l1, sm_l1 = cuda_qsa_indexer_topk(iq_ml2, k_ml, pos_ml, BUDGET, CR, 4, 128, use_slot_id=True, scratch=ml_sc, scratch_key=1)
+    Tensor.realize(sb_l0, sm_l0, sb_l1, sm_l1)
+    self.assertTrue(np.array_equal(sb_l0.numpy(), sb_l1.numpy()))
+    self.assertTrue(np.array_equal(sm_l0.numpy(), sm_l1.numpy()))
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -3153,6 +3153,62 @@ class TestDFlash2Qwen4(unittest.TestCase):
       ao_got_p, t_kk, t_kv, t_ir, t_ib = _qsa_step_ref(t_kk, t_kv, t_ir, t_ib, Tensor(qkvi_post4[r : r + 1], device="CUDA").realize(), SP_Q + len(win4[r]), 1, r)
       np.testing.assert_allclose(ao_got_p, ao_ref_p, rtol=2e-4, atol=2e-4)
 
+  def test_17_qsa_tree_1m_parallel_hist_topk_parity(self):
+    from tinygrad.renderer import Estimates
+    from tinygrad.uop.ops import KernelInfo, Ops, UOp
+    from cuda_kernels_qwen4 import (
+      _compile_cuda,
+      build_qsa_idx_radix_topk_tree_src,
+      build_qsa_idx_score_tree_srcs,
+      ceildiv,
+    )
+
+    rng = np.random.default_rng(7717)
+    BUDGET, CR, MAX_BLKS, RING_S, IDX_H, IDX_HD, ROPE_D = 2048, 4, 262144, 1040, 4, 128, 64
+    k1m_tr = Tensor(rng.normal(0.0, 0.4, (1, MAX_BLKS, IDX_HD)).astype(np.float16), device="CUDA").realize()
+    ring_d = Tensor(rng.normal(0.0, 0.4, (1, RING_S, IDX_HD)).astype(np.float16), device="CUDA").realize()
+    ikn_d = Tensor(rng.uniform(0.5, 1.5, (IDX_HD,)).astype(np.float32), device="CUDA").realize()
+    rc_d = Tensor(rng.normal(0.0, 1.0, (MAX_BLKS * CR, ROPE_D)).astype(np.float32), device="CUDA").realize()
+    rs_d = Tensor(rng.normal(0.0, 1.0, (MAX_BLKS * CR, ROPE_D)).astype(np.float32), device="CUDA").realize()
+
+    for T_tr in (4, 8):
+      iq_tr = Tensor(rng.normal(0.0, 0.4, (1, T_tr, IDX_H, IDX_HD)).astype(np.float32), device="CUDA").realize()
+      tikv = Tensor(rng.normal(0.0, 0.4, (1, T_tr, IDX_HD)).astype(np.float16), device="CUDA").realize()
+      anc_pack = sum(i << (3 * i) for i in range(T_tr))
+      deps = [0, 1, 1, 2] if T_tr == 4 else [0, 1, 1, 2, 2, 2, 3, 4]
+      tm_np = np.array([[[(-1 if t == 0 else (t - 1) // 2), deps[t], 0, anc_pack] for t in range(T_tr)]], dtype=np.int32)
+      tm_d = Tensor(tm_np, device="CUDA").realize()
+      pos_d = Tensor(np.array([1047552, T_tr, 0, 0], dtype=np.int32), device="CUDA").realize()
+
+      got_sb, got_sm = cuda_qsa_indexer_topk_tree(
+        iq_tr, k1m_tr, ring_d, tikv, ikn_d, rc_d, rs_d, pos_d, tm_d,
+        BUDGET, CR, IDX_H, IDX_HD, ROPE_D, 1e-6, scratch={},
+      )
+
+      nc, sc_s, ne, se_s = build_qsa_idx_score_tree_srcs(BUDGET, CR, IDX_H, IDX_HD, ROPE_D, MAX_BLKS, RING_S, 1e-6, T_per_req=T_tr)
+      nt, st_s = build_qsa_idx_radix_topk_tree_src(BUDGET, CR, MAX_BLKS, T_per_req=T_tr)
+      lc, le, lt = _compile_cuda("CUDA", nc, sc_s), _compile_cuda("CUDA", ne, se_s), _compile_cuda("CUDA", nt, st_s)
+      sc_ref = Tensor.zeros((T_tr, MAX_BLKS), dtype=dtypes.float32, device="CUDA")
+      sb_ref = Tensor.zeros((T_tr, BUDGET // CR), dtype=dtypes.int32, device="CUDA")
+      sm_ref = Tensor.zeros((T_tr, 2), dtype=dtypes.int32, device="CUDA")
+      g0_c = min(ceildiv(MAX_BLKS, 4), 256 if T_tr <= 2 else (128 if T_tr <= 6 else 64))
+      extra_blks = ceildiv(T_tr + CR - 1, CR)
+      sc1 = sc_ref.custom_kernel(iq_tr, k1m_tr, pos_d, tm_d, fxn=lambda *u: UOp(Ops.PROGRAM, src=(
+        (sk := UOp.sink(*(x.base for x in u), UOp.special(128, "lidx0"), UOp.special(g0_c, "gidx0"), UOp.special(T_tr, "gidx1"), arg=KernelInfo(name=nc, estimates=Estimates(ops=1, mem=1)))),
+        UOp(Ops.LINEAR, src=(*sk.src, sk)), UOp(Ops.SOURCE, arg=sc_s), UOp(Ops.BINARY, arg=lc),
+      )))[0]
+      sc2 = sc1.custom_kernel(iq_tr, ring_d, tikv, ikn_d, rc_d, rs_d, pos_d, tm_d, fxn=lambda *u: UOp(Ops.PROGRAM, src=(
+        (sk := UOp.sink(*(x.base for x in u), UOp.special(128, "lidx0"), UOp.special(extra_blks, "gidx0"), UOp.special(T_tr, "gidx1"), arg=KernelInfo(name=ne, estimates=Estimates(ops=1, mem=1)))),
+        UOp(Ops.LINEAR, src=(*sk.src, sk)), UOp(Ops.SOURCE, arg=se_s), UOp(Ops.BINARY, arg=le),
+      )))[0]
+      res_r = sb_ref.custom_kernel(sm_ref, sc2, pos_d, tm_d, fxn=lambda *u: UOp(Ops.PROGRAM, src=(
+        (sk := UOp.sink(*(x.base for x in u), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(T_tr, "gidx1"), arg=KernelInfo(name=nt, estimates=Estimates(ops=1, mem=1)))),
+        UOp(Ops.LINEAR, src=(*sk.src, sk)), UOp(Ops.SOURCE, arg=st_s), UOp(Ops.BINARY, arg=lt),
+      )))
+      Tensor.realize(got_sb, got_sm, res_r[0], res_r[1])
+      self.assertTrue(np.array_equal(got_sm.numpy(), res_r[1].numpy()), f"tree T={T_tr}: sel_meta mismatch")
+      self.assertTrue(np.array_equal(got_sb.numpy(), res_r[0].numpy()), f"tree T={T_tr}: sel_blocks mismatch")
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

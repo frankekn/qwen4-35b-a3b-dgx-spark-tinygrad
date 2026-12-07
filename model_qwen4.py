@@ -1441,6 +1441,8 @@ class Qwen4TinygradModel:
     self._one_chunk_buf_slot: int = 0
     self._prefill_pos_buf = Tensor.zeros((4,), dtype=dtypes.int32, device=device).realize()
     self._pf_moe_d_stripe_bufs: dict[tuple[int, int, int], Tensor] = {}
+    self._qsa_dec_scratch_bufs: dict[tuple, dict[str, Tensor]] = {}
+    self._qsa_pf_scratch_bufs: dict[tuple, dict[str, Tensor]] = {}
     self._last_ple_wall_s: float = 0.0
     self._last_post_ple_s: float = 0.0
     self._last_hyper_x: np.ndarray | None = None
@@ -1561,6 +1563,8 @@ class Qwen4TinygradModel:
     self._prefill_jit = None
     self._head_jit = None
     self._pf_moe_d_stripe_bufs.clear()
+    self._qsa_dec_scratch_bufs.clear()
+    self._qsa_pf_scratch_bufs.clear()
 
     cfg = self.cfg
     self.batch_size = batch_size
@@ -1948,6 +1952,10 @@ class Qwen4TinygradModel:
     pf_ds = getattr(self, "_pf_moe_d_stripe_bufs", None)
     if pf_ds is not None:
       pf_ds.clear()
+    for _sc_attr in ("_qsa_dec_scratch_bufs", "_qsa_pf_scratch_bufs"):
+      _sc_d = getattr(self, _sc_attr, None)
+      if _sc_d is not None:
+        _sc_d.clear()
     gdn_pending = getattr(self, "_gdn_pending", None)
     if gdn_pending is not None:
       gdn_pending.clear()
@@ -2346,6 +2354,8 @@ class Qwen4TinygradModel:
         indexer_budget=cfg.indexer_budget, compress_ratio=cfg.indexer_compress_ratio,
         idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
         rope_dim=cfg.rope_dim, eps=cfg.rms_norm_eps,
+        scratch=self._qsa_dec_scratch_bufs,
+        scratch_key=layer_idx,
       )
       attn_out = cuda_qsa_flash_attn_tree(
         q, gate, kv_k_after, kv_v_after,
@@ -2395,6 +2405,8 @@ class Qwen4TinygradModel:
       indexer_budget=cfg.indexer_budget, compress_ratio=cfg.indexer_compress_ratio,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
       use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
+      scratch=(self._qsa_dec_scratch_bufs if T <= 8 else self._qsa_pf_scratch_bufs),
+      scratch_key=(layer_idx if T <= 8 else 0),
     )
     attn_out = cuda_qsa_flash_attn(
       q, gate, kv_k_after, kv_v_after,
@@ -2601,6 +2613,7 @@ class Qwen4TinygradModel:
     kv_state: tuple[Tensor, ...],
     use_pb: bool = False,
     batch_meta: bool = False,
+    scratch_key: object = 0,
   ) -> tuple[Tensor, tuple[Tensor, ...]]:
     assert w.qkvi_fused is not None and w.o_proj is not None
     assert w.q_norm is not None and w.k_norm is not None and w.idx_q_norm is not None and w.idx_k_norm is not None
@@ -2651,6 +2664,8 @@ class Qwen4TinygradModel:
       indexer_budget=cfg.indexer_budget, compress_ratio=cfg.indexer_compress_ratio,
       idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
       batch_meta=batch_meta,
+      scratch=(self._qsa_dec_scratch_bufs if T <= 8 else self._qsa_pf_scratch_bufs),
+      scratch_key=(("mtp", scratch_key) if T <= 8 else 0),
     )
     attn_out = cuda_qsa_flash_attn(
       q, gate, kv_k_after, kv_v_after,
@@ -2677,13 +2692,16 @@ class Qwen4TinygradModel:
     use_pb: bool = False,
     next_norm_w: Tensor | None = None,
     batch_meta: bool = False,
+    scratch_key: object = 0,
   ) -> tuple[Tensor, tuple[Tensor, ...], Tensor | None]:
     assert self.mtp is not None and self.mtp.layer.qsa is not None
     layer = self.mtp.layer
     pb = pos_buf if (use_pb and not batch_meta) else None
     mixed, inj_w = self._gated_residual_pre(hyper_x, layer.attn_hc, pos_buf=pb)
     assert inj_w is not None
-    sub, kv_after = self._mtp_qsa_forward(mixed, layer.qsa, pos_buf, kv_state, use_pb=use_pb, batch_meta=batch_meta)
+    sub, kv_after = self._mtp_qsa_forward(
+      mixed, layer.qsa, pos_buf, kv_state, use_pb=use_pb, batch_meta=batch_meta, scratch_key=scratch_key,
+    )
     if pb is None:
       hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w)
     else:
@@ -3092,6 +3110,7 @@ class Qwen4TinygradModel:
       mtp_in_k = self._mtp_input_fuse(emb_k, cur_hx, pos_buf=None).reshape(B, 1, -1)
       cur_hx_3d, mtp_kv, cur_final_xn = self._mtp_layer_forward(
         mtp_in_k, step_meta, mtp_kv, use_pb=False, next_norm_w=self.mtp.final_hc.hc_norm_w, batch_meta=True,
+        scratch_key=idx_k + 1,
       )
       cur_hx = cur_hx_3d.reshape(B, -1)
       sample_hk, _ = self._gated_residual_pre(cur_hx_3d, self.mtp.final_hc, pos_buf=None, pre_normed_xn=cur_final_xn)

@@ -5116,6 +5116,2162 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_QSA_IDX_ZERO_HIST_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    unsigned int* __restrict__ global_hist,
+    int* __restrict__ gt_cnt,
+    int* __restrict__ cand_cnt,
+    int* __restrict__ overflow,
+    const float* __restrict__ _dep_iq) {{
+  constexpr int GH_N = {GH_N};
+  constexpr int BT = {BT};
+  int tid = threadIdx.x + blockIdx.x * blockDim.x;
+  int stride = blockDim.x * gridDim.x;
+  for (int i = tid; i < GH_N; i += stride) global_hist[i] = 0u;
+  for (int i = tid; i < BT; i += stride) {{
+    gt_cnt[i] = 0;
+    cand_cnt[i] = 0;
+    overflow[i] = 0;
+  }}
+}}
+"""
+
+
+_QSA_IDX_SCORE_SHAREDK_HIST_T1_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ idx_scores,
+    unsigned int* __restrict__ global_hist,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int NBINS = 2048;
+  constexpr int SHIFT = 20;
+  constexpr int UNROLL_B = 4;
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int r = blockIdx.y;
+  {pos_setup}
+  int end_pos = p_slot + 1;
+  if (end_pos <= BUDGET) return;
+  int n_blocks = end_pos / CR;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  __shared__ unsigned int sh_hist[NBINS];
+  for (int b = tid; b < NBINS; b += 256) sh_hist[b] = 0u;
+  __syncthreads();
+
+  const float* iq_b = iq + (unsigned long long)r * 4ULL * 128ULL;
+  float4 q0 = reinterpret_cast<const float4*>(iq_b + 0ULL * 128ULL)[lane];
+  float4 q1 = reinterpret_cast<const float4*>(iq_b + 1ULL * 128ULL)[lane];
+  float4 q2 = reinterpret_cast<const float4*>(iq_b + 2ULL * 128ULL)[lane];
+  float4 q3 = reinterpret_cast<const float4*>(iq_b + 3ULL * 128ULL)[lane];
+
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * 128ULL;
+  float* sc_row = idx_scores + (unsigned long long)r * MAX_BLKS;
+  int stride = gridDim.x * 8 * UNROLL_B;
+  int blk0 = (blockIdx.x * 8 + warp) * UNROLL_B;
+  unsigned int zero_cnt = 0u;
+
+  for (int base_b = blk0; base_b < n_blocks; base_b += stride) {{
+    float totals[UNROLL_B];
+    #pragma unroll
+    for (int u = 0; u < UNROLL_B; ++u) {{
+      int blk = base_b + u;
+      float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+      if (blk < n_blocks) {{
+        uint2 k_pack = reinterpret_cast<const uint2*>(k_slot + (unsigned long long)blk * 128ULL)[lane];
+        float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.x));
+        float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.y));
+        k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y;
+      }}
+      float d0 = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)));
+      float d1 = fmaf(q1.x, k0, fmaf(q1.y, k1, fmaf(q1.z, k2, q1.w * k3)));
+      float d2 = fmaf(q2.x, k0, fmaf(q2.y, k1, fmaf(q2.z, k2, q2.w * k3)));
+      float d3 = fmaf(q3.x, k0, fmaf(q3.y, k1, fmaf(q3.z, k2, q3.w * k3)));
+      float e0 = (lane & 1) ? d0 : d1;
+      float kd0 = (lane & 1) ? d1 : d0;
+      float e2 = (lane & 1) ? d2 : d3;
+      float kd2 = (lane & 1) ? d3 : d2;
+      float s01 = kd0 + __shfl_xor_sync(0xffffffffu, e0, 1);
+      float s23 = kd2 + __shfl_xor_sync(0xffffffffu, e2, 1);
+      float e4 = (lane & 2) ? s01 : s23;
+      float kd4 = (lane & 2) ? s23 : s01;
+      float val = kd4 + __shfl_xor_sync(0xffffffffu, e4, 2);
+      val += __shfl_xor_sync(0xffffffffu, val, 4);
+      val += __shfl_xor_sync(0xffffffffu, val, 8);
+      val += __shfl_xor_sync(0xffffffffu, val, 16);
+      float rv = fmaxf(0.0f, val);
+      rv += __shfl_down_sync(0xffffffffu, rv, 2);
+      rv += __shfl_down_sync(0xffffffffu, rv, 1);
+      totals[u] = rv * INV_SQRT;
+    }}
+    if (lane == 0) {{
+      if constexpr ((MAX_BLKS & 3) == 0) {{
+        if (base_b + 3 < n_blocks) {{
+          *reinterpret_cast<float4*>(sc_row + base_b) = make_float4(totals[0], totals[1], totals[2], totals[3]);
+          #pragma unroll
+          for (int u = 0; u < UNROLL_B; ++u) {{
+            unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+            if (bn == 0u) ++zero_cnt; else atomicAdd(&sh_hist[bn], 1u);
+          }}
+        }} else {{
+          for (int u = 0; u < UNROLL_B; ++u) {{
+            if (base_b + u < n_blocks) {{
+              sc_row[base_b + u] = totals[u];
+              unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+              if (bn == 0u) ++zero_cnt; else atomicAdd(&sh_hist[bn], 1u);
+            }}
+          }}
+        }}
+      }} else {{
+        for (int u = 0; u < UNROLL_B; ++u) {{
+          if (base_b + u < n_blocks) {{
+            sc_row[base_b + u] = totals[u];
+            unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+            if (bn == 0u) ++zero_cnt; else atomicAdd(&sh_hist[bn], 1u);
+          }}
+        }}
+      }}
+    }}
+  }}
+  if (lane == 0 && zero_cnt > 0u) atomicAdd(&sh_hist[0], zero_cnt);
+  __syncthreads();
+
+  unsigned int* gh_row = global_hist + (unsigned long long)r * NBINS;
+  for (int b = tid; b < NBINS; b += 256) {{
+    unsigned int v = sh_hist[b];
+    if (v) atomicAdd(&gh_row[b], v);
+  }}
+}}
+"""
+
+
+_QSA_IDX_SCORE_SHAREDK_HIST_MULTI_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ idx_scores,
+    unsigned int* __restrict__ global_hist,
+    const float* __restrict__ iq,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf{tm_param}) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int IS_TREE = {IS_TREE};
+  constexpr int NBINS = 1024;
+  constexpr int SHIFT = 21;
+  constexpr int UNROLL_B = 4;
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int r = blockIdx.y;
+  {pos_setup}
+
+  int nb_arr[T_PER_REQ];
+  int max_n_blocks = 0;
+  #pragma unroll
+  for (int dt = 0; dt < T_PER_REQ; ++dt) {{
+    int nb = 0;
+    if (dt < nv) {{
+#if {IS_TREE}
+      int ep = sp + tree_meta[(unsigned long long)(r * T_PER_REQ + dt) * 4 + 1] + 1;
+      if (ep > BUDGET) nb = sp / CR;
+#else
+      int ep = sp + dt + 1;
+      if (ep > BUDGET) nb = ep / CR;
+#endif
+    }}
+    nb_arr[dt] = nb;
+    if (nb > max_n_blocks) max_n_blocks = nb;
+  }}
+  if (max_n_blocks <= 0) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  __shared__ __align__(16) float4 sh_q[T_PER_REQ][4][32];
+  __shared__ unsigned int sh_hist[T_PER_REQ][NBINS];
+
+  int nv_eff = (nv < T_PER_REQ) ? nv : T_PER_REQ;
+  for (int qidx = tid; qidx < nv_eff * 128; qidx += 256) {{
+    int dt = qidx >> 7;
+    int rem = qidx & 127;
+    int ih = rem >> 5;
+    int ln = rem & 31;
+    const float4* src_q = reinterpret_cast<const float4*>(iq + ((unsigned long long)(r * T_PER_REQ + dt) * 4ULL + ih) * 128ULL);
+    sh_q[dt][ih][ln] = src_q[ln];
+  }}
+  for (int i = tid; i < T_PER_REQ * NBINS; i += 256) (&sh_hist[0][0])[i] = 0u;
+  __syncthreads();
+
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * 128ULL;
+  int stride = gridDim.x * 8 * UNROLL_B;
+  int blk0 = (blockIdx.x * 8 + warp) * UNROLL_B;
+  unsigned int zero_cnt[T_PER_REQ];
+  #pragma unroll
+  for (int dt = 0; dt < T_PER_REQ; ++dt) zero_cnt[dt] = 0u;
+
+  for (int base_b = blk0; base_b < max_n_blocks; base_b += stride) {{
+    float k0_a[UNROLL_B], k1_a[UNROLL_B], k2_a[UNROLL_B], k3_a[UNROLL_B];
+    #pragma unroll
+    for (int u = 0; u < UNROLL_B; ++u) {{
+      int b = base_b + u;
+      if (b < max_n_blocks) {{
+        uint2 k_pack = reinterpret_cast<const uint2*>(k_slot + (unsigned long long)b * 128ULL)[lane];
+        float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.x));
+        float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k_pack.y));
+        k0_a[u] = kf0.x; k1_a[u] = kf0.y; k2_a[u] = kf1.x; k3_a[u] = kf1.y;
+      }} else {{
+        k0_a[u] = k1_a[u] = k2_a[u] = k3_a[u] = 0.0f;
+      }}
+    }}
+    #pragma unroll
+    for (int dt = 0; dt < T_PER_REQ; ++dt) {{
+      if (base_b < nb_arr[dt]) {{
+        float4 q0 = sh_q[dt][0][lane];
+        float4 q1 = sh_q[dt][1][lane];
+        float4 q2 = sh_q[dt][2][lane];
+        float4 q3 = sh_q[dt][3][lane];
+        float totals[UNROLL_B];
+        #pragma unroll
+        for (int u = 0; u < UNROLL_B; ++u) {{
+          float d0 = fmaf(q0.x, k0_a[u], fmaf(q0.y, k1_a[u], fmaf(q0.z, k2_a[u], q0.w * k3_a[u])));
+          float d1 = fmaf(q1.x, k0_a[u], fmaf(q1.y, k1_a[u], fmaf(q1.z, k2_a[u], q1.w * k3_a[u])));
+          float d2 = fmaf(q2.x, k0_a[u], fmaf(q2.y, k1_a[u], fmaf(q2.z, k2_a[u], q2.w * k3_a[u])));
+          float d3 = fmaf(q3.x, k0_a[u], fmaf(q3.y, k1_a[u], fmaf(q3.z, k2_a[u], q3.w * k3_a[u])));
+          float e0 = (lane & 1) ? d0 : d1;
+          float kd0 = (lane & 1) ? d1 : d0;
+          float e2 = (lane & 1) ? d2 : d3;
+          float kd2 = (lane & 1) ? d3 : d2;
+          float s01 = kd0 + __shfl_xor_sync(0xffffffffu, e0, 1);
+          float s23 = kd2 + __shfl_xor_sync(0xffffffffu, e2, 1);
+          float e4 = (lane & 2) ? s01 : s23;
+          float kd4 = (lane & 2) ? s23 : s01;
+          float val = kd4 + __shfl_xor_sync(0xffffffffu, e4, 2);
+          val += __shfl_xor_sync(0xffffffffu, val, 4);
+          val += __shfl_xor_sync(0xffffffffu, val, 8);
+          val += __shfl_xor_sync(0xffffffffu, val, 16);
+          float rv = fmaxf(0.0f, val);
+          rv += __shfl_down_sync(0xffffffffu, rv, 2);
+          rv += __shfl_down_sync(0xffffffffu, rv, 1);
+          totals[u] = rv * INV_SQRT;
+        }}
+        if (lane == 0) {{
+          int bt = r * T_PER_REQ + dt;
+          float* sc_row = idx_scores + (unsigned long long)bt * MAX_BLKS;
+          if constexpr ((MAX_BLKS & 3) == 0) {{
+            if (base_b + 3 < nb_arr[dt]) {{
+              *reinterpret_cast<float4*>(sc_row + base_b) = make_float4(totals[0], totals[1], totals[2], totals[3]);
+              #pragma unroll
+              for (int u = 0; u < UNROLL_B; ++u) {{
+                unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+                if (bn == 0u) ++zero_cnt[dt]; else atomicAdd(&sh_hist[dt][bn], 1u);
+              }}
+            }} else {{
+              for (int u = 0; u < UNROLL_B; ++u) {{
+                if (base_b + u < nb_arr[dt]) {{
+                  sc_row[base_b + u] = totals[u];
+                  unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+                  if (bn == 0u) ++zero_cnt[dt]; else atomicAdd(&sh_hist[dt][bn], 1u);
+                }}
+              }}
+            }}
+          }} else {{
+            for (int u = 0; u < UNROLL_B; ++u) {{
+              if (base_b + u < nb_arr[dt]) {{
+                sc_row[base_b + u] = totals[u];
+                unsigned int bn = ((totals[u] <= 0.0f) ? 0u : __float_as_uint(totals[u])) >> SHIFT;
+                if (bn == 0u) ++zero_cnt[dt]; else atomicAdd(&sh_hist[dt][bn], 1u);
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+  if (lane == 0) {{
+    #pragma unroll
+    for (int dt = 0; dt < T_PER_REQ; ++dt) {{
+      if (zero_cnt[dt] > 0u) atomicAdd(&sh_hist[dt][0], zero_cnt[dt]);
+    }}
+  }}
+  __syncthreads();
+
+  for (int dt = 0; dt < T_PER_REQ; ++dt) {{
+    if (nb_arr[dt] > 0) {{
+      unsigned int* gh_row = global_hist + (unsigned long long)(r * T_PER_REQ + dt) * NBINS;
+      for (int b = tid; b < NBINS; b += 256) {{
+        unsigned int v = sh_hist[dt][b];
+        if (v) atomicAdd(&gh_row[b], v);
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_QSA_IDX_PAR_TOPK_HIST_THR_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ thr_meta,
+    int* __restrict__ sel_meta,
+    const unsigned int* __restrict__ global_hist,
+    const int* __restrict__ pos_buf{tm_param}) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr int NBINS = {NBINS};
+  constexpr int BPT = NBINS >> 8;
+
+  int t = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane_id = tid & 31;
+
+  int* out_tm = thr_meta + (unsigned long long)t * 5;
+  int* out_sm = sel_meta + (unsigned long long)t * 2;
+  {pos_setup}
+
+  if (end_pos <= BUDGET) {{
+    if (tid == 0) {{
+      out_sm[0] = -1;
+      out_sm[1] = 0;
+      out_tm[4] = 0;
+    }}
+    return;
+  }}
+
+  int n_blocks = end_pos / CR;
+  int k_pick = (BLOCK_TOPK < n_blocks) ? BLOCK_TOPK : n_blocks;
+  const unsigned int* gh_row = global_hist + (unsigned long long)t * NBINS;
+
+  int hi = NBINS - 1 - tid * BPT;
+  int local_sum = 0;
+  int c_loc[BPT];
+  #pragma unroll
+  for (int k = 0; k < BPT; ++k) {{
+    int cv = (int)gh_row[hi - k];
+    c_loc[k] = cv;
+    local_sum += cv;
+  }}
+
+  int warp_inc = local_sum;
+  #pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {{
+    int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+    if (lane_id >= off) warp_inc += v;
+  }}
+  __shared__ int sh_warp_tot[8];
+  __shared__ int sh_warp_prev[8];
+  __shared__ int sh_target_warp;
+  __shared__ int sh_rem_warp;
+
+  if (lane_id == 31) sh_warp_tot[warp_id] = warp_inc;
+  __syncthreads();
+
+  if (tid == 0) {{
+    int rem = k_pick;
+    int tw = 7;
+    int prev_acc = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {{
+      sh_warp_prev[w] = prev_acc;
+      int wt = sh_warp_tot[w];
+      if (wt >= rem) {{
+        tw = w;
+        break;
+      }}
+      prev_acc += wt;
+      rem -= wt;
+    }}
+    sh_target_warp = tw;
+    sh_rem_warp = rem;
+  }}
+  __syncthreads();
+
+  if (warp_id == sh_target_warp) {{
+    int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+    if (lane_id == 0) prev_inc = 0;
+    int rw = sh_rem_warp;
+    if (prev_inc < rw && warp_inc >= rw) {{
+      int rem_l = rw - prev_inc;
+      int n_gt_before = sh_warp_prev[warp_id] + prev_inc;
+      #pragma unroll
+      for (int k = 0; k < BPT; ++k) {{
+        int bin = hi - k;
+        int c = c_loc[k];
+        if (c >= rem_l) {{
+          out_tm[0] = bin;
+          out_tm[1] = n_gt_before;
+          out_tm[2] = rem_l;
+          out_tm[3] = n_blocks;
+          out_tm[4] = k_pick;
+          out_sm[0] = k_pick;
+          out_sm[1] = n_blocks * CR;
+          break;
+        }}
+        n_gt_before += c;
+        rem_l -= c;
+      }}
+    }}
+  }}
+}}
+"""
+
+
+_QSA_IDX_PAR_TOPK_FILTER_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sel_blocks,
+    int* __restrict__ gt_cnt,
+    int* __restrict__ cand_cnt,
+    int* __restrict__ overflow,
+    unsigned int* __restrict__ cand_bits,
+    int* __restrict__ cand_blk,
+    const float* __restrict__ idx_scores,
+    const int* __restrict__ thr_meta) {{
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr int SHIFT = {SHIFT};
+  constexpr int CAP = {CAP};
+
+  int bt = blockIdx.y;
+  const int* tm = thr_meta + (unsigned long long)bt * 5;
+  int k_pick = tm[4];
+  if (k_pick <= 0) return;
+  unsigned int b_thr = static_cast<unsigned int>(tm[0]);
+  int n_blocks = tm[3];
+
+  int tid = threadIdx.x;
+  int lane = tid & 31;
+  unsigned int lane_mask = (1u << lane) - 1u;
+  const float* sc_row = idx_scores + (unsigned long long)bt * MAX_BLKS;
+  int* out_sb = sel_blocks + (unsigned long long)bt * BLOCK_TOPK;
+  unsigned int* out_cb = cand_bits + (unsigned long long)bt * CAP;
+  int* out_ck = cand_blk + (unsigned long long)bt * CAP;
+
+  auto emit_elem = [&](bool m_gt, bool m_cd, int blk, unsigned int bits) {{
+    unsigned int w_gt = __ballot_sync(0xffffffffu, m_gt);
+    if (w_gt) {{
+      int base_w = 0;
+      if (lane == 0) base_w = atomicAdd(&gt_cnt[bt], __popc(w_gt));
+      base_w = __shfl_sync(0xffffffffu, base_w, 0);
+      if (m_gt) {{
+        int dst = base_w + __popc(w_gt & lane_mask);
+        if (dst < k_pick) out_sb[dst] = blk;
+      }}
+    }}
+    unsigned int w_cd = __ballot_sync(0xffffffffu, m_cd);
+    if (w_cd) {{
+      int base_w = 0;
+      if (lane == 0) base_w = atomicAdd(&cand_cnt[bt], __popc(w_cd));
+      base_w = __shfl_sync(0xffffffffu, base_w, 0);
+      if (m_cd) {{
+        int dst = base_w + __popc(w_cd & lane_mask);
+        if (dst < CAP) {{
+          out_cb[dst] = bits;
+          out_ck[dst] = blk;
+        }} else {{
+          overflow[bt] = 1;
+        }}
+      }}
+    }}
+  }};
+
+  if constexpr ((MAX_BLKS & 3) == 0) {{
+    int n4 = n_blocks >> 2;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+    int stride4 = gridDim.x * 256;
+    for (int i4 = blockIdx.x * 256 + tid; i4 < n4; i4 += stride4) {{
+      float4 fv = sc4[i4];
+      unsigned int bits0 = (fv.x <= 0.0f) ? 0u : __float_as_uint(fv.x);
+      unsigned int bits1 = (fv.y <= 0.0f) ? 0u : __float_as_uint(fv.y);
+      unsigned int bits2 = (fv.z <= 0.0f) ? 0u : __float_as_uint(fv.z);
+      unsigned int bits3 = (fv.w <= 0.0f) ? 0u : __float_as_uint(fv.w);
+      unsigned int bn0 = bits0 >> SHIFT;
+      unsigned int bn1 = bits1 >> SHIFT;
+      unsigned int bn2 = bits2 >> SHIFT;
+      unsigned int bn3 = bits3 >> SHIFT;
+      bool any_hit = (bn0 >= b_thr) || (bn1 >= b_thr) || (bn2 >= b_thr) || (bn3 >= b_thr);
+      if (__any_sync(0xffffffffu, any_hit)) {{
+        int b0 = i4 * 4;
+        emit_elem(bn0 > b_thr, bn0 == b_thr, b0 + 0, bits0);
+        emit_elem(bn1 > b_thr, bn1 == b_thr, b0 + 1, bits1);
+        emit_elem(bn2 > b_thr, bn2 == b_thr, b0 + 2, bits2);
+        emit_elem(bn3 > b_thr, bn3 == b_thr, b0 + 3, bits3);
+      }}
+    }}
+    if (blockIdx.x == 0) {{
+      int rem_start = n4 << 2;
+      int blk = rem_start + tid;
+      bool in_r = (blk < n_blocks);
+      unsigned int bits = 0u;
+      unsigned int bn = 0u;
+      bool m_gt = false, m_cd = false;
+      if (in_r) {{
+        float v = sc_row[blk];
+        bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        bn = bits >> SHIFT;
+        m_gt = (bn > b_thr);
+        m_cd = (bn == b_thr);
+      }}
+      if (__any_sync(0xffffffffu, m_gt || m_cd)) emit_elem(m_gt, m_cd, blk, bits);
+    }}
+  }} else {{
+    int stride = gridDim.x * 256;
+    for (int base = blockIdx.x * 256; base < n_blocks; base += stride) {{
+      int blk = base + tid;
+      bool in_r = (blk < n_blocks);
+      unsigned int bits = 0u;
+      bool m_gt = false, m_cd = false;
+      if (in_r) {{
+        float v = sc_row[blk];
+        bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        unsigned int bn = bits >> SHIFT;
+        m_gt = (bn > b_thr);
+        m_cd = (bn == b_thr);
+      }}
+      if (__any_sync(0xffffffffu, m_gt || m_cd)) emit_elem(m_gt, m_cd, blk, bits);
+    }}
+  }}
+}}
+"""
+
+
+_QSA_IDX_PAR_TOPK_FINISH_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sel_blocks,
+    int* __restrict__ sel_meta,
+    const int* __restrict__ thr_meta,
+    const int* __restrict__ gt_cnt,
+    const int* __restrict__ cand_cnt,
+    const int* __restrict__ overflow,
+    const unsigned int* __restrict__ cand_bits,
+    const int* __restrict__ cand_blk,
+    const float* __restrict__ idx_scores) {{
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr int SHIFT = {SHIFT};
+  constexpr int CAP = {CAP};
+
+  int bt = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  unsigned int lane_mask = (1u << lane) - 1u;
+
+  const int* tm = thr_meta + (unsigned long long)bt * 5;
+  int k_pick = tm[4];
+  if (k_pick <= 0) return;
+  int b_thr = tm[0];
+  int n_gt = tm[1];
+  int need_in_bin = tm[2];
+  int n_blocks = tm[3];
+
+  int* out_sb = sel_blocks + (unsigned long long)bt * BLOCK_TOPK;
+  int n_cand = cand_cnt[bt];
+  int ovf = overflow[bt];
+
+  __shared__ unsigned int hist[2048];
+  __shared__ int sh_sel[512];
+  __shared__ int sh_eq[2048];
+  __shared__ unsigned int sh_prefix;
+  __shared__ int sh_rem;
+  __shared__ int sh_exact;
+  __shared__ int sh_warp_tot[8];
+  __shared__ int sh_target_warp;
+  __shared__ int sh_rem_warp;
+  __shared__ int sh_eq_cnt;
+  __shared__ int sh_n_gt_sort;
+
+  for (int i = tid; i < n_gt; i += 256) sh_sel[i] = out_sb[i];
+  if (tid == 0) {{
+    sh_prefix = static_cast<unsigned int>(b_thr) << SHIFT;
+    sh_rem = need_in_bin;
+    sh_exact = 0;
+    sh_eq_cnt = 0;
+    sh_n_gt_sort = k_pick;
+  }}
+  __syncthreads();
+
+  const int shifts[2] = {{10, 0}};
+  const int nbins_arr[2] = {{{P0_NBINS}, 1024}};
+  const unsigned int bmasks[2] = {{{P0_BMASK}u, 0x3FFu}};
+  const unsigned int pmasks[2] = {{{P0_PMASK}u, 0xFFFFFC00u}};
+
+  const unsigned int* cb_row = cand_bits + (unsigned long long)bt * CAP;
+  const int* ck_row = cand_blk + (unsigned long long)bt * CAP;
+  const float* sc_row = idx_scores + (unsigned long long)bt * MAX_BLKS;
+
+  if (ovf == 0 && n_cand <= CAP) {{
+    if (n_cand == need_in_bin) {{
+      for (int i = tid; i < n_cand; i += 256) sh_sel[n_gt + i] = ck_row[i];
+      __syncthreads();
+    }} else {{
+      for (int pass = 0; pass < 2; ++pass) {{
+        if (sh_exact) break;
+        unsigned int prefix = sh_prefix;
+        int shift = shifts[pass];
+        int nbins = nbins_arr[pass];
+        unsigned int bmask = bmasks[pass];
+        unsigned int pmask = pmasks[pass];
+        for (int b = tid; b < nbins; b += 256) hist[b] = 0u;
+        __syncthreads();
+
+        unsigned int zero_cnt = 0u;
+        for (int i = tid; i < n_cand; i += 256) {{
+          unsigned int bits = cb_row[i];
+          if ((bits & pmask) == prefix) {{
+            unsigned int bn = (bits >> shift) & bmask;
+            if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u);
+          }}
+        }}
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
+        if (lane == 0 && zero_cnt > 0u) atomicAdd(&hist[0], zero_cnt);
+        __syncthreads();
+
+        int bpt = nbins >> 8;
+        int hi = nbins - 1 - tid * bpt;
+        int local_sum = 0;
+        for (int k = 0; k < bpt; ++k) local_sum += (int)hist[hi - k];
+        int warp_inc = local_sum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {{
+          int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+          if (lane >= off) warp_inc += v;
+        }}
+        if (lane == 31) sh_warp_tot[warp] = warp_inc;
+        __syncthreads();
+
+        if (tid == 0) {{
+          int rem = sh_rem;
+          int tw = 7;
+          for (int w = 0; w < 8; ++w) {{
+            int wt = sh_warp_tot[w];
+            if (wt >= rem) {{
+              tw = w;
+              break;
+            }}
+            rem -= wt;
+          }}
+          sh_target_warp = tw;
+          sh_rem_warp = rem;
+        }}
+        __syncthreads();
+
+        if (warp == sh_target_warp) {{
+          int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+          if (lane == 0) prev_inc = 0;
+          int rw = sh_rem_warp;
+          if (prev_inc < rw && warp_inc >= rw) {{
+            int rem_l = rw - prev_inc;
+            for (int k = 0; k < bpt; ++k) {{
+              int bin = hi - k;
+              int c = (int)hist[bin];
+              if (c >= rem_l) {{
+                sh_prefix = prefix | ((unsigned int)bin << shift);
+                sh_rem = rem_l;
+                if (c == rem_l) sh_exact = 1;
+                break;
+              }}
+              rem_l -= c;
+            }}
+          }}
+        }}
+        __syncthreads();
+      }}
+
+      unsigned int thresh = sh_prefix;
+      int exact = sh_exact;
+      int gt_cnt_c = 0;
+      for (int base = 0; base < n_cand; base += 256) {{
+        int i = base + tid;
+        bool m = false;
+        if (i < n_cand) {{
+          unsigned int bits = cb_row[i];
+          m = exact ? (bits >= thresh) : (bits > thresh);
+        }}
+        unsigned int mask = __ballot_sync(0xffffffffu, m);
+        int lane_off = __popc(mask & lane_mask);
+        if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+        __syncthreads();
+        if (tid == 0) {{
+          unsigned int acc = 0u;
+          #pragma unroll
+          for (int w = 0; w < 8; ++w) {{
+            unsigned int c = hist[w];
+            hist[w] = acc;
+            acc += c;
+          }}
+          hist[8] = acc;
+        }}
+        __syncthreads();
+        if (m) {{
+          int dst = gt_cnt_c + (int)hist[warp] + lane_off;
+          if (dst < need_in_bin) sh_sel[n_gt + dst] = ck_row[i];
+        }}
+        gt_cnt_c += (int)hist[8];
+        __syncthreads();
+      }}
+
+      if (!exact && gt_cnt_c < need_in_bin) {{
+        if (tid == 0) sh_n_gt_sort = n_gt + gt_cnt_c;
+        int need_eq = need_in_bin - gt_cnt_c;
+        for (int base = 0; base < n_cand; base += 256) {{
+          int i = base + tid;
+          bool m = (i < n_cand) && (cb_row[i] == thresh);
+          unsigned int mask = __ballot_sync(0xffffffffu, m);
+          int lane_off = __popc(mask & lane_mask);
+          if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+          __syncthreads();
+          if (tid == 0) {{
+            unsigned int acc = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {{
+              unsigned int c = hist[w];
+              hist[w] = acc;
+              acc += c;
+            }}
+            hist[8] = acc;
+          }}
+          __syncthreads();
+          int cur_eq = sh_eq_cnt;
+          if (m) {{
+            int pos = cur_eq + (int)hist[warp] + lane_off;
+            if (pos < 2048) sh_eq[pos] = ck_row[i];
+          }}
+          __syncthreads();
+          if (tid == 0) sh_eq_cnt = cur_eq + (int)hist[8];
+          __syncthreads();
+        }}
+
+        int eq_tot = sh_eq_cnt;
+        if (eq_tot <= 2048) {{
+          int p2_eq = 1;
+          while (p2_eq < eq_tot) p2_eq <<= 1;
+          for (int i = eq_tot + tid; i < p2_eq; i += 256) sh_eq[i] = 0x7FFFFFFF;
+          __syncthreads();
+          if (p2_eq > 1) {{
+            for (int k_s = 2; k_s <= p2_eq; k_s <<= 1) {{
+              for (int j_s = k_s >> 1; j_s > 0; j_s >>= 1) {{
+                for (int idx = tid; idx < p2_eq; idx += 256) {{
+                  int ixj = idx ^ j_s;
+                  if (ixj > idx) {{
+                    int a = sh_eq[idx];
+                    int b = sh_eq[ixj];
+                    bool asc = ((idx & k_s) == 0);
+                    if ((asc && a > b) || (!asc && a < b)) {{
+                      sh_eq[idx] = b;
+                      sh_eq[ixj] = a;
+                    }}
+                  }}
+                }}
+                __syncthreads();
+              }}
+            }}
+          }}
+        }} else {{
+          int eq_cnt = 0;
+          for (int base = 0; base < n_blocks && eq_cnt < need_eq; base += 256) {{
+            int i = base + tid;
+            bool m = false;
+            if (i < n_blocks) {{
+              float v = sc_row[i];
+              unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+              m = (bits == thresh);
+            }}
+            unsigned int mask = __ballot_sync(0xffffffffu, m);
+            int lane_off = __popc(mask & lane_mask);
+            if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+            __syncthreads();
+            if (tid == 0) {{
+              unsigned int acc = 0u;
+              #pragma unroll
+              for (int w = 0; w < 8; ++w) {{
+                unsigned int c = hist[w];
+                hist[w] = acc;
+                acc += c;
+              }}
+              hist[8] = acc;
+            }}
+            __syncthreads();
+            if (m) {{
+              int rel = eq_cnt + (int)hist[warp] + lane_off;
+              if (rel < need_eq) sh_eq[rel] = i;
+            }}
+            eq_cnt += (int)hist[8];
+            __syncthreads();
+          }}
+        }}
+      }}
+    }}
+  }} else {{
+    for (int pass = 0; pass < 2; ++pass) {{
+      if (sh_exact) break;
+      unsigned int prefix = sh_prefix;
+      int shift = shifts[pass];
+      int nbins = nbins_arr[pass];
+      unsigned int bmask = bmasks[pass];
+      unsigned int pmask = pmasks[pass];
+      for (int b = tid; b < nbins; b += 256) hist[b] = 0u;
+      __syncthreads();
+
+      unsigned int zero_cnt = 0u;
+      if constexpr ((MAX_BLKS & 3) == 0) {{
+        int n4 = n_blocks >> 2;
+        const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
+        for (int i4 = tid; i4 < n4; i4 += 256) {{
+          float4 fv = sc4[i4];
+          unsigned int b0 = (fv.x <= 0.0f) ? 0u : __float_as_uint(fv.x);
+          unsigned int b1 = (fv.y <= 0.0f) ? 0u : __float_as_uint(fv.y);
+          unsigned int b2 = (fv.z <= 0.0f) ? 0u : __float_as_uint(fv.z);
+          unsigned int b3 = (fv.w <= 0.0f) ? 0u : __float_as_uint(fv.w);
+          if ((b0 & pmask) == prefix) {{ unsigned int bn = (b0 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+          if ((b1 & pmask) == prefix) {{ unsigned int bn = (b1 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+          if ((b2 & pmask) == prefix) {{ unsigned int bn = (b2 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+          if ((b3 & pmask) == prefix) {{ unsigned int bn = (b3 >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        }}
+        int rem_start = n4 << 2;
+        if (rem_start + tid < n_blocks) {{
+          float v = sc_row[rem_start + tid];
+          unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+          if ((bits & pmask) == prefix) {{ unsigned int bn = (bits >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        }}
+      }} else {{
+        for (int i = tid; i < n_blocks; i += 256) {{
+          float v = sc_row[i];
+          unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+          if ((bits & pmask) == prefix) {{ unsigned int bn = (bits >> shift) & bmask; if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u); }}
+        }}
+      }}
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
+      if (lane == 0 && zero_cnt > 0u) atomicAdd(&hist[0], zero_cnt);
+      __syncthreads();
+
+      int bpt = nbins >> 8;
+      int hi = nbins - 1 - tid * bpt;
+      int local_sum = 0;
+      for (int k = 0; k < bpt; ++k) local_sum += (int)hist[hi - k];
+      int warp_inc = local_sum;
+      #pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {{
+        int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+        if (lane >= off) warp_inc += v;
+      }}
+      if (lane == 31) sh_warp_tot[warp] = warp_inc;
+      __syncthreads();
+
+      if (tid == 0) {{
+        int rem = sh_rem;
+        int tw = 7;
+        for (int w = 0; w < 8; ++w) {{
+          int wt = sh_warp_tot[w];
+          if (wt >= rem) {{
+            tw = w;
+            break;
+          }}
+          rem -= wt;
+        }}
+        sh_target_warp = tw;
+        sh_rem_warp = rem;
+      }}
+      __syncthreads();
+
+      if (warp == sh_target_warp) {{
+        int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+        if (lane == 0) prev_inc = 0;
+        int rw = sh_rem_warp;
+        if (prev_inc < rw && warp_inc >= rw) {{
+          int rem_l = rw - prev_inc;
+          for (int k = 0; k < bpt; ++k) {{
+            int bin = hi - k;
+            int c = (int)hist[bin];
+            if (c >= rem_l) {{
+              sh_prefix = prefix | ((unsigned int)bin << shift);
+              sh_rem = rem_l;
+              if (c == rem_l) sh_exact = 1;
+              break;
+            }}
+            rem_l -= c;
+          }}
+        }}
+      }}
+      __syncthreads();
+    }}
+
+    unsigned int thresh = sh_prefix;
+    unsigned int bin_lo = static_cast<unsigned int>(b_thr) << SHIFT;
+    int exact = sh_exact;
+    int gt_cnt_c = 0;
+    for (int base = 0; base < n_blocks; base += 256) {{
+      int i = base + tid;
+      bool m = false;
+      if (i < n_blocks) {{
+        float v = sc_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if ((bits >> SHIFT) == static_cast<unsigned int>(b_thr)) {{
+          m = exact ? (bits >= thresh) : (bits > thresh);
+        }}
+      }}
+      unsigned int mask = __ballot_sync(0xffffffffu, m);
+      int lane_off = __popc(mask & lane_mask);
+      if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+      __syncthreads();
+      if (tid == 0) {{
+        unsigned int acc = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {{
+          unsigned int c = hist[w];
+          hist[w] = acc;
+          acc += c;
+        }}
+        hist[8] = acc;
+      }}
+      __syncthreads();
+      if (m) {{
+        int dst = gt_cnt_c + (int)hist[warp] + lane_off;
+        if (dst < need_in_bin) sh_sel[n_gt + dst] = i;
+      }}
+      gt_cnt_c += (int)hist[8];
+      __syncthreads();
+    }}
+
+    if (!exact && gt_cnt_c < need_in_bin) {{
+      if (tid == 0) sh_n_gt_sort = n_gt + gt_cnt_c;
+      int need_eq = need_in_bin - gt_cnt_c;
+      int eq_cnt = 0;
+      for (int base = 0; base < n_blocks && eq_cnt < need_eq; base += 256) {{
+        int i = base + tid;
+        bool m = false;
+        if (i < n_blocks) {{
+          float v = sc_row[i];
+          unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+          m = (bits == thresh && bits >= bin_lo);
+        }}
+        unsigned int mask = __ballot_sync(0xffffffffu, m);
+        int lane_off = __popc(mask & lane_mask);
+        if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+        __syncthreads();
+        if (tid == 0) {{
+          unsigned int acc = 0u;
+          #pragma unroll
+          for (int w = 0; w < 8; ++w) {{
+            unsigned int c = hist[w];
+            hist[w] = acc;
+            acc += c;
+          }}
+          hist[8] = acc;
+        }}
+        __syncthreads();
+        if (m) {{
+          int rel = eq_cnt + (int)hist[warp] + lane_off;
+          if (rel < need_eq) sh_eq[rel] = i;
+        }}
+        eq_cnt += (int)hist[8];
+        __syncthreads();
+      }}
+    }}
+  }}
+
+  __syncthreads();
+  int n_sort = sh_n_gt_sort;
+  int p2_sel = 1;
+  while (p2_sel < n_sort) p2_sel <<= 1;
+  for (int i = n_sort + tid; i < p2_sel; i += 256) sh_sel[i] = 0x7FFFFFFF;
+  __syncthreads();
+  if (p2_sel > 1) {{
+    for (int k_s = 2; k_s <= p2_sel; k_s <<= 1) {{
+      for (int j_s = k_s >> 1; j_s > 0; j_s >>= 1) {{
+        for (int idx = tid; idx < p2_sel; idx += 256) {{
+          int ixj = idx ^ j_s;
+          if (ixj > idx) {{
+            int a = sh_sel[idx];
+            int b = sh_sel[ixj];
+            bool asc = ((idx & k_s) == 0);
+            if ((asc && a > b) || (!asc && a < b)) {{
+              sh_sel[idx] = b;
+              sh_sel[ixj] = a;
+            }}
+          }}
+        }}
+        __syncthreads();
+      }}
+    }}
+  }}
+  for (int i = tid; i < n_sort; i += 256) out_sb[i] = sh_sel[i];
+  for (int i = tid; i < k_pick - n_sort; i += 256) out_sb[n_sort + i] = sh_eq[i];
+}}
+"""
+
+
+_QSA_IQ_F32_TO_F16_TMPL = """
+#include <cuda_fp16.h>
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    __half* __restrict__ iq_f16,
+    int* __restrict__ cand_cnt,
+    int* __restrict__ fb_cnt,
+    const float* __restrict__ iq,
+    const int* __restrict__ pos_buf) {{
+  constexpr int T_BUF = {T_BUF};
+  constexpr int T_PAD = {T_PAD};
+  constexpr int TOT4 = 4 * T_PAD * 32;  // 4 heads * T_PAD * (128 / 4)
+
+  int n_tok = pos_buf[1];
+  int tid = threadIdx.x + blockIdx.x * blockDim.x;
+  int stride = blockDim.x * gridDim.x;
+
+  for (int idx = tid; idx < TOT4; idx += stride) {{
+    int k4 = idx & 31;
+    int rem = idx >> 5;
+    int t = rem % T_PAD;
+    int ih = rem / T_PAD;
+    unsigned long long dst_off = ((unsigned long long)ih * T_PAD + t) * 128ULL + k4 * 4ULL;
+    if (t < n_tok) {{
+      float4 qv = *reinterpret_cast<const float4*>(iq + ((unsigned long long)t * 4ULL + ih) * 128ULL + k4 * 4ULL);
+      __half2* dst = reinterpret_cast<__half2*>(iq_f16 + dst_off);
+      dst[0] = __floats2half2_rn(qv.x, qv.y);
+      dst[1] = __floats2half2_rn(qv.z, qv.w);
+    }} else {{
+      *reinterpret_cast<uint2*>(iq_f16 + dst_off) = make_uint2(0u, 0u);
+    }}
+  }}
+  for (int i = tid; i < T_BUF; i += stride) cand_cnt[i] = 0;
+  if (tid == 0) fb_cnt[0] = 0;
+}}
+"""
+
+
+_QSA_IDX_PILOT_TC_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    unsigned short* __restrict__ pilot_hi16,
+    const __half* __restrict__ iq_f16,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_PAD = {T_PAD};
+  constexpr int N_PILOT = {N_PILOT};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int pos0 = pos_buf[0];
+  int n_tok = pos_buf[1];
+  int max_end = pos0 + n_tok;
+  if (max_end <= BUDGET) return;
+  int max_n_blocks = max_end / CR;
+  if (max_n_blocks <= 4096) return;
+
+  int t_base = blockIdx.x * 128;
+  if (t_base >= n_tok) return;
+
+  int stride_s = (max_n_blocks + N_PILOT - 1) / N_PILOT;
+  int n_samp = (max_n_blocks + stride_s - 1) / stride_s;
+  int n_blk_tiles = (n_samp + 63) / 64;
+  if (blockIdx.y >= n_blk_tiles) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;   // 0..3 (32 toks/warp = 2 x 16)
+  int wn = warp & 1;    // 0..1 (32 blks/warp = 4 x 8)
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int b_st = {b_st_expr};
+
+  __shared__ __align__(16) __half sh_k[64][128];     // 16 KiB
+  __shared__ __align__(16) __half sh_q[2][128][64];  // 32 KiB
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * 128ULL;
+
+  for (int blk_tile = blockIdx.y; blk_tile < n_blk_tiles; blk_tile += gridDim.y) {{
+    int samp_base = blk_tile * 64;
+    // Stage K[64][128] and Q(step=0: ih=0, k=0..63)
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {{
+      int q = tid + s * 256;
+      int br = q >> 4;
+      int c8 = q & 15;
+      int samp_i = samp_base + br;
+      bool valid_k = (samp_i < n_samp);
+      int blk = 0;
+      if (valid_k) {{
+        blk = samp_i * stride_s + static_cast<int>((static_cast<unsigned int>(samp_i) * 2654435761u) % static_cast<unsigned int>(stride_s));
+        if (blk >= max_n_blocks) blk = samp_i * stride_s;
+      }}
+      int swz_k = c8 ^ (br & 7);
+      cp_async_cg_16(&sh_k[br][swz_k * 8], k_slot + (unsigned long long)blk * 128ULL + c8 * 8, valid_k);
+
+      int tr = q >> 3;
+      int qc8 = q & 7;
+      int swz_q = qc8 ^ (tr & 7);
+      cp_async_cg_16(&sh_q[0][tr][swz_q * 8], iq_f16 + (unsigned long long)(t_base + tr) * 128ULL + qc8 * 8, true);
+    }}
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float total[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+        total[mi][ni][0] = total[mi][ni][1] = total[mi][ni][2] = total[mi][ni][3] = 0.0f;
+
+    float dot[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+        dot[mi][ni][0] = dot[mi][ni][1] = dot[mi][ni][2] = dot[mi][ni][3] = 0.0f;
+
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {{
+      int buf = step & 1;
+      int k_stage = buf;
+      if (step + 1 < 8) {{
+        int nstep = step + 1;
+        int nih = nstep >> 1;
+        int nk = nstep & 1;
+        int nbuf = nstep & 1;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {{
+          int q = tid + s * 256;
+          int tr = q >> 3;
+          int qc8 = q & 7;
+          int swz_q = qc8 ^ (tr & 7);
+          cp_async_cg_16(
+            &sh_q[nbuf][tr][swz_q * 8],
+            iq_f16 + ((unsigned long long)nih * T_PAD + (t_base + tr)) * 128ULL + nk * 64ULL + qc8 * 8,
+            true
+          );
+        }}
+        cp_async_commit();
+      }}
+
+      #pragma unroll
+      for (int k16 = 0; k16 < 4; ++k16) {{
+        unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+        int mq0 = wm * 32 + (lane & 15);
+        int mq1 = mq0 + 16;
+        int qc8_phys = (k16 * 2 + (lane >> 4)) ^ (lane & 7);
+        mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &sh_q[buf][mq0][qc8_phys * 8]);
+        mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &sh_q[buf][mq1][qc8_phys * 8]);
+
+        int kc8_phys = (k_stage * 8 + k16 * 2 + (lane >> 4)) ^ (lane & 7);
+        #pragma unroll
+        for (int ni2 = 0; ni2 < 2; ++ni2) {{
+          unsigned int b0a, b0b, b1a, b1b;
+          int mk = wn * 32 + ni2 * 16 + (lane & 15);
+          mxfp8_ldmatrix_x4(b0a, b0b, b1a, b1b, &sh_k[mk][kc8_phys * 8]);
+          tc_mma_m16n8k16_f16(dot[0][ni2 * 2 + 0], a0_0, a1_0, a2_0, a3_0, b0a, b1a);
+          tc_mma_m16n8k16_f16(dot[0][ni2 * 2 + 1], a0_0, a1_0, a2_0, a3_0, b0b, b1b);
+          tc_mma_m16n8k16_f16(dot[1][ni2 * 2 + 0], a0_1, a1_1, a2_1, a3_1, b0a, b1a);
+          tc_mma_m16n8k16_f16(dot[1][ni2 * 2 + 1], a0_1, a1_1, a2_1, a3_1, b0b, b1b);
+        }}
+      }}
+
+      if (k_stage == 1) {{
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {{
+          #pragma unroll
+          for (int ni = 0; ni < 4; ++ni) {{
+            total[mi][ni][0] += fmaxf(0.0f, dot[mi][ni][0]) * INV_SQRT;
+            total[mi][ni][1] += fmaxf(0.0f, dot[mi][ni][1]) * INV_SQRT;
+            total[mi][ni][2] += fmaxf(0.0f, dot[mi][ni][2]) * INV_SQRT;
+            total[mi][ni][3] += fmaxf(0.0f, dot[mi][ni][3]) * INV_SQRT;
+            dot[mi][ni][0] = dot[mi][ni][1] = dot[mi][ni][2] = dot[mi][ni][3] = 0.0f;
+          }}
+        }}
+      }}
+      if (step + 1 < 8) {{
+        cp_async_wait<0>();
+        __syncthreads();
+      }}
+    }}
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {{
+      int t0 = t_base + wm * 32 + mi * 16 + gq;
+      int t1 = t0 + 8;
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {{
+        int s0 = samp_base + wn * 32 + ni * 8 + 2 * lt;
+        int s1 = s0 + 1;
+        if (t0 < n_tok) {{
+          if (s0 < n_samp) {{
+            float v = total[mi][ni][0];
+            pilot_hi16[(unsigned long long)t0 * N_PILOT + s0] = (v <= 0.0f) ? 0 : static_cast<unsigned short>(__float_as_uint(v) >> 16);
+          }}
+          if (s1 < n_samp) {{
+            float v = total[mi][ni][1];
+            pilot_hi16[(unsigned long long)t0 * N_PILOT + s1] = (v <= 0.0f) ? 0 : static_cast<unsigned short>(__float_as_uint(v) >> 16);
+          }}
+        }}
+        if (t1 < n_tok) {{
+          if (s0 < n_samp) {{
+            float v = total[mi][ni][2];
+            pilot_hi16[(unsigned long long)t1 * N_PILOT + s0] = (v <= 0.0f) ? 0 : static_cast<unsigned short>(__float_as_uint(v) >> 16);
+          }}
+          if (s1 < n_samp) {{
+            float v = total[mi][ni][3];
+            pilot_hi16[(unsigned long long)t1 * N_PILOT + s1] = (v <= 0.0f) ? 0 : static_cast<unsigned short>(__float_as_uint(v) >> 16);
+          }}
+        }}
+      }}
+    }}
+    __syncthreads();
+  }}
+}}
+"""
+
+
+_QSA_IDX_PILOT_THRESH_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    unsigned int* __restrict__ tau_bits,
+    const unsigned short* __restrict__ pilot_hi16,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int N_PILOT = {N_PILOT};
+
+  int t = blockIdx.y;
+  int tid = threadIdx.x;
+  int pos0 = pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (t >= n_tok) return;
+
+  int max_n_blocks = (pos0 + n_tok) / CR;
+  int end_pos = pos0 + t + 1;
+  int nb_t = end_pos / CR;
+  if (end_pos <= BUDGET || max_n_blocks <= 4096 || nb_t <= 4096) {{
+    if (tid == 0) tau_bits[t] = 0u;
+    return;
+  }}
+
+  int stride_s = (max_n_blocks + N_PILOT - 1) / N_PILOT;
+  int n_samp = (max_n_blocks + stride_s - 1) / stride_s;
+  int k_p = (1408 + stride_s - 1) / stride_s;
+  if (k_p < 48) k_p = 48;
+
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  const unsigned short* p_row = pilot_hi16 + (unsigned long long)t * N_PILOT;
+
+  __shared__ unsigned int sh_hist[256];
+  __shared__ unsigned int sh_prefix;
+  __shared__ int sh_rem;
+  __shared__ int sh_exact;
+  __shared__ int sh_warp_tot[8];
+  __shared__ int sh_target_warp;
+  __shared__ int sh_rem_warp;
+
+  if (tid == 0) {{
+    sh_prefix = 0u;
+    sh_rem = k_p;
+    sh_exact = 0;
+  }}
+  __syncthreads();
+
+  const int shifts[2] = {{8, 0}};
+  const unsigned int pmasks[2] = {{0u, 0xFF00u}};
+  for (int pass = 0; pass < 2; ++pass) {{
+    if (sh_exact) break;
+    unsigned int prefix = sh_prefix;
+    int shift = shifts[pass];
+    unsigned int pmask = pmasks[pass];
+    sh_hist[tid] = 0u;
+    __syncthreads();
+
+    unsigned int zc = 0u;
+    for (int i = tid; i < n_samp; i += 256) {{
+      int blk = i * stride_s + static_cast<int>((static_cast<unsigned int>(i) * 2654435761u) % static_cast<unsigned int>(stride_s));
+      if (blk >= max_n_blocks) blk = i * stride_s;
+      if (blk < nb_t) {{
+        unsigned int h = static_cast<unsigned int>(p_row[i]);
+        if ((h & pmask) == prefix) {{
+          unsigned int bn = (h >> shift) & 0xFFu;
+          if (bn == 0u) ++zc; else atomicAdd(&sh_hist[bn], 1u);
+        }}
+      }}
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) zc += __shfl_down_sync(0xffffffffu, zc, off);
+    if (lane == 0 && zc > 0u) atomicAdd(&sh_hist[0], zc);
+    __syncthreads();
+
+    int bin = 255 - tid;
+    int c_bin = static_cast<int>(sh_hist[bin]);
+    int warp_inc = c_bin;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {{
+      int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+      if (lane >= off) warp_inc += v;
+    }}
+    if (lane == 31) sh_warp_tot[warp] = warp_inc;
+    __syncthreads();
+
+    if (tid == 0) {{
+      int rem = sh_rem;
+      int tw = 7;
+      for (int w = 0; w < 8; ++w) {{
+        int wt = sh_warp_tot[w];
+        if (wt >= rem) {{
+          tw = w;
+          break;
+        }}
+        rem -= wt;
+      }}
+      sh_target_warp = tw;
+      sh_rem_warp = rem;
+    }}
+    __syncthreads();
+
+    if (warp == sh_target_warp) {{
+      int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+      if (lane == 0) prev_inc = 0;
+      int rw = sh_rem_warp;
+      if (prev_inc < rw && warp_inc >= rw) {{
+        int rem_l = rw - prev_inc;
+        sh_prefix = prefix | (static_cast<unsigned int>(bin) << shift);
+        sh_rem = rem_l;
+        if (c_bin == rem_l) sh_exact = 1;
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  if (tid == 0) {{
+    tau_bits[t] = sh_prefix << 16;
+  }}
+}}
+"""
+
+
+_QSA_IDX_SCORE_TC_FILTER_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ cand_blk,
+    float* __restrict__ cand_score,
+    int* __restrict__ cand_cnt,
+    const __half* __restrict__ iq_f16,
+    const __half* __restrict__ idx_k_blk_cache,
+    const unsigned int* __restrict__ tau_bits,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int T_PAD = {T_PAD};
+  constexpr int CAP = {CAP};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int pos0 = pos_buf[0];
+  int n_tok = pos_buf[1];
+  int max_end = pos0 + n_tok;
+  if (max_end <= BUDGET) return;
+
+  int t_base = blockIdx.x * 128;
+  if (t_base >= n_tok) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp >> 1;
+  int wn = warp & 1;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  int b_st = {b_st_expr};
+
+  __shared__ __align__(16) __half sh_k[64][128];     // 16 KiB
+  __shared__ __align__(16) __half sh_q[2][128][64];  // 32 KiB
+  __shared__ unsigned int sh_tau[128];               // 0.5 KiB
+  __shared__ int sh_nb[128];                         // 0.5 KiB
+  __shared__ int sh_max_nb_cta;
+
+  if (tid == 0) sh_max_nb_cta = 0;
+  __syncthreads();
+
+  if (tid < 128) {{
+    int tg = t_base + tid;
+    int ep = (tg < n_tok) ? (pos0 + tg + 1) : 0;
+    int nb = (ep > BUDGET) ? (ep / CR) : 0;
+    sh_nb[tid] = nb;
+    sh_tau[tid] = (nb > 0) ? tau_bits[tg] : 0xFFFFFFFFu;
+    if (nb > 0) atomicMax(&sh_max_nb_cta, nb);
+  }}
+  __syncthreads();
+
+  int max_nb_cta = sh_max_nb_cta;
+  if (max_nb_cta <= 0) return;
+  int n_blk_tiles = (max_nb_cta + 63) / 64;
+  if (blockIdx.y >= n_blk_tiles) return;
+
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * 128ULL;
+  unsigned int lt_mask = ((1u << lt) - 1u) << (gq * 4);
+  unsigned int row_mask = 0xFu << (gq * 4);
+
+  for (int blk_tile = blockIdx.y; blk_tile < n_blk_tiles; blk_tile += gridDim.y) {{
+    int blk_base = blk_tile * 64;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {{
+      int q = tid + s * 256;
+      int br = q >> 4;
+      int c8 = q & 15;
+      int blk = blk_base + br;
+      bool valid_k = (blk < max_nb_cta);
+      int blk_safe = valid_k ? blk : 0;
+      int swz_k = c8 ^ (br & 7);
+      cp_async_cg_16(&sh_k[br][swz_k * 8], k_slot + (unsigned long long)blk_safe * 128ULL + c8 * 8, valid_k);
+
+      int tr = q >> 3;
+      int qc8 = q & 7;
+      int swz_q = qc8 ^ (tr & 7);
+      cp_async_cg_16(&sh_q[0][tr][swz_q * 8], iq_f16 + (unsigned long long)(t_base + tr) * 128ULL + qc8 * 8, true);
+    }}
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float total[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+        total[mi][ni][0] = total[mi][ni][1] = total[mi][ni][2] = total[mi][ni][3] = 0.0f;
+
+    float dot[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni)
+        dot[mi][ni][0] = dot[mi][ni][1] = dot[mi][ni][2] = dot[mi][ni][3] = 0.0f;
+
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {{
+      int buf = step & 1;
+      int k_stage = buf;
+      if (step + 1 < 8) {{
+        int nstep = step + 1;
+        int nih = nstep >> 1;
+        int nk = nstep & 1;
+        int nbuf = nstep & 1;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {{
+          int q = tid + s * 256;
+          int tr = q >> 3;
+          int qc8 = q & 7;
+          int swz_q = qc8 ^ (tr & 7);
+          cp_async_cg_16(
+            &sh_q[nbuf][tr][swz_q * 8],
+            iq_f16 + ((unsigned long long)nih * T_PAD + (t_base + tr)) * 128ULL + nk * 64ULL + qc8 * 8,
+            true
+          );
+        }}
+        cp_async_commit();
+      }}
+
+      #pragma unroll
+      for (int k16 = 0; k16 < 4; ++k16) {{
+        unsigned int a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+        int mq0 = wm * 32 + (lane & 15);
+        int mq1 = mq0 + 16;
+        int qc8_phys = (k16 * 2 + (lane >> 4)) ^ (lane & 7);
+        mxfp8_ldmatrix_x4(a0_0, a1_0, a2_0, a3_0, &sh_q[buf][mq0][qc8_phys * 8]);
+        mxfp8_ldmatrix_x4(a0_1, a1_1, a2_1, a3_1, &sh_q[buf][mq1][qc8_phys * 8]);
+
+        int kc8_phys = (k_stage * 8 + k16 * 2 + (lane >> 4)) ^ (lane & 7);
+        #pragma unroll
+        for (int ni2 = 0; ni2 < 2; ++ni2) {{
+          unsigned int b0a, b0b, b1a, b1b;
+          int mk = wn * 32 + ni2 * 16 + (lane & 15);
+          mxfp8_ldmatrix_x4(b0a, b0b, b1a, b1b, &sh_k[mk][kc8_phys * 8]);
+          tc_mma_m16n8k16_f16(dot[0][ni2 * 2 + 0], a0_0, a1_0, a2_0, a3_0, b0a, b1a);
+          tc_mma_m16n8k16_f16(dot[0][ni2 * 2 + 1], a0_0, a1_0, a2_0, a3_0, b0b, b1b);
+          tc_mma_m16n8k16_f16(dot[1][ni2 * 2 + 0], a0_1, a1_1, a2_1, a3_1, b0a, b1a);
+          tc_mma_m16n8k16_f16(dot[1][ni2 * 2 + 1], a0_1, a1_1, a2_1, a3_1, b0b, b1b);
+        }}
+      }}
+
+      if (k_stage == 1) {{
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {{
+          #pragma unroll
+          for (int ni = 0; ni < 4; ++ni) {{
+            total[mi][ni][0] += fmaxf(0.0f, dot[mi][ni][0]) * INV_SQRT;
+            total[mi][ni][1] += fmaxf(0.0f, dot[mi][ni][1]) * INV_SQRT;
+            total[mi][ni][2] += fmaxf(0.0f, dot[mi][ni][2]) * INV_SQRT;
+            total[mi][ni][3] += fmaxf(0.0f, dot[mi][ni][3]) * INV_SQRT;
+            dot[mi][ni][0] = dot[mi][ni][1] = dot[mi][ni][2] = dot[mi][ni][3] = 0.0f;
+          }}
+        }}
+      }}
+      if (step + 1 < 8) {{
+        cp_async_wait<0>();
+        __syncthreads();
+      }}
+    }}
+
+    auto emit_pair = [&](int r_loc, int b0, float v0, float v1) {{
+      int nb_r = sh_nb[r_loc];
+      unsigned int tau_r = sh_tau[r_loc];
+      int tg = t_base + r_loc;
+      unsigned int bits0 = (v0 <= 0.0f) ? 0u : __float_as_uint(v0);
+      unsigned int bits1 = (v1 <= 0.0f) ? 0u : __float_as_uint(v1);
+      bool p0 = (b0 < nb_r) && ((tau_r > 0u) ? (bits0 >= tau_r) : (bits0 > 0u));
+      bool p1 = ((b0 + 1) < nb_r) && ((tau_r > 0u) ? (bits1 >= tau_r) : (bits1 > 0u));
+      unsigned int m0 = __ballot_sync(0xffffffffu, p0);
+      unsigned int m1 = __ballot_sync(0xffffffffu, p1);
+      if ((m0 | m1) == 0u) return;
+      unsigned int rm0 = m0 & row_mask;
+      unsigned int rm1 = m1 & row_mask;
+      int cnt_row = __popc(rm0) + __popc(rm1);
+      int base_idx = 0;
+      if (lt == 0 && cnt_row > 0) base_idx = atomicAdd(&cand_cnt[tg], cnt_row);
+      base_idx = __shfl_sync(0xffffffffu, base_idx, gq * 4);
+      int off0 = __popc(rm0 & lt_mask);
+      int off1 = __popc(rm0) + __popc(rm1 & lt_mask);
+      if (p0) {{
+        int dst = base_idx + off0;
+        if (dst < CAP) {{
+          cand_blk[(unsigned long long)tg * CAP + dst] = b0;
+          cand_score[(unsigned long long)tg * CAP + dst] = v0;
+        }}
+      }}
+      if (p1) {{
+        int dst = base_idx + off1;
+        if (dst < CAP) {{
+          cand_blk[(unsigned long long)tg * CAP + dst] = b0 + 1;
+          cand_score[(unsigned long long)tg * CAP + dst] = v1;
+        }}
+      }}
+    }};
+
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {{
+      int r0 = wm * 32 + mi * 16 + gq;
+      int r1 = r0 + 8;
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {{
+        int b0 = blk_base + wn * 32 + ni * 8 + 2 * lt;
+        emit_pair(r0, b0, total[mi][ni][0], total[mi][ni][1]);
+        emit_pair(r1, b0, total[mi][ni][2], total[mi][ni][3]);
+      }}
+    }}
+    __syncthreads();
+  }}
+}}
+"""
+
+
+_QSA_IDX_CAND_TOPK_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sel_blocks,
+    int* __restrict__ sel_meta,
+    int* __restrict__ fb_list,
+    int* __restrict__ fb_cnt,
+    const int* __restrict__ cand_blk,
+    const float* __restrict__ cand_score,
+    const int* __restrict__ cand_cnt,
+    const unsigned int* __restrict__ tau_bits,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr int CAP = {CAP};
+
+  int t = blockIdx.y;
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  unsigned int lane_mask = (1u << lane) - 1u;
+
+  int pos0 = pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (t >= n_tok) return;
+
+  int* out_sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+  int* out_sm = sel_meta + (unsigned long long)t * 2;
+  int end_pos = pos0 + t + 1;
+  if (end_pos <= BUDGET) {{
+    if (tid == 0) {{
+      out_sm[0] = -1;
+      out_sm[1] = 0;
+    }}
+    return;
+  }}
+
+  int n_blocks = end_pos / CR;
+  int k_pick = (BLOCK_TOPK < n_blocks) ? BLOCK_TOPK : n_blocks;
+  if (n_blocks <= BLOCK_TOPK) {{
+    for (int i = tid; i < n_blocks; i += 256) out_sb[i] = i;
+    if (tid == 0) {{
+      out_sm[0] = n_blocks;
+      out_sm[1] = n_blocks * CR;
+    }}
+    return;
+  }}
+  int cnt = cand_cnt[t];
+  unsigned int tau = tau_bits[t];
+
+  if ((tau > 0u && (cnt < k_pick || cnt > CAP)) || (tau == 0u && cnt > CAP)) {{
+    if (tid == 0) {{
+      int idx = atomicAdd(&fb_cnt[0], 1);
+      fb_list[idx] = t;
+    }}
+    return;
+  }}
+
+  const int* ck_row = cand_blk + (unsigned long long)t * CAP;
+  const float* cs_row = cand_score + (unsigned long long)t * CAP;
+
+  __shared__ unsigned int hist[2048];
+  __shared__ int sh_sel[512];
+  __shared__ int sh_eq[2048];
+  __shared__ unsigned int sh_bmp[16];
+  __shared__ unsigned int sh_prefix;
+  __shared__ int sh_rem;
+  __shared__ int sh_exact;
+  __shared__ int sh_warp_tot[8];
+  __shared__ int sh_target_warp;
+  __shared__ int sh_rem_warp;
+  __shared__ int sh_eq_cnt;
+  __shared__ int sh_fail_eq;
+  __shared__ int sh_n_gt_sort;
+
+  if (tid < 16) sh_bmp[tid] = 0u;
+  if (tid == 0) {{
+    sh_prefix = 0u;
+    sh_rem = k_pick;
+    sh_exact = 0;
+    sh_eq_cnt = 0;
+    sh_fail_eq = 0;
+    sh_n_gt_sort = k_pick;
+  }}
+  __syncthreads();
+
+  if (tau == 0u && cnt < k_pick) {{
+    for (int i = tid; i < cnt; i += 256) {{
+      int b = ck_row[i];
+      sh_sel[i] = b;
+      if (b >= 0 && b < k_pick) atomicOr(&sh_bmp[b >> 5], 1u << (b & 31));
+    }}
+    __syncthreads();
+    if (tid == 0) {{
+      sh_n_gt_sort = cnt;
+      int wp = 0;
+      int need_z = k_pick - cnt;
+      for (int b = 0; b < k_pick && wp < need_z; ++b) {{
+        if ((sh_bmp[b >> 5] & (1u << (b & 31))) == 0u) sh_eq[wp++] = b;
+      }}
+    }}
+    __syncthreads();
+  }} else {{
+    const int shifts[3] = {{20, 10, 0}};
+    const int nbins_arr[3] = {{2048, 1024, 1024}};
+    const unsigned int bmasks[3] = {{0x7FFu, 0x3FFu, 0x3FFu}};
+    const unsigned int pmasks[3] = {{0u, 0xFFF00000u, 0xFFFFFC00u}};
+
+    for (int pass = 0; pass < 3; ++pass) {{
+      if (sh_exact) break;
+      unsigned int prefix = sh_prefix;
+      int shift = shifts[pass];
+      int nbins = nbins_arr[pass];
+      unsigned int bmask = bmasks[pass];
+      unsigned int pmask = pmasks[pass];
+      for (int b = tid; b < nbins; b += 256) hist[b] = 0u;
+      __syncthreads();
+
+      unsigned int zero_cnt = 0u;
+      for (int i = tid; i < cnt; i += 256) {{
+        float v = cs_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if ((bits & pmask) == prefix) {{
+          unsigned int bn = (bits >> shift) & bmask;
+          if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u);
+        }}
+      }}
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
+      if (lane == 0 && zero_cnt > 0u) atomicAdd(&hist[0], zero_cnt);
+      __syncthreads();
+
+      int bpt = nbins >> 8;
+      int hi = nbins - 1 - tid * bpt;
+      int local_sum = 0;
+      for (int k = 0; k < bpt; ++k) local_sum += (int)hist[hi - k];
+      int warp_inc = local_sum;
+      #pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {{
+        int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+        if (lane >= off) warp_inc += v;
+      }}
+      if (lane == 31) sh_warp_tot[warp] = warp_inc;
+      __syncthreads();
+
+      if (tid == 0) {{
+        int rem = sh_rem;
+        int tw = 7;
+        for (int w = 0; w < 8; ++w) {{
+          int wt = sh_warp_tot[w];
+          if (wt >= rem) {{
+            tw = w;
+            break;
+          }}
+          rem -= wt;
+        }}
+        sh_target_warp = tw;
+        sh_rem_warp = rem;
+      }}
+      __syncthreads();
+
+      if (warp == sh_target_warp) {{
+        int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+        if (lane == 0) prev_inc = 0;
+        int rw = sh_rem_warp;
+        if (prev_inc < rw && warp_inc >= rw) {{
+          int rem_l = rw - prev_inc;
+          for (int k = 0; k < bpt; ++k) {{
+            int bin = hi - k;
+            int c = (int)hist[bin];
+            if (c >= rem_l) {{
+              sh_prefix = prefix | ((unsigned int)bin << shift);
+              sh_rem = rem_l;
+              if (c == rem_l) sh_exact = 1;
+              break;
+            }}
+            rem_l -= c;
+          }}
+        }}
+      }}
+      __syncthreads();
+    }}
+
+    unsigned int thresh = sh_prefix;
+    int exact = sh_exact;
+    int gt_cnt = 0;
+    for (int base = 0; base < cnt; base += 256) {{
+      int i = base + tid;
+      bool m = false;
+      if (i < cnt) {{
+        float v = cs_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        m = exact ? (bits >= thresh) : (bits > thresh);
+      }}
+      unsigned int mask = __ballot_sync(0xffffffffu, m);
+      int lane_off = __popc(mask & lane_mask);
+      if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+      __syncthreads();
+      if (tid == 0) {{
+        unsigned int acc = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {{
+          unsigned int c = hist[w];
+          hist[w] = acc;
+          acc += c;
+        }}
+        hist[8] = acc;
+      }}
+      __syncthreads();
+      if (m) {{
+        int dst = gt_cnt + (int)hist[warp] + lane_off;
+        if (dst < k_pick) sh_sel[dst] = ck_row[i];
+      }}
+      gt_cnt += (int)hist[8];
+      __syncthreads();
+    }}
+
+    if (!exact && gt_cnt < k_pick) {{
+      if (tid == 0) sh_n_gt_sort = gt_cnt;
+      int need_eq = k_pick - gt_cnt;
+      for (int base = 0; base < cnt; base += 256) {{
+        int i = base + tid;
+        bool m = false;
+        if (i < cnt) {{
+          float v = cs_row[i];
+          unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+          m = (bits == thresh);
+        }}
+        unsigned int mask = __ballot_sync(0xffffffffu, m);
+        int lane_off = __popc(mask & lane_mask);
+        if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+        __syncthreads();
+        if (tid == 0) {{
+          unsigned int acc = 0u;
+          #pragma unroll
+          for (int w = 0; w < 8; ++w) {{
+            unsigned int c = hist[w];
+            hist[w] = acc;
+            acc += c;
+          }}
+          hist[8] = acc;
+        }}
+        __syncthreads();
+        int cur_eq = sh_eq_cnt;
+        if (m) {{
+          int pos = cur_eq + (int)hist[warp] + lane_off;
+          if (pos < 2048) sh_eq[pos] = ck_row[i];
+        }}
+        __syncthreads();
+        if (tid == 0) {{
+          int nxt_eq = cur_eq + (int)hist[8];
+          sh_eq_cnt = nxt_eq;
+          if (nxt_eq > 2048) sh_fail_eq = 1;
+        }}
+        __syncthreads();
+        if (sh_fail_eq) break;
+      }}
+      if (sh_fail_eq) {{
+        if (tid == 0) {{
+          int idx = atomicAdd(&fb_cnt[0], 1);
+          fb_list[idx] = t;
+        }}
+        return;
+      }}
+      int eq_tot = sh_eq_cnt;
+      int p2_eq = 1;
+      while (p2_eq < eq_tot) p2_eq <<= 1;
+      for (int i = eq_tot + tid; i < p2_eq; i += 256) sh_eq[i] = 0x7FFFFFFF;
+      __syncthreads();
+      if (p2_eq > 1) {{
+        for (int k_s = 2; k_s <= p2_eq; k_s <<= 1) {{
+          for (int j_s = k_s >> 1; j_s > 0; j_s >>= 1) {{
+            for (int idx = tid; idx < p2_eq; idx += 256) {{
+              int ixj = idx ^ j_s;
+              if (ixj > idx) {{
+                int a = sh_eq[idx];
+                int b = sh_eq[ixj];
+                bool asc = ((idx & k_s) == 0);
+                if ((asc && a > b) || (!asc && a < b)) {{
+                  sh_eq[idx] = b;
+                  sh_eq[ixj] = a;
+                }}
+              }}
+            }}
+            __syncthreads();
+          }}
+        }}
+      }}
+    }}
+  }}
+
+  __syncthreads();
+  int n_sort = sh_n_gt_sort;
+  int p2_sel = 1;
+  while (p2_sel < n_sort) p2_sel <<= 1;
+  for (int i = n_sort + tid; i < p2_sel; i += 256) sh_sel[i] = 0x7FFFFFFF;
+  __syncthreads();
+  if (p2_sel > 1) {{
+    for (int k_s = 2; k_s <= p2_sel; k_s <<= 1) {{
+      for (int j_s = k_s >> 1; j_s > 0; j_s >>= 1) {{
+        for (int idx = tid; idx < p2_sel; idx += 256) {{
+          int ixj = idx ^ j_s;
+          if (ixj > idx) {{
+            int a = sh_sel[idx];
+            int b = sh_sel[ixj];
+            bool asc = ((idx & k_s) == 0);
+            if ((asc && a > b) || (!asc && a < b)) {{
+              sh_sel[idx] = b;
+              sh_sel[ixj] = a;
+            }}
+          }}
+        }}
+        __syncthreads();
+      }}
+    }}
+  }}
+  for (int i = tid; i < n_sort; i += 256) out_sb[i] = sh_sel[i];
+  for (int i = tid; i < k_pick - n_sort; i += 256) out_sb[n_sort + i] = sh_eq[i];
+  if (tid == 0) {{
+    out_sm[0] = k_pick;
+    out_sm[1] = n_blocks * CR;
+  }}
+}}
+"""
+
+
+_QSA_IDX_PREFILL_FALLBACK_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    int* __restrict__ sel_blocks,
+    int* __restrict__ sel_meta,
+    float* __restrict__ fb_scores,
+    const __half* __restrict__ iq_f16,
+    const __half* __restrict__ idx_k_blk_cache,
+    const int* __restrict__ fb_list,
+    const int* __restrict__ fb_cnt,
+    const int* __restrict__ pos_buf) {{
+  constexpr int BUDGET = {BUDGET};
+  constexpr int CR = {CR};
+  constexpr int MAX_BLKS = {MAX_BLKS};
+  constexpr int BLOCK_TOPK = {BLOCK_TOPK};
+  constexpr int T_PAD = {T_PAD};
+  constexpr int N_FB_SLOTS = {N_FB_SLOTS};
+  constexpr float INV_SQRT = {inv_sqrt}f;
+
+  int n_fb = fb_cnt[0];
+  if (n_fb <= 0) return;
+
+  int tid = threadIdx.x;
+  int warp = tid >> 5;
+  int lane = tid & 31;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+  unsigned int lane_mask = (1u << lane) - 1u;
+  int pos0 = pos_buf[0];
+  int b_st = {b_st_expr};
+  const __half* k_slot = idx_k_blk_cache + (unsigned long long)b_st * MAX_BLKS * 128ULL;
+
+  __shared__ __align__(16) __half sh_k[64][128];   // 16 KiB
+  __shared__ __align__(16) __half sh_q[4][16][128]; // 16 KiB
+  __shared__ unsigned int hist[2048];               // 8 KiB
+  __shared__ unsigned int sh_prefix;
+  __shared__ int sh_rem;
+  __shared__ int sh_exact;
+  __shared__ int sh_warp_tot[8];
+  __shared__ int sh_target_warp;
+  __shared__ int sh_rem_warp;
+
+  float* sc_row = fb_scores + (unsigned long long)blockIdx.y * MAX_BLKS;
+
+  for (int fi = blockIdx.y; fi < n_fb; fi += N_FB_SLOTS) {{
+    int t = fb_list[fi];
+    int end_pos = pos0 + t + 1;
+    if (end_pos <= BUDGET) continue;
+    int n_blocks = end_pos / CR;
+    int k_pick = (BLOCK_TOPK < n_blocks) ? BLOCK_TOPK : n_blocks;
+    int* out_sb = sel_blocks + (unsigned long long)t * BLOCK_TOPK;
+    int* out_sm = sel_meta + (unsigned long long)t * 2;
+
+    // Stage all 4 heads of query t in row 0 of sh_q[ih][0..15][0..127]
+    for (int ih = 0; ih < 4; ++ih) {{
+      for (int q = tid; q < 256; q += 256) {{
+        int r16 = q >> 4;
+        int c8 = q & 15;
+        int swz = c8 ^ (r16 & 7);
+        if (r16 == 0) {{
+          *reinterpret_cast<uint4*>(&sh_q[ih][0][swz * 8]) = *reinterpret_cast<const uint4*>(
+            iq_f16 + ((unsigned long long)ih * T_PAD + t) * 128ULL + c8 * 8
+          );
+        }} else {{
+          *reinterpret_cast<uint4*>(&sh_q[ih][r16][swz * 8]) = make_uint4(0u, 0u, 0u, 0u);
+        }}
+      }}
+    }}
+    __syncthreads();
+
+    for (int blk_base = 0; blk_base < n_blocks; blk_base += 64) {{
+      #pragma unroll
+      for (int s = 0; s < 4; ++s) {{
+        int q = tid + s * 256;
+        int br = q >> 4;
+        int c8 = q & 15;
+        int blk = blk_base + br;
+        bool valid_k = (blk < n_blocks);
+        int blk_safe = valid_k ? blk : 0;
+        int swz_k = c8 ^ (br & 7);
+        cp_async_cg_16(&sh_k[br][swz_k * 8], k_slot + (unsigned long long)blk_safe * 128ULL + c8 * 8, valid_k);
+      }}
+      cp_async_commit();
+      cp_async_wait<0>();
+      __syncthreads();
+
+      float total[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+      #pragma unroll
+      for (int ih = 0; ih < 4; ++ih) {{
+        float dot[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        #pragma unroll
+        for (int k16 = 0; k16 < 8; ++k16) {{
+          unsigned int a0, a1, a2, a3;
+          int mq = lane & 15;
+          int qc8_phys = (k16 * 2 + (lane >> 4)) ^ (lane & 7);
+          mxfp8_ldmatrix_x4(a0, a1, a2, a3, &sh_q[ih][mq][qc8_phys * 8]);
+          unsigned int b0, b1;
+          int mk = warp * 8 + (lane & 7);
+          int kc8_phys = (k16 * 2 + ((lane >> 3) & 1)) ^ (lane & 7);
+          mxfp8_ldmatrix_x2(b0, b1, &sh_k[mk][kc8_phys * 8]);
+          tc_mma_m16n8k16_f16(dot, a0, a1, a2, a3, b0, b1);
+        }}
+        total[0] += fmaxf(0.0f, dot[0]) * INV_SQRT;
+        total[1] += fmaxf(0.0f, dot[1]) * INV_SQRT;
+      }}
+      if (gq == 0) {{
+        int b0 = blk_base + warp * 8 + 2 * lt;
+        int b1 = b0 + 1;
+        if (b0 < n_blocks) sc_row[b0] = total[0];
+        if (b1 < n_blocks) sc_row[b1] = total[1];
+      }}
+      __syncthreads();
+    }}
+
+    if (tid == 0) {{
+      sh_prefix = 0u;
+      sh_rem = k_pick;
+      sh_exact = 0;
+    }}
+    __syncthreads();
+
+    const int shifts[3] = {{20, 10, 0}};
+    const int nbins_arr[3] = {{2048, 1024, 1024}};
+    const unsigned int bmasks[3] = {{0x7FFu, 0x3FFu, 0x3FFu}};
+    const unsigned int pmasks[3] = {{0u, 0xFFF00000u, 0xFFFFFC00u}};
+
+    for (int pass = 0; pass < 3; ++pass) {{
+      if (sh_exact) break;
+      unsigned int prefix = sh_prefix;
+      int shift = shifts[pass];
+      int nbins = nbins_arr[pass];
+      unsigned int bmask = bmasks[pass];
+      unsigned int pmask = pmasks[pass];
+      for (int b = tid; b < nbins; b += 256) hist[b] = 0u;
+      __syncthreads();
+
+      unsigned int zero_cnt = 0u;
+      for (int i = tid; i < n_blocks; i += 256) {{
+        float v = sc_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        if ((bits & pmask) == prefix) {{
+          unsigned int bn = (bits >> shift) & bmask;
+          if (bn == 0u) ++zero_cnt; else atomicAdd(&hist[bn], 1u);
+        }}
+      }}
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) zero_cnt += __shfl_down_sync(0xffffffffu, zero_cnt, off);
+      if (lane == 0 && zero_cnt > 0u) atomicAdd(&hist[0], zero_cnt);
+      __syncthreads();
+
+      int bpt = nbins >> 8;
+      int hi = nbins - 1 - tid * bpt;
+      int local_sum = 0;
+      for (int k = 0; k < bpt; ++k) local_sum += (int)hist[hi - k];
+      int warp_inc = local_sum;
+      #pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {{
+        int v = __shfl_up_sync(0xffffffffu, warp_inc, off);
+        if (lane >= off) warp_inc += v;
+      }}
+      if (lane == 31) sh_warp_tot[warp] = warp_inc;
+      __syncthreads();
+
+      if (tid == 0) {{
+        int rem = sh_rem;
+        int tw = 7;
+        for (int w = 0; w < 8; ++w) {{
+          int wt = sh_warp_tot[w];
+          if (wt >= rem) {{
+            tw = w;
+            break;
+          }}
+          rem -= wt;
+        }}
+        sh_target_warp = tw;
+        sh_rem_warp = rem;
+      }}
+      __syncthreads();
+
+      if (warp == sh_target_warp) {{
+        int prev_inc = __shfl_up_sync(0xffffffffu, warp_inc, 1);
+        if (lane == 0) prev_inc = 0;
+        int rw = sh_rem_warp;
+        if (prev_inc < rw && warp_inc >= rw) {{
+          int rem_l = rw - prev_inc;
+          for (int k = 0; k < bpt; ++k) {{
+            int bin = hi - k;
+            int c = (int)hist[bin];
+            if (c >= rem_l) {{
+              sh_prefix = prefix | ((unsigned int)bin << shift);
+              sh_rem = rem_l;
+              if (c == rem_l) sh_exact = 1;
+              break;
+            }}
+            rem_l -= c;
+          }}
+        }}
+      }}
+      __syncthreads();
+    }}
+
+    unsigned int thresh = sh_prefix;
+    int exact = sh_exact;
+    int gt_cnt = 0;
+    for (int base = 0; base < n_blocks; base += 256) {{
+      int i = base + tid;
+      bool m = false;
+      if (i < n_blocks) {{
+        float v = sc_row[i];
+        unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+        m = exact ? (bits >= thresh) : (bits > thresh);
+      }}
+      unsigned int mask = __ballot_sync(0xffffffffu, m);
+      int lane_off = __popc(mask & lane_mask);
+      if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+      __syncthreads();
+      if (tid == 0) {{
+        unsigned int acc = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {{
+          unsigned int c = hist[w];
+          hist[w] = acc;
+          acc += c;
+        }}
+        hist[8] = acc;
+      }}
+      __syncthreads();
+      if (m) {{
+        int dst = gt_cnt + (int)hist[warp] + lane_off;
+        if (dst < k_pick) out_sb[dst] = i;
+      }}
+      gt_cnt += (int)hist[8];
+      __syncthreads();
+    }}
+
+    if (!exact && gt_cnt < k_pick) {{
+      int need_eq = k_pick - gt_cnt;
+      int eq_cnt = 0;
+      for (int base = 0; base < n_blocks && eq_cnt < need_eq; base += 256) {{
+        int i = base + tid;
+        bool m = false;
+        if (i < n_blocks) {{
+          float v = sc_row[i];
+          unsigned int bits = (v <= 0.0f) ? 0u : __float_as_uint(v);
+          m = (bits == thresh);
+        }}
+        unsigned int mask = __ballot_sync(0xffffffffu, m);
+        int lane_off = __popc(mask & lane_mask);
+        if (lane == 0) hist[warp] = (unsigned int)__popc(mask);
+        __syncthreads();
+        if (tid == 0) {{
+          unsigned int acc = 0u;
+          #pragma unroll
+          for (int w = 0; w < 8; ++w) {{
+            unsigned int c = hist[w];
+            hist[w] = acc;
+            acc += c;
+          }}
+          hist[8] = acc;
+        }}
+        __syncthreads();
+        if (m) {{
+          int rel = eq_cnt + (int)hist[warp] + lane_off;
+          if (rel < need_eq) out_sb[gt_cnt + rel] = i;
+        }}
+        eq_cnt += (int)hist[8];
+        __syncthreads();
+      }}
+    }}
+    if (tid == 0) {{
+      out_sm[0] = k_pick;
+      out_sm[1] = n_blocks * CR;
+    }}
+    __syncthreads();
+  }}
+}}
+"""
+
+
 _QSA_FLASH_ATTN_TMPL = """
 #include <cuda_fp16.h>
 extern "C" __global__ void __launch_bounds__(256) {name}(
@@ -7630,6 +9786,202 @@ def build_qsa_idx_radix_topk_src(BUDGET: int, CR: int, MAX_BLKS: int, T_SUB_OFF:
   return name, src
 
 
+def build_qsa_idx_par_decode_srcs(
+    BUDGET: int, CR: int, MAX_BLKS: int,
+    T_per_req: int = 1, B: int = 1,
+    use_slot_id: bool = False, per_slot_pos: bool = False, batch_meta: bool = False,
+    is_tree: bool = False, cap: int = 8192,
+) -> dict[str, tuple[str, str]]:
+  assert not (per_slot_pos and batch_meta)
+  assert 1 <= T_per_req <= 8 and (not is_tree or batch_meta) and (not per_slot_pos or T_per_req == 1)
+  BT = B * T_per_req
+  block_topk = BUDGET // CR
+  assert block_topk <= 512
+  nbins = 2048 if T_per_req == 1 else 1024
+  shift = 20 if T_per_req == 1 else 21
+  tag = (
+    f"_tr_t{T_per_req}" if is_tree
+    else (f"_bm_t{T_per_req}" if batch_meta else ("_psp" if per_slot_pos else ("_sl" if use_slot_id else f"_t{T_per_req}")))
+  )
+
+  n_z = f"q4_qsa_idx_zero_h_{BT}_{nbins}"
+  s_z = _QSA_IDX_ZERO_HIST_TMPL.format(name=n_z, GH_N=BT * nbins, BT=BT)
+
+  if T_per_req == 1:
+    if batch_meta:
+      sc_pos = (
+        "int sp = pos_buf[r * 4 + 0];\n"
+        "  int nv = pos_buf[r * 4 + 1];\n"
+        "  if (sp < 0 || nv <= 0) return;\n"
+        "  int p_slot = sp;\n"
+        "  int b_st = pos_buf[r * 4 + 2];"
+      )
+    elif per_slot_pos:
+      sc_pos = (
+        "int p_slot = pos_buf[r];\n"
+        "  if (p_slot < 0) return;\n"
+        "  int b_st = r;"
+      )
+    else:
+      sc_pos = (
+        "int p_slot = pos_buf[0];\n"
+        "  int nv = pos_buf[1];\n"
+        "  if (p_slot < 0 || nv <= 0) return;\n"
+        f"  int b_st = {'pos_buf[2]' if use_slot_id else '0'};"
+      )
+    n_s = f"q4_qsa_idx_sc_skh_{BUDGET}_{CR}_{MAX_BLKS}{tag}"
+    s_s = _QSA_IDX_SCORE_SHAREDK_HIST_T1_TMPL.format(
+      name=n_s, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS,
+      inv_sqrt=repr(float(128 ** -0.5)), pos_setup=sc_pos,
+    )
+  else:
+    if batch_meta:
+      sc_pos = (
+        "int sp = pos_buf[r * 4 + 0];\n"
+        "  int nv = pos_buf[r * 4 + 1];\n"
+        "  if (sp < 0 || nv <= 0) return;\n"
+        "  int b_st = pos_buf[r * 4 + 2];"
+      )
+    else:
+      sc_pos = (
+        "int sp = pos_buf[0];\n"
+        "  int nv = pos_buf[1];\n"
+        "  if (sp < 0 || nv <= 0) return;\n"
+        f"  int b_st = {'pos_buf[2]' if use_slot_id else '0'};"
+      )
+    n_s = f"q4_qsa_idx_sc_skh_{BUDGET}_{CR}_{MAX_BLKS}_tpr{T_per_req}{tag}"
+    s_s = _QSA_IDX_SCORE_SHAREDK_HIST_MULTI_TMPL.format(
+      name=n_s, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, T_PER_REQ=T_per_req,
+      IS_TREE=(1 if is_tree else 0),
+      tm_param=(",\n    const int* __restrict__ tree_meta" if is_tree else ""),
+      inv_sqrt=repr(float(128 ** -0.5)), pos_setup=sc_pos,
+    )
+
+  if is_tree:
+    ht_pos = (
+      f"int r = t / {T_per_req};\n"
+      f"  int dt = t - r * {T_per_req};\n"
+      "  int sp = pos_buf[r * 4 + 0];\n"
+      "  int nv = pos_buf[r * 4 + 1];\n"
+      "  if (sp < 0 || dt >= nv) {\n"
+      "    if (tid == 0) { out_sm[0] = -2; out_sm[1] = 0; out_tm[4] = 0; }\n"
+      "    return;\n"
+      "  }\n"
+      "  int dep = tree_meta[(unsigned long long)t * 4 + 1];\n"
+      "  int end_pos = sp + dep + 1;"
+    )
+  elif batch_meta:
+    ht_pos = (
+      f"int r = t / {T_per_req};\n"
+      f"  int dt = t - r * {T_per_req};\n"
+      "  int sp = pos_buf[r * 4 + 0];\n"
+      "  int nv = pos_buf[r * 4 + 1];\n"
+      "  if (sp < 0 || dt >= nv) {\n"
+      "    if (tid == 0) { out_sm[0] = -2; out_sm[1] = 0; out_tm[4] = 0; }\n"
+      "    return;\n"
+      "  }\n"
+      "  int end_pos = sp + dt + 1;"
+    )
+  elif per_slot_pos:
+    ht_pos = (
+      "int p_slot = pos_buf[t];\n"
+      "  if (p_slot < 0) {\n"
+      "    if (tid == 0) { out_sm[0] = -2; out_sm[1] = 0; out_tm[4] = 0; }\n"
+      "    return;\n"
+      "  }\n"
+      "  int end_pos = p_slot + 1;"
+    )
+  else:
+    ht_pos = (
+      "int sp = pos_buf[0];\n"
+      "  int nv = pos_buf[1];\n"
+      "  if (sp < 0 || t >= nv) {\n"
+      "    if (tid == 0) { out_sm[0] = -2; out_sm[1] = 0; out_tm[4] = 0; }\n"
+      "    return;\n"
+      "  }\n"
+      "  int end_pos = sp + t + 1;"
+    )
+
+  n_ht = f"q4_qsa_idx_ptk_ht_{BUDGET}_{CR}_{nbins}{tag}"
+  s_ht = _QSA_IDX_PAR_TOPK_HIST_THR_TMPL.format(
+    name=n_ht, BUDGET=BUDGET, CR=CR, BLOCK_TOPK=block_topk, NBINS=nbins,
+    tm_param=(",\n    const int* __restrict__ tree_meta" if is_tree else ""),
+    pos_setup=ht_pos,
+  )
+
+  n_flt = f"q4_qsa_idx_ptk_flt_{BUDGET}_{CR}_{MAX_BLKS}_sh{shift}_c{cap}"
+  s_flt = _QSA_IDX_PAR_TOPK_FILTER_TMPL.format(
+    name=n_flt, MAX_BLKS=MAX_BLKS, BLOCK_TOPK=block_topk, SHIFT=shift, CAP=cap,
+  )
+
+  p0_nbins = 1024 if shift == 20 else 2048
+  p0_bmask = "0x3FF" if shift == 20 else "0x7FF"
+  p0_pmask = "0xFFF00000" if shift == 20 else "0xFFE00000"
+  n_fin = f"q4_qsa_idx_ptk_fin_{BUDGET}_{CR}_{MAX_BLKS}_sh{shift}_c{cap}"
+  s_fin = _QSA_IDX_PAR_TOPK_FINISH_TMPL.format(
+    name=n_fin, MAX_BLKS=MAX_BLKS, BLOCK_TOPK=block_topk, SHIFT=shift, CAP=cap,
+    P0_NBINS=p0_nbins, P0_BMASK=p0_bmask, P0_PMASK=p0_pmask,
+  )
+
+  return {
+    "zero": (n_z, s_z),
+    "score": (n_s, s_s),
+    "hist_thr": (n_ht, s_ht),
+    "filter": (n_flt, s_flt),
+    "finish": (n_fin, s_fin),
+  }
+
+
+def build_qsa_idx_prefill_filtered_srcs(
+    BUDGET: int, CR: int, MAX_BLKS: int, T_buf: int,
+    use_slot_id: bool = False, cap: int = 4096, n_pilot: int = 8192, n_fb_slots: int = 8,
+) -> dict[str, tuple[str, str]]:
+  block_topk = BUDGET // CR
+  assert block_topk <= 512 and T_buf >= 64
+  t_pad = ceildiv(T_buf, 128) * 128
+  tag = "_sl" if use_slot_id else ""
+  b_st_expr = "pos_buf[2]" if use_slot_id else "0"
+  inv_sqrt = repr(float(128 ** -0.5))
+
+  n_conv = f"q4_qsa_iq_f32_f16_{T_buf}_{t_pad}"
+  s_conv = _QSA_IQ_F32_TO_F16_TMPL.format(name=n_conv, T_BUF=T_buf, T_PAD=t_pad)
+
+  n_plt = f"q4_qsa_idx_pilot_tc_{BUDGET}_{CR}_{MAX_BLKS}_{t_pad}_np{n_pilot}{tag}"
+  s_plt = _SM121_TC_HELPERS + _QSA_IDX_PILOT_TC_TMPL.format(
+    name=n_plt, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, T_PAD=t_pad,
+    N_PILOT=n_pilot, inv_sqrt=inv_sqrt, b_st_expr=b_st_expr,
+  )
+
+  n_pthr = f"q4_qsa_idx_pilot_thr_{BUDGET}_{CR}_np{n_pilot}"
+  s_pthr = _QSA_IDX_PILOT_THRESH_TMPL.format(name=n_pthr, BUDGET=BUDGET, CR=CR, N_PILOT=n_pilot)
+
+  n_flt = f"q4_qsa_idx_sc_tc_flt_{BUDGET}_{CR}_{MAX_BLKS}_{t_pad}_c{cap}{tag}"
+  s_flt = _SM121_TC_HELPERS + _QSA_IDX_SCORE_TC_FILTER_TMPL.format(
+    name=n_flt, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, T_PAD=t_pad,
+    CAP=cap, inv_sqrt=inv_sqrt, b_st_expr=b_st_expr,
+  )
+
+  n_cand = f"q4_qsa_idx_cand_topk_{BUDGET}_{CR}_c{cap}"
+  s_cand = _QSA_IDX_CAND_TOPK_TMPL.format(
+    name=n_cand, BUDGET=BUDGET, CR=CR, BLOCK_TOPK=block_topk, CAP=cap,
+  )
+
+  n_fb = f"q4_qsa_idx_pf_fb_{BUDGET}_{CR}_{MAX_BLKS}_{t_pad}_s{n_fb_slots}{tag}"
+  s_fb = _SM121_TC_HELPERS + _QSA_IDX_PREFILL_FALLBACK_TMPL.format(
+    name=n_fb, BUDGET=BUDGET, CR=CR, MAX_BLKS=MAX_BLKS, BLOCK_TOPK=block_topk,
+    T_PAD=t_pad, N_FB_SLOTS=n_fb_slots, inv_sqrt=inv_sqrt, b_st_expr=b_st_expr,
+  )
+
+  return {
+    "conv": (n_conv, s_conv),
+    "pilot_tc": (n_plt, s_plt),
+    "pilot_thr": (n_pthr, s_pthr),
+    "score_flt": (n_flt, s_flt),
+    "cand_topk": (n_cand, s_cand),
+    "fallback": (n_fb, s_fb),
+  }
+
+
 def _qsa_flash_attn_pos_setup(use_slot_id: bool, per_slot_pos: bool, T_per_req: int, batch_meta: bool) -> tuple[str, str]:
   assert sum((bool(use_slot_id), bool(per_slot_pos), bool(batch_meta))) <= 1
   tag = f"_bm_t{T_per_req}" if batch_meta else ("_psp" if per_slot_pos else ("_sl" if use_slot_id else ""))
@@ -9423,6 +11775,250 @@ def cuda_qsa_update_idx_blocks(
   return idx_k_blk_cache.custom_kernel(idx_k_ring_after, idx_k_norm, rope_cos, rope_sin, pos_buf, fxn=fxn)[0]
 
 
+def _get_qsa_dec_scratch(
+    scratch: dict[tuple, dict[str, Tensor]] | None,
+    dev: str, BT: int, max_blocks: int, nbins: int, cap: int,
+    scratch_key: object = 0,
+) -> dict[str, Tensor]:
+  key = ("dec", BT, max_blocks, nbins, cap, scratch_key)
+  if scratch is not None and key in scratch:
+    return scratch[key]
+  bufs = {
+    "global_hist": Tensor.empty((BT, nbins), dtype=dtypes.uint32, device=dev).realize() if scratch is not None else Tensor.empty((BT, nbins), dtype=dtypes.uint32, device=dev),
+    "thr_meta": Tensor.empty((BT, 5), dtype=dtypes.int32, device=dev).realize() if scratch is not None else Tensor.empty((BT, 5), dtype=dtypes.int32, device=dev),
+    "gt_cnt": Tensor.empty((BT,), dtype=dtypes.int32, device=dev).realize() if scratch is not None else Tensor.empty((BT,), dtype=dtypes.int32, device=dev),
+    "cand_cnt": Tensor.empty((BT,), dtype=dtypes.int32, device=dev).realize() if scratch is not None else Tensor.empty((BT,), dtype=dtypes.int32, device=dev),
+    "overflow": Tensor.empty((BT,), dtype=dtypes.int32, device=dev).realize() if scratch is not None else Tensor.empty((BT,), dtype=dtypes.int32, device=dev),
+    "cand_bits": Tensor.empty((BT, cap), dtype=dtypes.uint32, device=dev).realize() if scratch is not None else Tensor.empty((BT, cap), dtype=dtypes.uint32, device=dev),
+    "cand_blk": Tensor.empty((BT, cap), dtype=dtypes.int32, device=dev).realize() if scratch is not None else Tensor.empty((BT, cap), dtype=dtypes.int32, device=dev),
+    "idx_scores": Tensor.empty((BT, max_blocks), dtype=dtypes.float32, device=dev).realize() if scratch is not None else Tensor.empty((BT, max_blocks), dtype=dtypes.float32, device=dev),
+  }
+  if scratch is not None:
+    scratch[key] = bufs
+  return bufs
+
+
+def _launch_qsa_par_decode_topk(
+    iq_c: Tensor, idx_k_blk_after: Tensor, pos_buf: Tensor,
+    indexer_budget: int, compress_ratio: int, idx_n_heads: int, idx_head_dim: int,
+    B: int, T: int, max_blocks: int, block_topk: int,
+    idx_scores_buf: Tensor | None, sel_blocks_buf: Tensor, sel_meta_buf: Tensor,
+    use_slot_id: bool = False, per_slot_pos: bool = False, batch_meta: bool = False,
+    tree_extra_fn=None, tree_meta: Tensor | None = None,
+    scratch: dict[tuple, dict[str, Tensor]] | None = None,
+    scratch_key: object = 0,
+) -> tuple[Tensor, Tensor]:
+  dev = iq_c.device
+  BT = B * T
+  nbins = 2048 if T == 1 else 1024
+  cap = 8192
+  is_tree = tree_extra_fn is not None
+  sc = _get_qsa_dec_scratch(scratch, dev, BT, max_blocks, nbins, cap, scratch_key=scratch_key)
+  sc_buf = idx_scores_buf if idx_scores_buf is not None else sc["idx_scores"]
+  srcs = build_qsa_idx_par_decode_srcs(
+    indexer_budget, compress_ratio, max_blocks,
+    T_per_req=T, B=B, use_slot_id=use_slot_id, per_slot_pos=per_slot_pos,
+    batch_meta=batch_meta, is_tree=is_tree, cap=cap,
+  )
+
+  nz, sz = srcs["zero"]
+  lz = _compile_cuda(dev, nz, sz)
+  gz = ceildiv(max(BT * nbins, BT), 256)
+  est_z = Estimates(ops=BT * nbins, mem=BT * nbins * 4)
+
+  def fxn_z(*uops: UOp) -> UOp:
+    sink = UOp.sink(
+      *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(gz, "gidx0"),
+      arg=KernelInfo(name=nz, estimates=est_z),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sz), UOp(Ops.BINARY, arg=lz)))
+
+  res_z = sc["global_hist"].custom_kernel(sc["gt_cnt"], sc["cand_cnt"], sc["overflow"], iq_c, fxn=fxn_z)
+  gh_0, gt_0, cc_0, ov_0 = res_z[0], res_z[1], res_z[2], res_z[3]
+
+  ns, ss = srcs["score"]
+  ls = _compile_cuda(dev, ns, ss)
+  gx_cap = max(24, 96 // max(1, B))
+  g0_s = max(1, min(ceildiv(max_blocks, 32), gx_cap))
+  est_s = Estimates(ops=BT * max_blocks * idx_n_heads * idx_head_dim * 2, mem=B * max_blocks * idx_head_dim * 2)
+
+  def fxn_s(*uops: UOp) -> UOp:
+    sink = UOp.sink(
+      *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(g0_s, "gidx0"), UOp.special(B, "gidx1"),
+      arg=KernelInfo(name=ns, estimates=est_s),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=ss), UOp(Ops.BINARY, arg=ls)))
+
+  sc_args = (gh_0, iq_c, idx_k_blk_after, pos_buf, tree_meta) if is_tree else (gh_0, iq_c, idx_k_blk_after, pos_buf)
+  res_s = sc_buf.custom_kernel(*sc_args, fxn=fxn_s)
+  scores_after, gh_after = res_s[0], res_s[1]
+
+  if tree_extra_fn is not None:
+    scores_after, gh_after = tree_extra_fn(scores_after, gh_after)
+
+  nht, sht = srcs["hist_thr"]
+  lht = _compile_cuda(dev, nht, sht)
+  est_ht = Estimates(ops=BT * nbins * 2, mem=BT * nbins * 4)
+
+  def fxn_ht(*uops: UOp) -> UOp:
+    sink = UOp.sink(
+      *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(BT, "gidx1"),
+      arg=KernelInfo(name=nht, estimates=est_ht),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sht), UOp(Ops.BINARY, arg=lht)))
+
+  ht_args = (sel_meta_buf, gh_after, pos_buf, tree_meta) if is_tree else (sel_meta_buf, gh_after, pos_buf)
+  res_ht = sc["thr_meta"].custom_kernel(*ht_args, fxn=fxn_ht)
+  tm_after, sm_after = res_ht[0], res_ht[1]
+
+  nflt, sflt = srcs["filter"]
+  lflt = _compile_cuda(dev, nflt, sflt)
+  p_grid = max(1, min(ceildiv(max_blocks, 256), max(1, 48 // BT)))
+  est_flt = Estimates(ops=BT * max_blocks * 4, mem=BT * max_blocks * 4)
+
+  def fxn_flt(*uops: UOp) -> UOp:
+    sink = UOp.sink(
+      *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(p_grid, "gidx0"), UOp.special(BT, "gidx1"),
+      arg=KernelInfo(name=nflt, estimates=est_flt),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sflt), UOp(Ops.BINARY, arg=lflt)))
+
+  res_flt = sel_blocks_buf.custom_kernel(
+    gt_0, cc_0, ov_0, sc["cand_bits"], sc["cand_blk"], scores_after, tm_after, fxn=fxn_flt,
+  )
+  sb_4, gt_4, cc_4, ov_4, cb_4, ck_4 = res_flt[0], res_flt[1], res_flt[2], res_flt[3], res_flt[4], res_flt[5]
+
+  nfin, sfin = srcs["finish"]
+  lfin = _compile_cuda(dev, nfin, sfin)
+  est_fin = Estimates(ops=BT * cap * 8, mem=BT * cap * 8)
+
+  def fxn_fin(*uops: UOp) -> UOp:
+    sink = UOp.sink(
+      *(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(BT, "gidx1"),
+      arg=KernelInfo(name=nfin, estimates=est_fin),
+    )
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sfin), UOp(Ops.BINARY, arg=lfin)))
+
+  res_fin = sb_4.custom_kernel(sm_after, tm_after, gt_4, cc_4, ov_4, cb_4, ck_4, scores_after, fxn=fxn_fin)
+  return res_fin[0], res_fin[1]
+
+
+def _get_qsa_pf_scratch(
+    scratch: dict[tuple, dict[str, Tensor]] | None,
+    dev: str, T: int, max_blocks: int, cap: int, n_pilot: int, n_fb_slots: int,
+    scratch_key: object = 0,
+) -> dict[str, Tensor]:
+  t_pad = ceildiv(T, 128) * 128
+  key = ("pf", T, max_blocks, cap, n_pilot, n_fb_slots, scratch_key)
+  if scratch is not None and key in scratch:
+    return scratch[key]
+  mk = (lambda sh, dt: Tensor.empty(sh, dtype=dt, device=dev).realize()) if scratch is not None else (lambda sh, dt: Tensor.empty(sh, dtype=dt, device=dev))
+  bufs = {
+    "iq_f16": mk((4, t_pad, 128), dtypes.float16),
+    "pilot_hi16": mk((T, n_pilot), dtypes.uint16),
+    "tau_bits": mk((T,), dtypes.uint32),
+    "cand_blk": mk((T, cap), dtypes.int32),
+    "cand_score": mk((T, cap), dtypes.float32),
+    "cand_cnt": mk((T,), dtypes.int32),
+    "fb_list": mk((T,), dtypes.int32),
+    "fb_cnt": mk((1,), dtypes.int32),
+    "fb_scores": mk((n_fb_slots, max_blocks), dtypes.float32),
+  }
+  if scratch is not None:
+    scratch[key] = bufs
+  return bufs
+
+
+def _launch_qsa_prefill_filtered_topk(
+    iq_c: Tensor, idx_k_blk_after: Tensor, pos_buf: Tensor,
+    indexer_budget: int, compress_ratio: int, idx_n_heads: int, idx_head_dim: int,
+    T: int, max_blocks: int, block_topk: int,
+    sel_blocks_buf: Tensor, sel_meta_buf: Tensor,
+    use_slot_id: bool = False,
+    scratch: dict[tuple, dict[str, Tensor]] | None = None,
+    scratch_key: object = 0,
+) -> tuple[Tensor, Tensor]:
+  dev = iq_c.device
+  cap = 4096
+  n_pilot = 8192
+  n_fb_slots = min(8, T)
+  t_pad = ceildiv(T, 128) * 128
+  sc = _get_qsa_pf_scratch(scratch, dev, T, max_blocks, cap, n_pilot, n_fb_slots, scratch_key=scratch_key)
+  srcs = build_qsa_idx_prefill_filtered_srcs(
+    indexer_budget, compress_ratio, max_blocks, T,
+    use_slot_id=use_slot_id, cap=cap, n_pilot=n_pilot, n_fb_slots=n_fb_slots,
+  )
+
+  nc, s_c = srcs["conv"]
+  lc = _compile_cuda(dev, nc, s_c)
+  gc = ceildiv(4 * t_pad * 32, 256)
+  est_c = Estimates(ops=4 * t_pad * 128, mem=4 * t_pad * 128 * 6)
+
+  def fxn_c(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(gc, "gidx0"), arg=KernelInfo(name=nc, estimates=est_c))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_c), UOp(Ops.BINARY, arg=lc)))
+
+  res_c = sc["iq_f16"].custom_kernel(sc["cand_cnt"], sc["fb_cnt"], iq_c, pos_buf, fxn=fxn_c)
+  iq16_1, cc_1, fbc_1 = res_c[0], res_c[1], res_c[2]
+
+  np_, s_p = srcs["pilot_tc"]
+  lp = _compile_cuda_fp4(dev, np_, s_p)
+  gx_p = t_pad // 128
+  gy_p = min(ceildiv(n_pilot, 64), max(1, 96 // max(1, gx_p)))
+  est_p = Estimates(ops=T * n_pilot * idx_n_heads * 256, mem=n_pilot * 256)
+
+  def fxn_p(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(gx_p, "gidx0"), UOp.special(gy_p, "gidx1"), arg=KernelInfo(name=np_, estimates=est_p))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_p), UOp(Ops.BINARY, arg=lp)))
+
+  plt_1 = sc["pilot_hi16"].custom_kernel(iq16_1, idx_k_blk_after, pos_buf, fxn=fxn_p)[0]
+
+  npt, s_pt = srcs["pilot_thr"]
+  lpt = _compile_cuda(dev, npt, s_pt)
+  est_pt = Estimates(ops=T * n_pilot * 4, mem=T * n_pilot * 2)
+
+  def fxn_pt(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(T, "gidx1"), arg=KernelInfo(name=npt, estimates=est_pt))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_pt), UOp(Ops.BINARY, arg=lpt)))
+
+  tau_1 = sc["tau_bits"].custom_kernel(plt_1, pos_buf, fxn=fxn_pt)[0]
+
+  nf, s_f = srcs["score_flt"]
+  lf = _compile_cuda_fp4(dev, nf, s_f)
+  gx_f = t_pad // 128
+  gy_f = max(1, min(ceildiv(max_blocks, 64), max(24, 48 // max(1, gx_f))))
+  est_f = Estimates(ops=T * max_blocks * idx_n_heads * 256, mem=max_blocks * 256)
+
+  def fxn_f(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(gx_f, "gidx0"), UOp.special(gy_f, "gidx1"), arg=KernelInfo(name=nf, estimates=est_f))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_f), UOp(Ops.BINARY, arg=lf)))
+
+  res_f = sc["cand_blk"].custom_kernel(sc["cand_score"], cc_1, iq16_1, idx_k_blk_after, tau_1, pos_buf, fxn=fxn_f)
+  cb_2, cs_2, cc_2 = res_f[0], res_f[1], res_f[2]
+
+  ncd, s_cd = srcs["cand_topk"]
+  lcd = _compile_cuda(dev, ncd, s_cd)
+  est_cd = Estimates(ops=T * cap * 12, mem=T * cap * 8)
+
+  def fxn_cd(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(T, "gidx1"), arg=KernelInfo(name=ncd, estimates=est_cd))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_cd), UOp(Ops.BINARY, arg=lcd)))
+
+  res_cd = sel_blocks_buf.custom_kernel(sel_meta_buf, sc["fb_list"], fbc_1, cb_2, cs_2, cc_2, tau_1, pos_buf, fxn=fxn_cd)
+  sb_3, sm_3, fbl_3, fbc_3 = res_cd[0], res_cd[1], res_cd[2], res_cd[3]
+
+  nfb, s_fb = srcs["fallback"]
+  lfb = _compile_cuda_fp4(dev, nfb, s_fb)
+  est_fb = Estimates(ops=1024, mem=1024)
+
+  def fxn_fb(*uops: UOp) -> UOp:
+    sink = UOp.sink(*(u.base for u in uops), UOp.special(256, "lidx0"), UOp.special(1, "gidx0"), UOp.special(n_fb_slots, "gidx1"), arg=KernelInfo(name=nfb, estimates=est_fb))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=s_fb), UOp(Ops.BINARY, arg=lfb)))
+
+  res_fb = sb_3.custom_kernel(sm_3, sc["fb_scores"], iq16_1, idx_k_blk_after, fbl_3, fbc_3, pos_buf, fxn=fxn_fb)
+  return res_fb[0], res_fb[1]
+
+
 def cuda_qsa_indexer_topk(
     iq: Tensor, idx_k_blk_after: Tensor,
     pos_buf: Tensor, indexer_budget: int, compress_ratio: int,
@@ -9433,8 +12029,10 @@ def cuda_qsa_indexer_topk(
     use_slot_id: bool = False,
     per_slot_pos: bool = False,
     batch_meta: bool = False,
+    scratch: dict[tuple, dict[str, Tensor]] | None = None,
+    scratch_key: object = 0,
 ) -> tuple[Tensor, Tensor]:
-  """Static-shape GPU lossless FP16 QSA Indexer (FP16 TC for T>=64; persistent stepping for multi-way per_slot_pos / batch_meta) + 3-pass Radix-Select Top-K."""
+  """Static-shape GPU lossless FP16 QSA Indexer (FP16 TC for T>=64; Shared-K + multi-CTA top-k for T<=8) + 3-pass Radix-Select Top-K."""
   dev = iq.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   B = int(iq.shape[0])
@@ -9442,6 +12040,25 @@ def cuda_qsa_indexer_topk(
   max_blocks = int(idx_k_blk_after.shape[1])
   block_topk = indexer_budget // compress_ratio
   iq_c = _as_contig(iq, dtypes.float32)
+
+  if T <= 8 and idx_head_dim == 128 and idx_n_heads == 4 and block_topk <= 512 and (not per_slot_pos or T == 1):
+    BT = B * T
+    if batch_meta:
+      assert int(pos_buf.numel()) >= B * 4
+    elif per_slot_pos:
+      assert T == 1 and int(pos_buf.numel()) >= B
+    if sel_blocks_buf is None:
+      sel_blocks_buf = Tensor.empty((BT, block_topk), dtype=dtypes.int32, device=dev)
+    if sel_meta_buf is None:
+      sel_meta_buf = Tensor.empty((BT, 2), dtype=dtypes.int32, device=dev)
+    return _launch_qsa_par_decode_topk(
+      iq_c, idx_k_blk_after, pos_buf,
+      indexer_budget, compress_ratio, idx_n_heads, idx_head_dim,
+      B=B, T=T, max_blocks=max_blocks, block_topk=block_topk,
+      idx_scores_buf=idx_scores_buf, sel_blocks_buf=sel_blocks_buf, sel_meta_buf=sel_meta_buf,
+      use_slot_id=use_slot_id, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
+      scratch=scratch, scratch_key=scratch_key,
+    )
 
   if per_slot_pos or batch_meta:
     if batch_meta:
@@ -9495,6 +12112,15 @@ def cuda_qsa_indexer_topk(
     sel_blocks_buf = Tensor.empty((T, block_topk), dtype=dtypes.int32, device=dev)
   if sel_meta_buf is None:
     sel_meta_buf = Tensor.empty((T, 2), dtype=dtypes.int32, device=dev)
+
+  if T >= 64 and idx_head_dim == 128 and idx_n_heads == 4 and block_topk <= 512 and idx_scores_buf is None:
+    return _launch_qsa_prefill_filtered_topk(
+      iq_c, idx_k_blk_after, pos_buf,
+      indexer_budget, compress_ratio, idx_n_heads, idx_head_dim,
+      T=T, max_blocks=max_blocks, block_topk=block_topk,
+      sel_blocks_buf=sel_blocks_buf, sel_meta_buf=sel_meta_buf,
+      use_slot_id=use_slot_id, scratch=scratch, scratch_key=scratch_key,
+    )
 
   if T >= 64 and idx_head_dim == 128:
     t_sub_max = 256 if max_blocks > 65536 else 512
@@ -19909,7 +22535,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 _QSA_IDX_SCORE_TREE_EXTRA_TMPL = """
 #include <cuda_fp16.h>
 extern "C" __global__ void __launch_bounds__(128) {name}(
-    float* __restrict__ idx_scores,
+    float* __restrict__ idx_scores,{hist_param}
     const float* __restrict__ iq,
     const __half* __restrict__ idx_k_ring,
     const __half* __restrict__ tree_ikv_buf,
@@ -19989,6 +22615,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     float rot = (d < ROPE_HALF) ? -sh_v[d + ROPE_HALF] : sh_v[d - ROPE_HALF];
     out_v = out_v * rope_cos[rope_off] + rot * rope_sin[rope_off];
   }}
+  __syncthreads();
   sh_v[d] = __half2float(__float2half(out_v));
   __syncthreads();
 
@@ -20011,7 +22638,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     __syncthreads();
   }}
   if (d == 0) {{
-    idx_scores[(unsigned long long)bt * MAX_BLKS + blk] = total;
+    idx_scores[(unsigned long long)bt * MAX_BLKS + blk] = total;{hist_stmt}
   }}
 }}
 """
@@ -20019,19 +22646,28 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 
 def build_qsa_idx_score_tree_srcs(BUDGET: int, CR: int, IDX_H: int, IDX_HD: int, ROPE_DIM: int,
                                   MAX_BLKS: int, RING_SIZE: int, eps: float, T_per_req: int = 8,
-                                  rope_slot_stride: int = 0) -> tuple[str, str, str, str]:
+                                  rope_slot_stride: int = 0, with_hist: bool = False,
+                                  nbins: int = 1024, shift: int = 21) -> tuple[str, str, str, str]:
   is_dpl4_h4 = 1 if (IDX_HD == 128 and IDX_H == 4) else 0
   rs_tag = f"_rs{int(rope_slot_stride)}" if int(rope_slot_stride) > 0 else ""
+  h_tag = f"_h{nbins}" if with_hist else ""
+  hist_param = "\n    unsigned int* __restrict__ global_hist," if with_hist else ""
+  hist_stmt = (
+    f"\n    unsigned int bits = (total <= 0.0f) ? 0u : __float_as_uint(total);\n"
+    f"    atomicAdd(&global_hist[(unsigned long long)bt * {nbins} + (bits >> {shift})], 1u);"
+    if with_hist else ""
+  )
   name_c = f"q4_qsa_idx_score_tc_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{MAX_BLKS}_t{T_per_req}"
   src_c = _QSA_IDX_SCORE_TREE_COMM_TMPL.format(
     name=name_c, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, MAX_BLKS=MAX_BLKS,
     T_PER_REQ=T_per_req, IS_DPL4_H4=is_dpl4_h4, inv_sqrt=repr(float(IDX_HD ** -0.5)),
   )
-  name_e = f"q4_qsa_idx_score_ex_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{ROPE_DIM}_{MAX_BLKS}_r{RING_SIZE}_t{T_per_req}{rs_tag}"
+  name_e = f"q4_qsa_idx_score_ex_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{ROPE_DIM}_{MAX_BLKS}_r{RING_SIZE}_t{T_per_req}{rs_tag}{h_tag}"
   src_e = _QSA_IDX_SCORE_TREE_EXTRA_TMPL.format(
     name=name_e, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, ROPE_DIM=ROPE_DIM,
     ROPE_SLOT_STRIDE=int(rope_slot_stride), MAX_BLKS=MAX_BLKS, RING_SIZE=RING_SIZE,
     T_PER_REQ=T_per_req, eps=repr(float(eps)), inv_sqrt=repr(float(IDX_HD ** -0.5)),
+    hist_param=hist_param, hist_stmt=hist_stmt,
   )
   return name_c, src_c, name_e, src_e
 
@@ -20069,6 +22705,8 @@ def cuda_qsa_indexer_topk_tree(
     pos_buf: Tensor, tree_meta: Tensor,
     indexer_budget: int, compress_ratio: int, idx_n_heads: int, idx_head_dim: int,
     rope_dim: int, eps: float = 1e-6,
+    scratch: dict[tuple, dict[str, Tensor]] | None = None,
+    scratch_key: object = 0,
 ) -> tuple[Tensor, Tensor]:
   """Tree QSA Indexer scoring committed blocks + dynamic speculative tree blocks + Radix Top-K."""
   dev = iq.device
@@ -20086,9 +22724,42 @@ def cuda_qsa_indexer_topk_tree(
   ikn_c = _as_contig(idx_k_norm, dtypes.float32)
   rc_c = _as_contig(rope_cos, dtypes.float32)
   rs_c = _as_contig(rope_sin, dtypes.float32)
-  idx_scores_buf = Tensor.empty((BT, max_blocks), dtype=dtypes.float32, device=dev)
   sel_blocks_buf = Tensor.empty((BT, block_topk), dtype=dtypes.int32, device=dev)
   sel_meta_buf = Tensor.empty((BT, 2), dtype=dtypes.int32, device=dev)
+
+  if 2 <= T <= 8 and idx_n_heads == 4 and block_topk <= 512:
+    _, _, name_e, src_e = build_qsa_idx_score_tree_srcs(
+      indexer_budget, compress_ratio, idx_n_heads, idx_head_dim, rope_dim,
+      max_blocks, ring_size, eps, T_per_req=T, rope_slot_stride=rope_slot_stride,
+      with_hist=True, nbins=1024, shift=21,
+    )
+    lib_e = _compile_cuda(dev, name_e, src_e)
+    extra_blks = ceildiv(T + compress_ratio - 1, compress_ratio)
+    est_e = Estimates(ops=BT * extra_blks * idx_n_heads * idx_head_dim * 4, mem=BT * extra_blks * idx_head_dim * 4)
+
+    def _run_tree_extra(scores_t: Tensor, gh_t: Tensor) -> tuple[Tensor, Tensor]:
+      def fxn_e(*uops: UOp) -> UOp:
+        lidx = UOp.special(idx_head_dim, "lidx0")
+        gidx0 = UOp.special(extra_blks, "gidx0")
+        gidx1 = UOp.special(BT, "gidx1")
+        sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name_e, estimates=est_e))
+        return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src_e), UOp(Ops.BINARY, arg=lib_e)))
+
+      res_e = scores_t.custom_kernel(
+        gh_t, iq_c, idx_k_ring, tree_ikv_buf, ikn_c, rc_c, rs_c, pos_buf, tree_meta, fxn=fxn_e,
+      )
+      return res_e[0], res_e[1]
+
+    return _launch_qsa_par_decode_topk(
+      iq_c, idx_k_blk_cache, pos_buf,
+      indexer_budget, compress_ratio, idx_n_heads, idx_head_dim,
+      B=B, T=T, max_blocks=max_blocks, block_topk=block_topk,
+      idx_scores_buf=None, sel_blocks_buf=sel_blocks_buf, sel_meta_buf=sel_meta_buf,
+      batch_meta=True, tree_extra_fn=_run_tree_extra, tree_meta=tree_meta,
+      scratch=scratch, scratch_key=scratch_key,
+    )
+
+  idx_scores_buf = Tensor.empty((BT, max_blocks), dtype=dtypes.float32, device=dev)
 
   name_c, src_c, name_e, src_e = build_qsa_idx_score_tree_srcs(
     indexer_budget, compress_ratio, idx_n_heads, idx_head_dim, rope_dim,
@@ -20829,6 +23500,27 @@ def get_kernel_sources() -> dict[str, str]:
     "df2_qsa_tr_cm_ring_t4": build_qsa_tree_commit_ring_src(4, 128, 1040)[1],
     "df2_taps_tr_cm": build_taps_tree_commit_src(8, 5, 2048)[1],
     "df2_taps_tr_cm_t4": build_taps_tree_commit_src(4, 5, 2048)[1],
+    # Step 1: 1M decode/verify parallel QSA indexer + top-k
+    "qsa_par_dec_1m_zero": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1)["zero"][1],
+    "qsa_par_dec_1m_sc_t1": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1)["score"][1],
+    "qsa_par_dec_1m_sc_t1_sl": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1, use_slot_id=True)["score"][1],
+    "qsa_par_dec_1m_sc_t1_psp": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1, per_slot_pos=True)["score"][1],
+    "qsa_par_dec_1m_ht_t1": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1)["hist_thr"][1],
+    "qsa_par_dec_1m_flt": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1)["filter"][1],
+    "qsa_par_dec_1m_fin": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=1, B=1)["finish"][1],
+    "qsa_par_dec_1m_sc_t4_bm": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=4, B=1, batch_meta=True)["score"][1],
+    "qsa_par_dec_1m_ht_t4_bm": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=4, B=1, batch_meta=True)["hist_thr"][1],
+    "qsa_par_dec_1m_sc_t8_bm": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=8, B=1, batch_meta=True)["score"][1],
+    "qsa_par_dec_1m_sc_t8_tr": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=8, B=1, batch_meta=True, is_tree=True)["score"][1],
+    "qsa_par_dec_1m_ht_t8_tr": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=8, B=1, batch_meta=True, is_tree=True)["hist_thr"][1],
+    "qsa_par_dec_1m_ex_t8_tr": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 262144, 1040, 1e-6, T_per_req=8, with_hist=True, nbins=1024, shift=21)[3],
+    # Step 2: 1M filtered FP16-TC prefill QSA indexer + top-k
+    "qsa_pf_flt_1m_conv": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["conv"][1],
+    "qsa_pf_flt_1m_pilot_tc": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["pilot_tc"][1],
+    "qsa_pf_flt_1m_pilot_thr": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["pilot_thr"][1],
+    "qsa_pf_flt_1m_score_flt": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["score_flt"][1],
+    "qsa_pf_flt_1m_cand_topk": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["cand_topk"][1],
+    "qsa_pf_flt_1m_fallback": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["fallback"][1],
   }
   out.update(get_bf16x_kernel_sources())
   return out

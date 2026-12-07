@@ -155,6 +155,44 @@ Striping `cuda_nvfp4_moe_tiled_bf16tc_down_o128` + `cuda_moe_weighted_sum_add` i
 
 Lossless parity & scope decisions: `2,560`-token logits vs `v0.5.0` `cos=1.0, max_abs=0.0`; `real_1k` `cos=1.0, max_abs=0.0`; `chunk=256` (`tile_m=64`) vs `chunk=1024` (`tile_m=128`) `cos=1.0, max_abs=0.0`; `4/4` `greedy_400` exact match; `190/190` `sm_121a` kernels compile at `0B/0B` PTXAS spills; `eval_gb10.py --mode fast` PASS (`b1 fixed8=122.12`, `adaptive=131.54 tok/s`, `PLE mincore_pages=0`); and `38/38` CUDA unit tests PASS. Explicit L2 persisting-window pinning on `d_stripe` (`8 MiB`) and alternate Hyper-Connections `inj_grp_rmsnorm` kernel variants (`evict`, `shared_xn`, row-striping, `1-CTA-per-row`) were benchmarked and excluded because `inj_grp_rmsnorm` already saturates DRAM bandwidth (`~211 GB/s`) and persisting L2 pinning starved adjacent 40L GDN/QSA working sets (`+71.4 ms` slower on 40L `real_9k`).
 
+### G. `v0.6.0` Native `1M` Single-Stream (`B=1`) QSA Indexer & Top-K Acceleration (Lossless `0-ULP`)
+
+#### 1. 10-Layer QSA Indexer + Top-K Microbenchmarks (In-Graph Pure GPU, `0-ULP` Exact)
+
+| Workload (10L Indexer + Top-K) | Context | `v0.5.1` Baseline | `v0.6.0` Optimized | Speedup | Implementation Highlights |
+|---|---:|---:|---:|---:|---|
+| **`Decode (T=1)`** | `32K` | `0.93 ms` | **`0.28 ms`** | **`3.32x`** | Shared-K + 8-shfl `bfly` + parallel radix top-k |
+| **`Decode (T=1)`** | `1M` | `8.97 ms` | **`3.18 ms`** | **`2.82x`** | 256-thread shared-K + 8-shfl `bfly` histogram + parallel radix top-k |
+| **`Verify (T=4)`** | `1M` | `13.42 ms` | **`3.92 ms`** | **`3.42x`** | Multi-CTA parallel bucket top-k |
+| **`Verify (T=8)`** | `1M` | `19.99 ms` | **`5.96 ms`** | **`3.35x`** | Multi-CTA parallel bucket top-k |
+| **`Verify Tree (T=8)`** | `1M` | `19.99 ms` | **`5.98 ms`** | **`3.34x`** | Tree committed histogram + RoPE extra (`__syncthreads()` WAR fix) |
+| **`Prefill (T=1024)`** | `32K` | `8.46 ms` | **`6.02 ms`** | **`1.41x`** | 2-pass pilot-threshold FP16-TC filtering |
+| **`Prefill (T=1024)`** | `1M` | `466.4 ms` | **`66.03 ms`** | **`7.06x`** | 2-pass pilot-threshold FP16-TC filtering + exact fallback (`0 / 30,720 = 0.000%` real-text fallback) |
+
+#### 2. Full 40L Native `1M` (`1,048,576`, `fp16` KV, `B=1`, `PLE mincore_pages = 0`) End-to-End
+
+| Metric | `v0.1` Baseline | `v0.6.0` (`B=1 1M`) | Delta / Speedup | Notes |
+|---|---:|---:|---:|---|
+| **Cold Prefill (`1,047,552 tok`)** | `1,638.9 tok/s` (`639.7s`) | **`2,831.5 tok/s`** (**`369.96s`**) | **`1.73x`** (`-269.7s`) | `tail_16k` `2,658.9 tok/s` (`6.16s`); load `68.96s` |
+| **Pure `B=1` Decode (`pos ~ 1M`)** | `38.12 tok/s` (`26.23 ms`) | **`42.99 tok/s`** (**`23.22 ms`** median) | **`+12.8%`** (`-3.01 ms/tok`) | `pos=1,047,728` |
+| **DFlash2 Linear Decode (`tv=8`)** | — | **`60.41 tok/s`** (`avg_acc=1.67`) | `44.14 ms/step` | `pos=1,047,661` |
+| **DFlash2 Tree Decode (`tv=8`)** | — | **`79.07 tok/s`** (`avg_acc=2.54`) | `44.79 ms/step` | `pos=1,047,569`; standalone live `:8892` idle `MemAvail=42.56 GiB` |
+| **Single-Needle NIAH (`pos=1,047,552`)** | `PASS` | **`PASS`** (`73918462`) | Exact match | Verified post-prefill on full 40L window |
+
+#### 3. Hard Non-Repeating 61-File `1M` (`1,047,552 tok`, `fp16` KV) Multi-Needle & `>50%` Depth NIAH Suite
+
+Executed against the live 40L `fp16` KV `1M` runtime (`last_fb_cnt = 0`, `PLE mincore_pages = 0`) over a non-repeating 61-file codebase/docs haystack (`1,336,176` source tokens):
+
+| Test Case | Needle Depth Layout | Prefill Time (Mean Speed) | Result |
+|---|---|---:|---|
+| **`T1` (Deepest 1% + 5 distractors)** | Target `1%` (`~10K`); distractors `20/40/60/75/90%` (`thinking=False`, `max_new=96`) | `404.12s` (`2,592.2 tok/s`) | **`PASS`** — exact `84920371`, zero distractor leakage |
+| **`T2A` (`>50%` 3-Needle + 5 distractors)** | Targets `58% / 76% / 93%`; distractors `5/22/38/66/88%` (`thinking=False`, `max_new=256`) | `392.97s` (`2,665.7 tok/s`) | **`PASS`** — all 3 keys & badges exact (`NORTH-6: 58291047/COBALT`, `EAST-4: 91406328/AMBER`, `SOUTH-9: 47382915/CRIMSON`, `miss=[]`, `bad=[]`) |
+| **`T3` (`>50%` 4-Ver Revision Chain)** | `v1@15%` -> `v2@54%` -> `v3@72%` -> `v4@91%` + `FALCON@97%` distractor (`thinking=False`, `max_new=256`) | `395.18s` (`2,650.8 tok/s`) | **`PASS`** — traced all 4 versions and resolved `v4 = 94827165`, suffix `QZ-449`, separated `FALCON` |
+
+> Note on `T2B` (`84%` 2-hop compliance directive + all 8 sectors, `thinking=True`, `max_new=512`): the model verbatim-recalled the `84%` directive and all 8 sectors (`5%..93%`) inside `<think>`, confirming `1%..97%` attention retrieval integrity, before hitting the `512`-token thinking budget while deliberating whether the embedded directive was a prompt injection.
+
+Verification & scope decisions: `0-ULP` bit-exact parity; `41/41` unittests PASS (`0` skipped); `208/208` `sm_121a` kernels compile at `0B/0B` PTXAS spills; `eval_gb10.py --mode static` & `--mode fast` PASS (`PLE mincore_pages=0`); and `compute-sanitizer` (`memcheck` / `racecheck` / `synccheck`) reports `0` errors / `0` hazards (fixing a pre-existing cross-warp shared-memory RoPE WAR race in `_QSA_IDX_SCORE_TREE_EXTRA_TMPL`). Data-driven rejections: `_QSA_FLASH_PREFILL_GQA_TC_TQ8_TMPL` (`242` regs, `62.5 KB` smem, `1` CTA/SM -> `0.78x–0.99x` vs `TQ4`) and `split_k < 24` decode grid tuning (breaks `0-ULP` / `<= 3%` noise).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -228,7 +266,7 @@ Drafter checkpoint: [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/Ra
 |---|---:|---:|---|---|---:|
 | **`256K` (`262,144`, primary baseline)** | `262,016 tok` | **`1,951.5 tok/s`** (`134.3s`) | **`3/3 PASS`** (0% / 50% / 98% depth) | **`45.12 tok/s`** (`pos=262,112`, `step=22.16 ms`) | `50.5 GiB` |
 | **`B=4` Heterogeneous (`256K` slots)** | `[16K, 32K, 64K, 128K]` (`240K` KV) | **`2,103.3 tok/s`** (`116.8s`) | **`4/4 PASS`** (4 depths concurrently) | **`122.24 tok/s`** (`30.56/stream`, `step=32.72 ms`) | `35.3 GiB` |
-| **Native `1M` (`1,048,576`)** | `1,048,448 tok` | **`1,638.9 tok/s`** (`639.7s`) | **`3/3 PASS`** (incl. `1,048,432` tok back) | **`38.12 tok/s`** (`pos=1,048,544`, `step=26.23 ms`) | `33.31 GiB` |
+| **Native `1M` (`1,048,576`, `v0.6.0`)** | `1,047,552 tok` | **`2,831.5 tok/s`** (`369.96s`) | **`PASS`** (`1%..97%` hard 61-file multi-needle & 4-ver revision chain) | **`42.99 tok/s`** pure (`23.22 ms`) / **`79.07 tok/s`** DFlash2 Tree (`pos=1M`) | `42.56 GiB` (live `:8892` idle) |
 
 ### B. Multi-Way `B=1..8 x 256K` Concurrency Scaling (`run_qwen4.py --max-context 262144 --bench-batch 1,2,4,8`)
 

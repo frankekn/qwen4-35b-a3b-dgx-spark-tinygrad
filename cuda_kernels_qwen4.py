@@ -20658,6 +20658,30 @@ __device__ __forceinline__ int df2_sample_cat64(
   int cand_val = (pick < 32) ? i0 : i1;
   return __shfl_sync(0xffffffffu, cand_val, pick & 31);
 }
+
+__device__ __forceinline__ int df2_next_in_think(
+    int in_think, int tok, int close_id, int open_id) {
+  if (in_think) {
+    if (close_id >= 0 && tok == close_id) return 0;
+  } else {
+    if (open_id >= 0 && tok == open_id) return 1;
+  }
+  return in_think;
+}
+
+__device__ __forceinline__ int df2_filter_row_t(
+    const float* __restrict__ topv_row,
+    const int* __restrict__ topi_row,
+    int k_out, int top_k, float temp, float min_p, float top_p,
+    int lane, float* __restrict__ sh_p_out, int* __restrict__ sh_id_out) {
+  if (temp <= 0.0f || top_k == 1) {
+    if (lane == 0) { sh_id_out[0] = topi_row[0]; sh_p_out[0] = 1.0f; }
+    __syncwarp();
+    return 1;
+  }
+  float inv_t = (temp > 1e-30f) ? (1.0f / temp) : 1e30f;
+  return df2_filter_row(topv_row, topi_row, k_out, top_k, inv_t, min_p, top_p, lane, sh_p_out, sh_id_out);
+}
 """
 
 
@@ -20675,10 +20699,11 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   constexpr int DEPTH = T_V - 1;
   constexpr int K_OUT = {K_OUT};
   constexpr int Q_W = {Q_W};
+  constexpr int P_STRIDE = {P_STRIDE};
 
   int r = blockIdx.x;
   int lane = threadIdx.x;
-  const int* pr = params + r * 9;
+  const int* pr = params + r * P_STRIDE;
   int slot_id = pr[0];
   int anchor = pr[1];
   int* packed = packed_out + r * (T_V + 1);
@@ -20697,8 +20722,13 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   int has_q = pr[6];
   unsigned int seed_lo = static_cast<unsigned int>(pr[7]);
   unsigned int seed_hi = static_cast<unsigned int>(pr[8]);
+  float alt_temp = (P_STRIDE >= 13) ? __int_as_float(pr[9]) : temp;
+  int init_in_think = (P_STRIDE >= 13) ? pr[10] : 0;
+  int think_close_id = (P_STRIDE >= 13) ? pr[11] : -1;
+  int think_open_id = (P_STRIDE >= 13) ? pr[12] : -1;
+  bool has_temp_switch = (P_STRIDE >= 13) && (alt_temp != temp) && (think_close_id >= 0 || think_open_id >= 0);
 
-  if (temp <= 0.0f || top_k == 1) {{
+  if ((temp <= 0.0f && (!has_temp_switch || alt_temp <= 0.0f)) || top_k == 1) {{
     if (lane == 0) {{
       int keep = 0;
       int tok_out = 0;
@@ -20732,43 +20762,45 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   __shared__ int sh_qid[Q_W];
   __shared__ float sh_qp[Q_W];
 
-  float inv_t = (temp > 1e-30f) ? (1.0f / temp) : 1e30f;
   float w_cur = 1.0f;
+  int cur_in_think = init_in_think;
   if (lane == 0) sh_w[0] = 1.0f;
   __syncwarp();
 
   for (int k = 0; k < DEPTH; ++k) {{
+    float temp_k = (!has_temp_switch || cur_in_think == init_in_think) ? temp : alt_temp;
+    int tok = cand_toks[r * T_V + (k + 1)];
     if (w_cur <= 0.0f) {{
       if (lane == 0) {{ sh_kuse[k] = 0; sh_w[k + 1] = 0.0f; }}
       __syncwarp();
-      continue;
-    }}
-    int ku = df2_filter_row(
-      topv + ((unsigned long long)r * T_V + k) * K_OUT,
-      topi + ((unsigned long long)r * T_V + k) * K_OUT,
-      K_OUT, top_k, inv_t, min_p, top_p, lane, sh_p[k], sh_id[k]
-    );
-    if (lane == 0) sh_kuse[k] = ku;
-    int tok = cand_toks[r * T_V + (k + 1)];
-    int j0 = lane, j1 = lane + 32;
-    float px0 = (j0 < ku && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
-    float px1 = (j1 < ku && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
-    float px = df2_warp_sum(px0 + px1);
+    }} else {{
+      int ku = df2_filter_row_t(
+        topv + ((unsigned long long)r * T_V + k) * K_OUT,
+        topi + ((unsigned long long)r * T_V + k) * K_OUT,
+        K_OUT, top_k, temp_k, min_p, top_p, lane, sh_p[k], sh_id[k]
+      );
+      if (lane == 0) sh_kuse[k] = ku;
+      int j0 = lane, j1 = lane + 32;
+      float px0 = (j0 < ku && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
+      float px1 = (j1 < ku && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
+      float px = df2_warp_sum(px0 + px1);
 
-    float qx = 1.0f;
-    if (has_q != 0) {{
-      float qp = 0.0f;
-      if (lane < Q_W) {{
-        unsigned long long qo = ((unsigned long long)r * DEPTH + k) * Q_W + lane;
-        if (cids[qo] == tok) qp = cprobs[qo];
+      float qx = 1.0f;
+      if (has_q != 0) {{
+        float qp = 0.0f;
+        if (lane < Q_W) {{
+          unsigned long long qo = ((unsigned long long)r * DEPTH + k) * Q_W + lane;
+          if (cids[qo] == tok) qp = cprobs[qo];
+        }}
+        qx = df2_warp_sum(qp);
       }}
-      qx = df2_warp_sum(qp);
+      if (lane == 0) {{
+        w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
+        sh_w[k + 1] = w_cur;
+      }}
+      w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
     }}
-    if (lane == 0) {{
-      w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
-      sh_w[k + 1] = w_cur;
-    }}
-    w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
+    if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok, think_close_id, think_open_id);
   }}
 
   uint4 rnd_lane = df2_philox4x32_10(
@@ -20783,10 +20815,11 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   int next_token = 0;
   if (u_all < sh_w[DEPTH]) {{
     keep = DEPTH;
-    int ku_b = df2_filter_row(
+    float temp_b = (!has_temp_switch || cur_in_think == init_in_think) ? temp : alt_temp;
+    int ku_b = df2_filter_row_t(
       topv + ((unsigned long long)r * T_V + DEPTH) * K_OUT,
       topi + ((unsigned long long)r * T_V + DEPTH) * K_OUT,
-      K_OUT, top_k, inv_t, min_p, top_p, lane, sh_res, sh_bon_id
+      K_OUT, top_k, temp_b, min_p, top_p, lane, sh_res, sh_bon_id
     );
     int j0 = lane, j1 = lane + 32;
     float p0 = (j0 < ku_b) ? sh_res[j0] : 0.0f;
@@ -20858,14 +20891,15 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
 """
 
 
-def build_dflash2_accept_block_src(tv: int, k_out: int = 64, q_w: int = 16) -> tuple[str, str]:
+def build_dflash2_accept_block_src(tv: int, k_out: int = 64, q_w: int = 16, p_stride: int = 9) -> tuple[str, str]:
   tv_i = int(tv)
   k_i = int(k_out)
   qw_i = int(q_w)
-  assert 2 <= tv_i <= 16 and 1 <= k_i <= 64 and 1 <= qw_i <= 32
-  name = f"q4_df2_accept_t{tv_i}_k{k_i}_q{qw_i}"
+  ps_i = int(p_stride)
+  assert 2 <= tv_i <= 16 and 1 <= k_i <= 64 and 1 <= qw_i <= 32 and ps_i in (9, 13)
+  name = f"q4_df2_accept_t{tv_i}_k{k_i}_q{qw_i}" + ("" if ps_i == 9 else f"_p{ps_i}")
   src = _DFLASH2_ACCEPT_HELPERS + _DFLASH2_ACCEPT_BLOCK_TMPL.format(
-    name=name, T_V=tv_i, K_OUT=k_i, Q_W=qw_i,
+    name=name, T_V=tv_i, K_OUT=k_i, Q_W=qw_i, P_STRIDE=ps_i,
   )
   return name, src
 
@@ -20886,10 +20920,11 @@ def cuda_dflash2_accept_block(
   B, T_V = int(cand_toks.shape[0]), int(cand_toks.shape[1])
   K_OUT = int(topv.shape[-1])
   Q_W = int(cids.shape[-1])
-  assert int(params.shape[0]) == B and int(params.shape[1]) == 9
+  p_stride = int(params.shape[1])
+  assert int(params.shape[0]) == B and p_stride in (9, 13)
   assert int(packed_out.shape[0]) == B and int(packed_out.shape[1]) == T_V + 1
   assert int(ingest_meta.shape[0]) == B and int(ingest_meta.shape[1]) == 4
-  name, src = build_dflash2_accept_block_src(T_V, k_out=K_OUT, q_w=Q_W)
+  name, src = build_dflash2_accept_block_src(T_V, k_out=K_OUT, q_w=Q_W, p_stride=p_stride)
   lib = _compile_cuda(dev, name, src)
   est = Estimates(ops=B * T_V * K_OUT * 12, mem=B * T_V * K_OUT * 8)
 
@@ -20919,10 +20954,11 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   constexpr int DEPTH = T_V - 1;
   constexpr int K_OUT = {K_OUT};
   constexpr int Q_W = {Q_W};
+  constexpr int P_STRIDE = {P_STRIDE};
 
   int r = blockIdx.x;
   int lane = threadIdx.x;
-  const int* pr = params + r * 9;
+  const int* pr = params + r * P_STRIDE;
   int slot_id = pr[0];
   int anchor = pr[1];
   int* packed = packed_out + r * (T_V + 3);
@@ -20945,6 +20981,11 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   int has_q = pr[6];
   unsigned int seed_lo = static_cast<unsigned int>(pr[7]);
   unsigned int seed_hi = static_cast<unsigned int>(pr[8]);
+  float alt_temp = (P_STRIDE >= 13) ? __int_as_float(pr[9]) : temp;
+  int init_in_think = (P_STRIDE >= 13) ? pr[10] : 0;
+  int think_close_id = (P_STRIDE >= 13) ? pr[11] : -1;
+  int think_open_id = (P_STRIDE >= 13) ? pr[12] : -1;
+  bool has_temp_switch = (P_STRIDE >= 13) && (alt_temp != temp) && (think_close_id >= 0 || think_open_id >= 0);
 
   __shared__ int ch_cnt[8];
   __shared__ int ch_idx[64];
@@ -20962,7 +21003,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   }}
   __syncwarp();
 
-  if (temp <= 0.0f || top_k == 1) {{
+  if ((temp <= 0.0f && (!has_temp_switch || alt_temp <= 0.0f)) || top_k == 1) {{
     if (lane == 0) {{
       int cur = 0;
       int n_acc = 0;
@@ -21000,7 +21041,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   __shared__ float sh_qp[Q_W];
   __shared__ int sh_chain[T_V];
 
-  float inv_t = (temp > 1e-30f) ? (1.0f / temp) : 1e30f;
+  int cur_in_think = init_in_think;
   int cur = 0;
   int n_acc = 0;
   int path_pack = 0;
@@ -21025,37 +21066,40 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
 
     if (is_chain) {{
       float w_cur = 1.0f;
+      int chain_in_think = cur_in_think;
       if (lane == 0) sh_w[0] = 1.0f;
       __syncwarp();
       for (int k = 0; k < c_len; ++k) {{
         int node_k = sh_chain[k];
+        int child_k = sh_chain[k + 1];
+        int tok = tree_toks[r * T_V + child_k];
+        float temp_k = (!has_temp_switch || chain_in_think == init_in_think) ? temp : alt_temp;
         if (w_cur <= 0.0f || node_k >= DEPTH) {{
           if (lane == 0) {{ sh_kuse[k] = 0; sh_w[k + 1] = 0.0f; }}
           __syncwarp();
-          continue;
+        }} else {{
+          int ku_k = df2_filter_row_t(
+            topv + ((unsigned long long)r * T_V + node_k) * K_OUT,
+            topi + ((unsigned long long)r * T_V + node_k) * K_OUT,
+            K_OUT, top_k, temp_k, min_p, top_p, lane, sh_p[k], sh_id[k]
+          );
+          if (lane == 0) sh_kuse[k] = ku_k;
+          float px0 = (j0 < ku_k && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
+          float px1 = (j1 < ku_k && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
+          float px = df2_warp_sum(px0 + px1);
+          float qp = 0.0f;
+          if (lane < Q_W) {{
+            unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
+            if (cids[qo] == tok) qp = cprobs[qo];
+          }}
+          float qx = df2_warp_sum(qp);
+          if (lane == 0) {{
+            w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
+            sh_w[k + 1] = w_cur;
+          }}
+          w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
         }}
-        int ku_k = df2_filter_row(
-          topv + ((unsigned long long)r * T_V + node_k) * K_OUT,
-          topi + ((unsigned long long)r * T_V + node_k) * K_OUT,
-          K_OUT, top_k, inv_t, min_p, top_p, lane, sh_p[k], sh_id[k]
-        );
-        if (lane == 0) sh_kuse[k] = ku_k;
-        int child_k = sh_chain[k + 1];
-        int tok = tree_toks[r * T_V + child_k];
-        float px0 = (j0 < ku_k && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
-        float px1 = (j1 < ku_k && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
-        float px = df2_warp_sum(px0 + px1);
-        float qp = 0.0f;
-        if (lane < Q_W) {{
-          unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
-          if (cids[qo] == tok) qp = cprobs[qo];
-        }}
-        float qx = df2_warp_sum(qp);
-        if (lane == 0) {{
-          w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
-          sh_w[k + 1] = w_cur;
-        }}
-        w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
+        if (has_temp_switch) chain_in_think = df2_next_in_think(chain_in_think, tok, think_close_id, think_open_id);
       }}
 
       uint4 rnd_blk = df2_philox4x32_10(
@@ -21071,10 +21115,11 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
       if (u_all < sh_w[c_len]) {{
         keep = c_len;
         int leaf_nd = sh_chain[c_len];
-        int ku_b = df2_filter_row(
+        float temp_b = (!has_temp_switch || chain_in_think == init_in_think) ? temp : alt_temp;
+        int ku_b = df2_filter_row_t(
           topv + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
           topi + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
-          K_OUT, top_k, inv_t, min_p, top_p, lane, sh_res, sh_bon_id
+          K_OUT, top_k, temp_b, min_p, top_p, lane, sh_res, sh_bon_id
         );
         float pb0 = (j0 < ku_b) ? sh_res[j0] : 0.0f;
         float pb1 = (j1 < ku_b) ? sh_res[j1] : 0.0f;
@@ -21139,10 +21184,28 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
       break;
     }}
 
-    int ku = df2_filter_row(
+    float cur_temp = (!has_temp_switch || cur_in_think == init_in_think) ? temp : alt_temp;
+    if (cur_temp <= 0.0f) {{
+      int tok = topi[((unsigned long long)r * T_V + cur) * K_OUT];
+      if (lane == 0) packed[3 + step] = tok;
+      int matched = -1;
+      int nc = ch_cnt[cur];
+      for (int ci = 0; ci < nc; ++ci) {{
+        int ch = ch_idx[cur * 8 + ci];
+        if (tree_toks[r * T_V + ch] == tok) {{ matched = ch; break; }}
+      }}
+      if (matched < 0) break;
+      n_acc += 1;
+      cur = matched;
+      path_pack |= (cur & 7) << (3 * n_acc);
+      if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok, think_close_id, think_open_id);
+      continue;
+    }}
+
+    int ku = df2_filter_row_t(
       topv + ((unsigned long long)r * T_V + cur) * K_OUT,
       topi + ((unsigned long long)r * T_V + cur) * K_OUT,
-      K_OUT, top_k, inv_t, min_p, top_p, lane, sh_p[0], sh_id[0]
+      K_OUT, top_k, cur_temp, min_p, top_p, lane, sh_p[0], sh_id[0]
     );
     float p0 = (j0 < ku) ? sh_p[0][j0] : 0.0f;
     float p1 = (j1 < ku) ? sh_p[0][j1] : 0.0f;
@@ -21179,6 +21242,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
           n_acc += 1;
           cur = ch;
           path_pack |= (cur & 7) << (3 * n_acc);
+          if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok_c, think_close_id, think_open_id);
           matched = true;
           break;
         }}
@@ -21222,6 +21286,20 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
       float u_bon = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_bon.x, 0));
       int tok_bon = df2_sample_cat64(p0, p1, i0, i1, ku, u_bon, lane);
       if (lane == 0) packed[3 + step] = tok_bon;
+      if (has_q == 0 && nc > 0) {{
+        int m_ch = -1;
+        for (int ci = 0; ci < nc; ++ci) {{
+          int ch = ch_idx[cur * 8 + ci];
+          if (tree_toks[r * T_V + ch] == tok_bon) {{ m_ch = ch; break; }}
+        }}
+        if (m_ch >= 0) {{
+          n_acc += 1;
+          cur = m_ch;
+          path_pack |= (cur & 7) << (3 * n_acc);
+          if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok_bon, think_close_id, think_open_id);
+          continue;
+        }}
+      }}
       break;
     }}
   }}
@@ -21237,14 +21315,15 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
 """
 
 
-def build_dflash2_accept_tree_src(tv: int, k_out: int = 64, q_w: int = 16) -> tuple[str, str]:
+def build_dflash2_accept_tree_src(tv: int, k_out: int = 64, q_w: int = 16, p_stride: int = 9) -> tuple[str, str]:
   tv_i = int(tv)
   k_i = int(k_out)
   qw_i = int(q_w)
-  assert tv_i in (4, 8) and 1 <= k_i <= 64 and 1 <= qw_i <= 32
-  name = f"q4_df2_accept_tree_t{tv_i}_k{k_i}_q{qw_i}"
+  ps_i = int(p_stride)
+  assert tv_i in (4, 8) and 1 <= k_i <= 64 and 1 <= qw_i <= 32 and ps_i in (9, 13)
+  name = f"q4_df2_accept_tree_t{tv_i}_k{k_i}_q{qw_i}" + ("" if ps_i == 9 else f"_p{ps_i}")
   src = _DFLASH2_ACCEPT_HELPERS + _DFLASH2_ACCEPT_TREE_TMPL.format(
-    name=name, T_V=tv_i, K_OUT=k_i, Q_W=qw_i,
+    name=name, T_V=tv_i, K_OUT=k_i, Q_W=qw_i, P_STRIDE=ps_i,
   )
   return name, src
 
@@ -21267,13 +21346,14 @@ def cuda_dflash2_accept_tree(
   B, T_V = int(tree_toks.shape[0]), int(tree_toks.shape[1])
   K_OUT = int(topv.shape[-1])
   Q_W = int(cids.shape[-1])
+  p_stride = int(params.shape[1])
   assert T_V in (4, 8) and int(tree_meta.shape[0]) == B and int(tree_meta.shape[1]) == T_V
   assert int(topv.numel()) == B * T_V * K_OUT and int(topi.numel()) == B * T_V * K_OUT
-  assert int(params.shape[0]) == B and int(params.shape[1]) == 9
+  assert int(params.shape[0]) == B and p_stride in (9, 13)
   assert int(packed_out.shape[0]) == B and int(packed_out.shape[1]) == T_V + 3
   assert int(commit_meta_out.shape[0]) == B and int(commit_meta_out.shape[1]) == 4
   assert int(ingest_meta_out.shape[0]) == B and int(ingest_meta_out.shape[1]) == 4
-  name, src = build_dflash2_accept_tree_src(T_V, k_out=K_OUT, q_w=Q_W)
+  name, src = build_dflash2_accept_tree_src(T_V, k_out=K_OUT, q_w=Q_W, p_stride=p_stride)
   lib = _compile_cuda(dev, name, src)
   est = Estimates(ops=B * T_V * K_OUT * 14, mem=B * T_V * K_OUT * 8)
 
@@ -23456,6 +23536,8 @@ def get_kernel_sources() -> dict[str, str]:
     "qsa_fa_nvfp4_bm_t4": build_qsa_flash_attn_src(16, 2, 256, 262144, 4, 512, T_per_req=4, batch_meta=True, kv_format="nvfp4")[1],
     "df2_accept_block_t4_k64": build_dflash2_accept_block_src(4, k_out=64, q_w=16)[1],
     "df2_accept_block_t8_k64": build_dflash2_accept_block_src(8, k_out=64, q_w=16)[1],
+    "df2_accept_block_t4_k64_p13": build_dflash2_accept_block_src(4, k_out=64, q_w=16, p_stride=13)[1],
+    "df2_accept_block_t8_k64_p13": build_dflash2_accept_block_src(8, k_out=64, q_w=16, p_stride=13)[1],
     "bf16_gemm_ex_16x32_257": build_bf16_gemm_exact_src(1024, 257, 2048, 1.0, "none", has_pb=True)[1],
     "bf16_gemm_ex_32x16_8192": build_bf16_gemm_exact_src(1024, 8192, 2048, 1.0, "none", has_pb=True)[1],
     "bf16_gemm_tc_64x64_257": build_bf16_gemm_tc_src(1024, 257, 2048, 1.0, "none", has_pb=True)[1],
@@ -23475,6 +23557,8 @@ def get_kernel_sources() -> dict[str, str]:
     "df2_tree_sel_cap0_ks7_b4": build_dflash2_top16_tree_srcs(248320, 248320, 0.0, keys_stride=7, block=4)[5],
     "df2_accept_tree_t4_k64": build_dflash2_accept_tree_src(4, k_out=64, q_w=16)[1],
     "df2_accept_tree_t8_k64": build_dflash2_accept_tree_src(8, k_out=64, q_w=16)[1],
+    "df2_accept_tree_t4_k64_p13": build_dflash2_accept_tree_src(4, k_out=64, q_w=16, p_stride=13)[1],
+    "df2_accept_tree_t8_k64_p13": build_dflash2_accept_tree_src(8, k_out=64, q_w=16, p_stride=13)[1],
     "df2_conv1d_tree_d1_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 1, 12352)[1],
     "df2_conv1d_tree_d1_t4_b4": build_causal_conv1d_silu_verify_tree_src(4, 4, 8192, 4, 1, 12352, state_t_v=8)[1],
     "df2_conv1d_tree_d3_t8_b4": build_causal_conv1d_silu_verify_tree_src(8, 4, 8192, 4, 3, 8192)[1],

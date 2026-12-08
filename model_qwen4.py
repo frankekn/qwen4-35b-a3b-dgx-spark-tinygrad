@@ -361,6 +361,57 @@ def _filtered_lists_from_topk(
   return i_list, probs
 
 
+def _next_in_thinking(
+  in_thinking: bool,
+  tid: int,
+  think_close_id: int | None,
+  think_open_id: int | None,
+) -> bool:
+  if in_thinking:
+    if think_close_id is not None and think_close_id >= 0 and tid == think_close_id:
+      return False
+  elif think_open_id is not None and think_open_id >= 0 and tid == think_open_id:
+    return True
+  return in_thinking
+
+
+def _extract_temp_switch(p: dict[str, Any]) -> tuple[float, float, bool, int | None, int | None]:
+  temp = float(p.get("temperature", 0.0))
+  raw_alt = p.get("alt_temperature")
+  alt_temp = temp if raw_alt is None else float(raw_alt)
+  in_thk = bool(p.get("in_thinking", False))
+  raw_tc = p.get("think_close_id")
+  raw_to = p.get("think_open_id")
+  tc = int(raw_tc) if (raw_tc is not None and int(raw_tc) >= 0) else None
+  to = int(raw_to) if (raw_to is not None and int(raw_to) >= 0) else None
+  if alt_temp == temp or (tc is None and to is None):
+    return temp, temp, in_thk, None, None
+  return temp, alt_temp, in_thk, tc, to
+
+
+def _block_pos_temperatures(
+  d_list: Sequence[int],
+  temperature: float,
+  alt_temperature: float | None,
+  in_thinking: bool,
+  think_close_id: int | None,
+  think_open_id: int | None,
+) -> list[float]:
+  t0 = float(temperature)
+  alt_t = t0 if alt_temperature is None else float(alt_temperature)
+  tc = int(think_close_id) if (think_close_id is not None and int(think_close_id) >= 0) else None
+  to = int(think_open_id) if (think_open_id is not None and int(think_open_id) >= 0) else None
+  init_thk = bool(in_thinking)
+  has_switch = (alt_t != t0) and (tc is not None or to is not None)
+  temps = [t0]
+  cur_thk = init_thk
+  for tid in d_list:
+    if has_switch:
+      cur_thk = _next_in_thinking(cur_thk, int(tid), tc, to)
+    temps.append(t0 if (not has_switch or cur_thk == init_thk) else alt_t)
+  return temps
+
+
 def _verify_dflash2_block_dist_fn(
   drafts: np.ndarray,
   get_target_dist: Callable[[int], tuple[list[int], list[float]]],
@@ -444,13 +495,24 @@ def _verify_dflash2_topk_block(
   drafts: np.ndarray, topv: np.ndarray, topi: np.ndarray,
   q_ids: np.ndarray | None, q_probs: np.ndarray | None,
   temperature: float, top_p: float, top_k: int, min_p: float, rng: np.random.Generator,
+  *,
+  alt_temperature: float | None = None,
+  in_thinking: bool = False,
+  think_close_id: int | None = None,
+  think_open_id: int | None = None,
 ) -> tuple[list[int], int]:
   """Sun et al., Block Verification (Algorithm 2), over GPU top-K target supports."""
-  return _verify_dflash2_block_dist_fn(
-    drafts,
-    lambda j: _filtered_lists_from_topk(topv[j], topi[j], temperature, top_p, top_k, min_p),
-    q_ids, q_probs, rng,
+  temps = _block_pos_temperatures(
+    drafts.tolist(), temperature, alt_temperature, in_thinking, think_close_id, think_open_id,
   )
+
+  def _dist_j(j: int) -> tuple[list[int], list[float]]:
+    tj = temps[j]
+    if tj <= 0.0:
+      return [int(topi[j, 0])], [1.0]
+    return _filtered_lists_from_topk(topv[j], topi[j], tj, top_p, top_k, min_p)
+
+  return _verify_dflash2_block_dist_fn(drafts, _dist_j, q_ids, q_probs, rng)
 
 
 def _certify_penalized_topk(
@@ -589,6 +651,11 @@ def _verify_dflash2_penalized_or_full_block(
   seen_tokens: set[int] | frozenset[int] | None,
   top_k_out: int,
   rng: np.random.Generator | None,
+  *,
+  alt_temperature: float | None = None,
+  in_thinking: bool = False,
+  think_close_id: int | None = None,
+  think_open_id: int | None = None,
 ) -> tuple[list[int], int]:
   """Verify DFlash2 drafts with uniform Block Verification across certified GPU top-K and full-vocab fallback.
 
@@ -598,6 +665,9 @@ def _verify_dflash2_penalized_or_full_block(
   """
   d_list = drafts.tolist()
   v_depth = len(d_list)
+  temps = _block_pos_temperatures(
+    d_list, temperature, alt_temperature, in_thinking, think_close_id, think_open_id,
+  )
   has_penalty = (seen_tokens is not None) and (rep_pen != 1.0 or pres_pen != 0.0)
   can_cert_dir = (rep_pen >= 1.0 and pres_pen >= 0.0 and top_k_out >= 1)
 
@@ -610,21 +680,21 @@ def _verify_dflash2_penalized_or_full_block(
     s_j.update(d_list[:pos])
     return s_j
 
-  if temperature <= 0.0:
-    def _greedy_tok(pos: int) -> int:
-      seen_j = _seen_at(pos)
-      if not has_penalty or not seen_j:
-        if top_k_out >= 1 and int(topi[pos, 0]) >= 0:
-          return int(topi[pos, 0])
-      elif can_cert_dir:
-        res = _certify_penalized_topk(
-          topv[pos], topi[pos], top_k=1, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=seen_j,
-        )
-        if res is not None:
-          return int(res[1][0])
-      logits_j = _apply_penalties(read_full_logits()[pos], rep_pen, pres_pen, seen_j)
-      return int(np.argmax(logits_j))
+  def _greedy_tok(pos: int) -> int:
+    seen_j = _seen_at(pos)
+    if not has_penalty or not seen_j:
+      if top_k_out >= 1 and int(topi[pos, 0]) >= 0:
+        return int(topi[pos, 0])
+    elif can_cert_dir:
+      res = _certify_penalized_topk(
+        topv[pos], topi[pos], top_k=1, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=seen_j,
+      )
+      if res is not None:
+        return int(res[1][0])
+    logits_j = _apply_penalties(read_full_logits()[pos], rep_pen, pres_pen, seen_j)
+    return int(np.argmax(logits_j))
 
+  if all(t <= 0.0 for t in temps):
     n_acc = 0
     emitted: list[int] = []
     for k in range(v_depth):
@@ -640,19 +710,22 @@ def _verify_dflash2_penalized_or_full_block(
   use_rng = np.random.default_rng() if rng is None else rng
 
   def _get_target_dist(pos: int) -> tuple[list[int], list[float]]:
+    t_pos = temps[pos]
+    if t_pos <= 0.0:
+      return [_greedy_tok(pos)], [1.0]
     if 1 <= top_k <= top_k_out:
       if not has_penalty:
-        return _filtered_lists_from_topk(topv[pos], topi[pos], temperature, top_p, top_k, min_p)
+        return _filtered_lists_from_topk(topv[pos], topi[pos], t_pos, top_p, top_k, min_p)
       if can_cert_dir:
         cert = _certify_penalized_topk(
           topv[pos], topi[pos], top_k=top_k, repetition_penalty=rep_pen, presence_penalty=pres_pen,
           seen_tokens=_seen_at(pos),
         )
         if cert is not None:
-          return _filtered_lists_from_topk(cert[0], cert[1], temperature, top_p, top_k, min_p)
+          return _filtered_lists_from_topk(cert[0], cert[1], t_pos, top_p, top_k, min_p)
     idx_f, probs_f = _filtered_distribution(
       read_full_logits()[pos],
-      temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+      temperature=t_pos, top_p=top_p, top_k=top_k, min_p=min_p,
       repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=_seen_at(pos),
     )
     return idx_f.tolist(), probs_f.tolist()
@@ -694,6 +767,11 @@ def _verify_dflash2_tree_step(
   rng: np.random.Generator | None,
   cand_ids: np.ndarray | None = None,
   cand_probs: np.ndarray | None = None,
+  *,
+  alt_temperature: float | None = None,
+  in_thinking: bool = False,
+  think_close_id: int | None = None,
+  think_open_id: int | None = None,
 ) -> tuple[list[int], int, list[int], int]:
   """Lossless sequential target verification over a topological T_v in {4, 8} draft tree."""
   t_v = int(tree_toks.shape[0])
@@ -703,31 +781,41 @@ def _verify_dflash2_tree_step(
     if 0 <= p < t:
       children[p].append(t)
 
-  use_rng = (np.random.default_rng() if rng is None else rng) if temperature > 0.0 else None
+  t0 = float(temperature)
+  alt_t = t0 if alt_temperature is None else float(alt_temperature)
+  init_thk = bool(in_thinking)
+  tc = int(think_close_id) if (think_close_id is not None and int(think_close_id) >= 0) else None
+  to = int(think_open_id) if (think_open_id is not None and int(think_open_id) >= 0) else None
+  has_switch = (alt_t != t0) and (tc is not None or to is not None)
+  any_samp = (t0 > 0.0) or (has_switch and alt_t > 0.0)
+  use_rng = (np.random.default_rng() if rng is None else rng) if any_samp else None
   has_pen_flag = (rep_pen != 1.0) or (pres_pen != 0.0)
   can_cert = (rep_pen >= 1.0 and pres_pen >= 0.0 and top_k_out >= 1)
 
-  def _dist_at(node: int, seen_cur: set[int] | None) -> tuple[list[int], list[float]]:
+  def _temp_for(in_thk: bool) -> float:
+    return t0 if (not has_switch or in_thk == init_thk) else alt_t
+
+  def _dist_at(node: int, seen_cur: set[int] | None, cur_temp: float) -> tuple[list[int], list[float]]:
     has_pen = has_pen_flag and bool(seen_cur)
     if 1 <= top_k <= top_k_out:
       if not has_pen:
-        return _filtered_lists_from_topk(topv[node], topi[node], temperature, top_p, top_k, min_p)
+        return _filtered_lists_from_topk(topv[node], topi[node], cur_temp, top_p, top_k, min_p)
       if can_cert:
         cert = _certify_penalized_topk(
           topv[node], topi[node], top_k=top_k, repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=seen_cur,
         )
         if cert is not None:
-          return _filtered_lists_from_topk(cert[0], cert[1], temperature, top_p, top_k, min_p)
+          return _filtered_lists_from_topk(cert[0], cert[1], cur_temp, top_p, top_k, min_p)
     idx_f, probs_f = _filtered_distribution(
       read_full_logits()[node],
-      temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+      temperature=cur_temp, top_p=top_p, top_k=top_k, min_p=min_p,
       repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=seen_cur,
     )
     return idx_f.tolist(), probs_f.tolist()
 
-  def _draw_at(node: int, seen_cur: set[int] | None) -> int:
+  def _draw_at(node: int, seen_cur: set[int] | None, cur_temp: float) -> int:
     has_pen = has_pen_flag and bool(seen_cur)
-    if temperature <= 0.0:
+    if cur_temp <= 0.0:
       if not has_pen and top_k_out >= 1 and int(topi[node, 0]) >= 0:
         return int(topi[node, 0])
       if has_pen and can_cert:
@@ -738,20 +826,22 @@ def _verify_dflash2_tree_step(
           return int(res[1][0])
       logits_n = _apply_penalties(read_full_logits()[node], rep_pen, pres_pen, seen_cur) if has_pen else read_full_logits()[node]
       return int(np.argmax(logits_n))
-    ids, probs = _dist_at(node, seen_cur)
+    ids, probs = _dist_at(node, seen_cur, cur_temp)
     if len(ids) == 1:
       return int(ids[0])
     assert use_rng is not None
     return int(use_rng.choice(ids, p=probs))
 
   cur_node = 0
+  cur_thk = init_thk
   winning_path: list[int] = [0]
   emitted: list[int] = []
   seen_cur = set(seen_tokens) if seen_tokens is not None else None
-  use_spec_res = (temperature > 0.0) and (top_k != 1) and (cand_ids is not None) and (cand_probs is not None)
+  has_q = (t0 > 0.0) and (top_k != 1) and (cand_ids is not None) and (cand_probs is not None)
   for _ in range(t_v):
-    if not use_spec_res:
-      tok = _draw_at(cur_node, seen_cur)
+    cur_temp = _temp_for(cur_thk)
+    if cur_temp <= 0.0 or top_k == 1 or not has_q:
+      tok = _draw_at(cur_node, seen_cur, cur_temp)
       emitted.append(tok)
       matched = -1
       for ch in children[cur_node]:
@@ -764,6 +854,8 @@ def _verify_dflash2_tree_step(
       cur_node = matched
       if seen_cur is not None:
         seen_cur.add(tok)
+      if has_switch:
+        cur_thk = _next_in_thinking(cur_thk, tok, tc, to)
       continue
 
     ch_list = children[cur_node]
@@ -773,20 +865,29 @@ def _verify_dflash2_tree_step(
       while len(children[v]) == 1 and len(chain_nodes) < t_v:
         v = children[v][0]
         chain_nodes.append(v)
+      assert cand_ids is not None and cand_probs is not None
       cand_depth = int(cand_ids.shape[0])
       if len(children[v]) == 0 and all(nd < cand_depth for nd in chain_nodes[:-1]):
         drafts_c = np.asarray([int(tree_toks[nd]) for nd in chain_nodes[1:]], dtype=np.int32)
         q_ids_c = np.asarray(cand_ids[chain_nodes[:-1]], dtype=np.int32)
         q_probs_c = np.asarray(cand_probs[chain_nodes[:-1]], dtype=np.float32)
+        chain_temps: list[float] = [_temp_for(cur_thk)]
+        tmp_thk = cur_thk
+        for dt in drafts_c:
+          if has_switch:
+            tmp_thk = _next_in_thinking(tmp_thk, int(dt), tc, to)
+          chain_temps.append(_temp_for(tmp_thk))
 
         def _dist_chain(pos: int) -> tuple[list[int], list[float]]:
           nd_k = chain_nodes[pos]
-          if seen_cur is None:
-            return _dist_at(nd_k, None)
-          s_j = set(seen_cur)
-          if pos > 0:
-            s_j.update(int(x) for x in drafts_c[:pos])
-          return _dist_at(nd_k, s_j)
+          s_j = (
+            None if seen_cur is None
+            else (set(seen_cur) if pos == 0 else set(seen_cur).union(int(x) for x in drafts_c[:pos]))
+          )
+          t_pos = chain_temps[pos]
+          if t_pos <= 0.0:
+            return [_draw_at(nd_k, s_j, 0.0)], [1.0]
+          return _dist_at(nd_k, s_j, t_pos)
 
         assert use_rng is not None
         em_c, acc_c = _verify_dflash2_block_dist_fn(drafts_c, _dist_chain, q_ids_c, q_probs_c, use_rng)
@@ -794,7 +895,7 @@ def _verify_dflash2_tree_step(
         winning_path.extend(chain_nodes[1 : 1 + acc_c])
         break
 
-    ids, probs = _dist_at(cur_node, seen_cur)
+    ids, probs = _dist_at(cur_node, seen_cur, cur_temp)
     if not ch_list or cur_node >= int(cand_ids.shape[0]):
       assert use_rng is not None
       tok = int(ids[0]) if len(ids) == 1 else int(use_rng.choice(ids, p=probs))
@@ -821,6 +922,8 @@ def _verify_dflash2_tree_step(
         cur_node = ch
         if seen_cur is not None:
           seen_cur.add(tok_c)
+        if has_switch:
+          cur_thk = _next_in_thinking(cur_thk, tok_c, tc, to)
         matched = ch
         break
       if rem_q > 1e-12:
@@ -3772,8 +3875,9 @@ class Qwen4TinygradModel:
     for p_r in slot_params:
       if float(p_r.get("repetition_penalty", 1.0)) != 1.0 or float(p_r.get("presence_penalty", 0.0)) != 0.0:
         return False
-      temp = float(p_r.get("temperature", 0.0))
-      if temp > 0.0 and not (1 <= int(p_r.get("top_k", 0)) <= top_k_out):
+      temp, alt_temp, _, tc, to = _extract_temp_switch(p_r)
+      needs_samp = (temp > 0.0) or (alt_temp > 0.0 and alt_temp != temp and (tc is not None or to is not None))
+      if needs_samp and not (1 <= int(p_r.get("top_k", 0)) <= top_k_out):
         return False
     return True
 
@@ -3787,9 +3891,13 @@ class Qwen4TinygradModel:
     padded_top_ks: list[int],
     padded_seeds: list[int],
     has_q_flags: list[int],
+    padded_alt_temps: list[float] | None = None,
+    padded_in_thinking: list[int] | None = None,
+    padded_think_close_ids: list[int] | None = None,
+    padded_think_open_ids: list[int] | None = None,
   ) -> np.ndarray:
     b_eff = len(padded_sids)
-    out = np.zeros((b_eff, 9), dtype=np.int32)
+    out = np.zeros((b_eff, 13), dtype=np.int32)
     out_f = out.view(np.float32)
     out_u = out.view(np.uint32)
     for r in range(b_eff):
@@ -3797,16 +3905,27 @@ class Qwen4TinygradModel:
       out[r, 0] = int(padded_sids[r])
       out[r, 1] = anc
       if anc < 0:
+        out[r, 11] = -1
+        out[r, 12] = -1
         continue
       t_val = float(padded_temps[r])
+      alt_val = float(padded_alt_temps[r]) if padded_alt_temps is not None else t_val
+      in_thk = int(padded_in_thinking[r]) if padded_in_thinking is not None else 0
+      tc_id = int(padded_think_close_ids[r]) if padded_think_close_ids is not None else -1
+      to_id = int(padded_think_open_ids[r]) if padded_think_open_ids is not None else -1
+      needs_rng = (t_val > 0.0) or (alt_val > 0.0 and alt_val != t_val and (tc_id >= 0 or to_id >= 0))
       out_f[r, 2] = np.float32(t_val)
       out_f[r, 3] = np.float32(padded_top_ps[r])
       out_f[r, 4] = np.float32(padded_min_ps[r])
       out[r, 5] = int(padded_top_ks[r])
       out[r, 6] = int(has_q_flags[r]) if t_val > 0.0 else 0
-      sd = int(padded_seeds[r]) if t_val > 0.0 else 0
+      sd = int(padded_seeds[r]) if needs_rng else 0
       out_u[r, 7] = np.uint32(sd & 0xFFFFFFFF)
       out_u[r, 8] = np.uint32((sd >> 32) & 0xFFFFFFFF)
+      out_f[r, 9] = np.float32(alt_val)
+      out[r, 10] = in_thk
+      out[r, 11] = tc_id
+      out[r, 12] = to_id
     return out
 
   def _ensure_gdn_commit_graph(self, b_eff: int) -> tuple[SimpleCUDAGraph, Tensor, np.ndarray, ctypes.c_void_p | None]:
@@ -5095,7 +5214,7 @@ class Qwen4TinygradModel:
 
     for r, sid in enumerate(slot_ids):
       p = params_map.get(sid) or {}
-      temperature = float(p.get("temperature", 0.0))
+      temperature, alt_temp, in_thinking, think_close_id, think_open_id = _extract_temp_switch(p)
       top_p = float(p.get("top_p", 1.0))
       top_k = int(p.get("top_k", 0))
       min_p = float(p.get("min_p", 0.0))
@@ -5104,8 +5223,10 @@ class Qwen4TinygradModel:
       seen_tokens = p.get("seen_tokens")
       rng = p.get("rng")
 
+      has_switch = (alt_temp != temperature) and (think_close_id is not None or think_open_id is not None)
+      any_samp = (temperature > 0.0) or (has_switch and alt_temp > 0.0)
       no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
-      if temperature <= 0.0 and no_penalties:
+      if (not any_samp) and no_penalties:
         n_acc = 0
         for k in range(self.mtp_k):
           if int(cand[r, k + 1]) == int(topi[r, k, 0]):
@@ -5113,23 +5234,38 @@ class Qwen4TinygradModel:
           else:
             break
         emitted = [int(topi[r, j, 0]) for j in range(n_acc + 1)]
-      elif temperature > 0.0 and no_penalties and 1 <= top_k <= runner.top_k_out:
+      elif any_samp and no_penalties and 1 <= top_k <= runner.top_k_out:
         if rng is None:
           rng = np.random.default_rng()
         n_acc = 0
         emitted = []
         rejected = False
+        cur_thk = in_thinking
         for k in range(self.mtp_k):
           d_id = int(cand[r, k + 1])
+          cur_temp = temperature if (not has_switch or cur_thk == in_thinking) else alt_temp
+          if cur_temp <= 0.0:
+            t_pred = int(topi[r, k, 0])
+            emitted.append(t_pred)
+            if t_pred == d_id:
+              n_acc += 1
+              if has_switch:
+                cur_thk = _next_in_thinking(cur_thk, d_id, think_close_id, think_open_id)
+            else:
+              rejected = True
+              break
+            continue
           idx_k, probs_k = _filtered_distribution_from_topk(
             topv[r, k], topi[r, k],
-            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            temperature=cur_temp, top_p=top_p, top_k=top_k, min_p=min_p,
           )
           pos_arr = np.flatnonzero(idx_k == d_id)
           p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
           if float(rng.random()) < p_d:
             emitted.append(d_id)
             n_acc += 1
+            if has_switch:
+              cur_thk = _next_in_thinking(cur_thk, d_id, think_close_id, think_open_id)
           else:
             if pos_arr.size > 0:
               probs_k = probs_k.copy()
@@ -5144,26 +5280,45 @@ class Qwen4TinygradModel:
             rejected = True
             break
         if not rejected:
-          bonus = sample_from_topk(
-            topv[r, self.mtp_k], topi[r, self.mtp_k],
-            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
-          )
+          cur_temp_b = temperature if (not has_switch or cur_thk == in_thinking) else alt_temp
+          if cur_temp_b <= 0.0:
+            bonus = int(topi[r, self.mtp_k, 0])
+          else:
+            bonus = sample_from_topk(
+              topv[r, self.mtp_k], topi[r, self.mtp_k],
+              temperature=cur_temp_b, top_p=top_p, top_k=top_k, min_p=min_p, rng=rng,
+            )
           emitted.append(bonus)
       else:
         if v_logits_full is None:
           v_logits_full = runner.read_vlogits()
-        if rng is None:
+        if any_samp and rng is None:
           rng = np.random.default_rng()
         local_seen = set(seen_tokens) if seen_tokens is not None else None
         n_acc = 0
         emitted = []
         rejected = False
+        cur_thk = in_thinking
         for k in range(self.mtp_k):
           d_id = int(cand[r, k + 1])
+          cur_temp = temperature if (not has_switch or cur_thk == in_thinking) else alt_temp
           idx_k, probs_k = _filtered_distribution(
-            v_logits_full[r, k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            v_logits_full[r, k], temperature=cur_temp, top_p=top_p, top_k=top_k, min_p=min_p,
             repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen,
           )
+          if cur_temp <= 0.0:
+            t_pred = int(idx_k[0])
+            emitted.append(t_pred)
+            if t_pred == d_id:
+              n_acc += 1
+              if local_seen is not None:
+                local_seen.add(d_id)
+              if has_switch:
+                cur_thk = _next_in_thinking(cur_thk, d_id, think_close_id, think_open_id)
+            else:
+              rejected = True
+              break
+            continue
           pos_arr = np.flatnonzero(idx_k == d_id)
           p_d = float(probs_k[pos_arr[0]]) if pos_arr.size > 0 else 0.0
           if float(rng.random()) < p_d:
@@ -5171,6 +5326,8 @@ class Qwen4TinygradModel:
             n_acc += 1
             if local_seen is not None:
               local_seen.add(d_id)
+            if has_switch:
+              cur_thk = _next_in_thinking(cur_thk, d_id, think_close_id, think_open_id)
           else:
             if pos_arr.size > 0:
               probs_k = probs_k.copy()
@@ -5185,8 +5342,9 @@ class Qwen4TinygradModel:
             rejected = True
             break
         if not rejected:
+          cur_temp_b = temperature if (not has_switch or cur_thk == in_thinking) else alt_temp
           bonus = sample_logits(
-            v_logits_full[r, self.mtp_k], temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            v_logits_full[r, self.mtp_k], temperature=cur_temp_b, top_p=top_p, top_k=top_k, min_p=min_p,
             repetition_penalty=rep_pen, presence_penalty=pres_pen, seen_tokens=local_seen, rng=rng,
           )
           emitted.append(bonus)
@@ -5881,23 +6039,37 @@ class Qwen4TinygradModel:
     ts0 = time.perf_counter()
     slot_rngs: list[np.random.Generator | None] = [None] * n_act
     padded_temps = [0.0] * b_eff
+    padded_alt_temps = [0.0] * b_eff
+    padded_in_thk = [0] * b_eff
+    padded_tc = [-1] * b_eff
+    padded_to = [-1] * b_eff
     padded_seeds = [0] * b_eff
+    padded_acc_seeds = [0] * b_eff
     padded_top_ps = [1.0] * b_eff
     padded_min_ps = [0.0] * b_eff
     padded_top_ks = [0] * b_eff
     any_sampled = False
     for r, p_r in enumerate(slot_params):
-      t_r = float(p_r.get("temperature", 0.0))
+      t_r, alt_r, in_thk_r, tc_r, to_r = _extract_temp_switch(p_r)
       rng_r = p_r.get("rng")
-      if t_r > 0.0:
+      has_sw = (alt_r != t_r) and (tc_r is not None or to_r is not None)
+      needs_acc_samp = (t_r > 0.0) or (has_sw and alt_r > 0.0)
+      if needs_acc_samp:
         if rng_r is None:
           rng_r = np.random.default_rng()
-        padded_temps[r] = t_r
-        padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
         padded_top_ps[r] = float(p_r.get("top_p", 1.0))
         padded_min_ps[r] = float(p_r.get("min_p", 0.0))
         padded_top_ks[r] = int(p_r.get("top_k", 0))
+        padded_acc_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
+      if t_r > 0.0:
+        assert rng_r is not None
+        padded_temps[r] = t_r
+        padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
         any_sampled = True
+      padded_alt_temps[r] = alt_r
+      padded_in_thk[r] = 1 if in_thk_r else 0
+      padded_tc[r] = tc_r if tc_r is not None else -1
+      padded_to[r] = to_r if to_r is not None else -1
       slot_rngs[r] = rng_r
 
     gdn_prep: list[tuple[np.ndarray, int]] = []
@@ -5972,13 +6144,14 @@ class Qwen4TinygradModel:
       assert v_runner is not None and vpre_jit is not None and vpost_jit is not None
       assert acc_graph is not None and tcommit_dev_graph is not None
 
-      acc_seeds = [
-        (int(rng_r.integers(1, (1 << 63) - 1)) if (t_r > 0.0 and rng_r is not None) else 0)
-        for rng_r, t_r in zip([*slot_rngs, *([None] * n_pad)], padded_temps)
-      ]
       has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
       acc_params = self._pack_dflash2_accept_params(
-        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks, acc_seeds, has_q_flags,
+        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+        padded_acc_seeds, has_q_flags,
+        padded_alt_temps=padded_alt_temps,
+        padded_in_thinking=padded_in_thk,
+        padded_think_close_ids=padded_tc,
+        padded_think_open_ids=padded_to,
       )
       packed_np, _v_taps_buf, v_timing = v_runner.step_device_accept(
         vpre_jit, vpost_jit, acc_graph, padded_sids, cand_arr, padded_anchors, padded_prev_slots, acc_params,
@@ -6117,13 +6290,14 @@ class Qwen4TinygradModel:
 
     for r, sid in enumerate(slot_ids):
       p = slot_params[r]
+      t_r, alt_r, in_thk_r, tc_r, to_r = _extract_temp_switch(p)
       emitted, n_acc, win_path, path_pack = _verify_dflash2_tree_step(
         cand_arr[r],
         parents_arr[r],
         topv[r],
         topi[r],
         (lambda r_idx=r: _read_batch_full()[r_idx]),
-        float(p.get("temperature", 0.0)),
+        t_r,
         float(p.get("top_p", 1.0)),
         int(p.get("top_k", 0)),
         float(p.get("min_p", 0.0)),
@@ -6134,6 +6308,10 @@ class Qwen4TinygradModel:
         slot_rngs[r],
         cand_ids=cids_np[r] if cids_np is not None else None,
         cand_probs=cprobs_np[r] if cprobs_np is not None else None,
+        alt_temperature=alt_r,
+        in_thinking=in_thk_r,
+        think_close_id=tc_r,
+        think_open_id=to_r,
       )
       anchor = padded_anchors[r]
       n_keep = n_acc + 1
@@ -6216,7 +6394,7 @@ class Qwen4TinygradModel:
       }
 
     p = params or {}
-    temperature = float(p.get("temperature", 0.0))
+    temperature, alt_temp, in_thinking, think_close_id, think_open_id = _extract_temp_switch(p)
     top_p = float(p.get("top_p", 1.0))
     top_k = int(p.get("top_k", 0))
     min_p = float(p.get("min_p", 0.0))
@@ -6224,7 +6402,9 @@ class Qwen4TinygradModel:
     pres_pen = float(p.get("presence_penalty", 0.0))
     seen_tokens = p.get("seen_tokens")
     rng = p.get("rng")
-    if temperature > 0.0 and rng is None:
+    has_sw = (alt_temp != temperature) and (think_close_id is not None or think_open_id is not None)
+    needs_acc_samp = (temperature > 0.0) or (has_sw and alt_temp > 0.0)
+    if needs_acc_samp and rng is None:
       rng = np.random.default_rng()
 
     ts0 = time.perf_counter()
@@ -6289,9 +6469,13 @@ class Qwen4TinygradModel:
     gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta([slot], [slot], [anchor])
     if can_dev_acc:
       assert v_runner is not None and vpre_jit is not None and vpost_jit is not None and acc_graph is not None
-      acc_seed = int(rng.integers(1, (1 << 63) - 1)) if (temperature > 0.0 and rng is not None) else 0
+      acc_seed = int(rng.integers(1, (1 << 63) - 1)) if (needs_acc_samp and rng is not None) else 0
       acc_params = self._pack_dflash2_accept_params(
         [slot], [anchor], [temperature], [top_p], [min_p], [top_k], [acc_seed], [1 if temperature > 0.0 else 0],
+        padded_alt_temps=[alt_temp],
+        padded_in_thinking=[1 if in_thinking else 0],
+        padded_think_close_ids=[think_close_id if think_close_id is not None else -1],
+        padded_think_open_ids=[think_open_id if think_open_id is not None else -1],
       )
       packed_np, v_taps_buf, v_timing = v_runner.step_device_accept(
         vpre_jit, vpost_jit, acc_graph, [slot], cand_arr, [anchor], [prev_slot], acc_params,
@@ -6381,7 +6565,7 @@ class Qwen4TinygradModel:
 
     v_depth = cur_tv - 1
     no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
-    if temperature <= 0.0 and no_penalties:
+    if (not needs_acc_samp) and no_penalties:
       n_acc = 0
       emitted: list[int] = []
       for k in range(v_depth):
@@ -6394,11 +6578,15 @@ class Qwen4TinygradModel:
           break
       else:
         emitted.append(int(topi[0, v_depth, 0]))
-    elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
+    elif needs_acc_samp and no_penalties and 1 <= top_k <= top_k_out:
       assert rng is not None
       emitted, n_acc = _verify_dflash2_topk_block(
-        cand_arr[0, 1:], topv[0], topi[0], cids_np[0] if cids_np is not None else None,
-        cprobs_np[0] if cprobs_np is not None else None, temperature, top_p, top_k, min_p, rng,
+        cand_arr[0, 1:], topv[0], topi[0],
+        cids_np[0] if (temperature > 0.0 and cids_np is not None) else None,
+        cprobs_np[0] if (temperature > 0.0 and cprobs_np is not None) else None,
+        temperature, top_p, top_k, min_p, rng,
+        alt_temperature=alt_temp, in_thinking=in_thinking,
+        think_close_id=think_close_id, think_open_id=think_open_id,
       )
     else:
       v_logits_full_box: list[np.ndarray | None] = [None]
@@ -6415,6 +6603,8 @@ class Qwen4TinygradModel:
         cids_np[0] if (temperature > 0.0 and cids_np is not None) else None,
         cprobs_np[0] if (temperature > 0.0 and cprobs_np is not None) else None,
         temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
+        alt_temperature=alt_temp, in_thinking=in_thinking,
+        think_close_id=think_close_id, think_open_id=think_open_id,
       )
 
     n_keep = n_acc + 1
@@ -6495,24 +6685,38 @@ class Qwen4TinygradModel:
         slot_params, cur_tv=cur_tv, sync_commit=sync_commit, use_batch_ingest=True,
       )
     padded_temps = [0.0] * b_eff
+    padded_alt_temps = [0.0] * b_eff
+    padded_in_thk = [0] * b_eff
+    padded_tc = [-1] * b_eff
+    padded_to = [-1] * b_eff
     padded_seeds = [0] * b_eff
+    padded_acc_seeds = [0] * b_eff
     padded_top_ps = [1.0] * b_eff
     padded_min_ps = [0.0] * b_eff
     padded_top_ks = [0] * b_eff
     slot_rngs: list[np.random.Generator | None] = [None] * n_act
     any_sampled = False
     for r, p_r in enumerate(slot_params):
-      t_r = float(p_r.get("temperature", 0.0))
+      t_r, alt_r, in_thk_r, tc_r, to_r = _extract_temp_switch(p_r)
       rng_r = p_r.get("rng")
-      if t_r > 0.0:
+      has_sw = (alt_r != t_r) and (tc_r is not None or to_r is not None)
+      needs_acc_samp = (t_r > 0.0) or (has_sw and alt_r > 0.0)
+      if needs_acc_samp:
         if rng_r is None:
           rng_r = np.random.default_rng()
-        padded_temps[r] = t_r
-        padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
         padded_top_ps[r] = float(p_r.get("top_p", 1.0))
         padded_min_ps[r] = float(p_r.get("min_p", 0.0))
         padded_top_ks[r] = int(p_r.get("top_k", 0))
+        padded_acc_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
+      if t_r > 0.0:
+        assert rng_r is not None
+        padded_temps[r] = t_r
+        padded_seeds[r] = int(rng_r.integers(1, (1 << 63) - 1))
         any_sampled = True
+      padded_alt_temps[r] = alt_r
+      padded_in_thk[r] = 1 if in_thk_r else 0
+      padded_tc[r] = tc_r if tc_r is not None else -1
+      padded_to[r] = to_r if to_r is not None else -1
       slot_rngs[r] = rng_r
 
     is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
@@ -6616,13 +6820,14 @@ class Qwen4TinygradModel:
 
         spec_cb = _on_vpost_launched_dev
 
-      acc_seeds = [
-        (int(rng_r.integers(1, (1 << 63) - 1)) if (t_r > 0.0 and rng_r is not None) else 0)
-        for rng_r, t_r in zip([*slot_rngs, *([None] * n_pad)], padded_temps)
-      ]
-      has_q_flags = [1 if any_sampled else 0] * b_eff
+      has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
       acc_params = self._pack_dflash2_accept_params(
-        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks, acc_seeds, has_q_flags,
+        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+        padded_acc_seeds, has_q_flags,
+        padded_alt_temps=padded_alt_temps,
+        padded_in_thinking=padded_in_thk,
+        padded_think_close_ids=padded_tc,
+        padded_think_open_ids=padded_to,
       )
       packed_np, _v_taps_buf, v_timing = v_runner.step_device_accept(
         vpre_jit, vpost_jit, acc_graph, padded_sids, cand_arr, padded_anchors, padded_prev_slots, acc_params,
@@ -6780,7 +6985,7 @@ class Qwen4TinygradModel:
 
     for r, sid in enumerate(slot_ids):
       p = slot_params[r]
-      temperature = float(p.get("temperature", 0.0))
+      temperature, alt_temp, in_thk, tc_id, to_id = _extract_temp_switch(p)
       top_p = float(p.get("top_p", 1.0))
       top_k = int(p.get("top_k", 0))
       min_p = float(p.get("min_p", 0.0))
@@ -6789,9 +6994,11 @@ class Qwen4TinygradModel:
       seen_tokens = p.get("seen_tokens")
       rng = slot_rngs[r]
       use_q = (temperature > 0.0 and chances_np is not None and cids_np is not None and cprobs_np is not None)
+      has_sw = (alt_temp != temperature) and (tc_id is not None or to_id is not None)
+      needs_acc_samp = (temperature > 0.0) or (has_sw and alt_temp > 0.0)
 
       no_penalties = (rep_pen == 1.0) and (pres_pen == 0.0)
-      if temperature <= 0.0 and no_penalties:
+      if (not needs_acc_samp) and no_penalties:
         n_acc = 0
         emitted: list[int] = []
         for k in range(v_depth):
@@ -6804,11 +7011,13 @@ class Qwen4TinygradModel:
             break
         else:
           emitted.append(int(topi[r, v_depth, 0]))
-      elif temperature > 0.0 and no_penalties and 1 <= top_k <= top_k_out:
+      elif needs_acc_samp and no_penalties and 1 <= top_k <= top_k_out:
         assert rng is not None
         emitted, n_acc = _verify_dflash2_topk_block(
           cand_arr[r, 1:], topv[r], topi[r], cids_np[r] if use_q else None,
           cprobs_np[r] if use_q else None, temperature, top_p, top_k, min_p, rng,
+          alt_temperature=alt_temp, in_thinking=in_thk,
+          think_close_id=tc_id, think_open_id=to_id,
         )
       else:
         emitted, n_acc = _verify_dflash2_penalized_or_full_block(
@@ -6816,6 +7025,8 @@ class Qwen4TinygradModel:
           cids_np[r] if use_q else None,
           cprobs_np[r] if use_q else None,
           temperature, top_p, top_k, min_p, rep_pen, pres_pen, seen_tokens, top_k_out, rng,
+          alt_temperature=alt_temp, in_thinking=in_thk,
+          think_close_id=tc_id, think_open_id=to_id,
         )
 
       anchor = padded_anchors[r]

@@ -281,6 +281,16 @@ class Qwen4TokenStreamParser:
 
 
 @dataclass
+class _PlePrefetchJob:
+  offset: int
+  n_tokens: int
+  cancel_ev: threading.Event = field(default_factory=threading.Event)
+  done_ev: threading.Event = field(default_factory=threading.Event)
+  thread: threading.Thread | None = None
+  result: np.ndarray | None = None
+
+
+@dataclass
 class _GenRequest:
   req_id: str
   prompt_ids: list[int]
@@ -330,9 +340,7 @@ class _GenRequest:
   dflash2_tv4_steps: int = 0
   dflash2_tv6_steps: int = 0
   dflash2_tv8_steps: int = 0
-  ple_next_off: int = -1
-  ple_prefetch_thread: threading.Thread | None = None
-  ple_prefetch_res: np.ndarray | None = None
+  ple_prefetch_job: _PlePrefetchJob | None = None
   pixel_values: np.ndarray | None = None
   image_grid_thw: np.ndarray | None = None
   image_embeds: np.ndarray | None = None
@@ -370,6 +378,7 @@ class Qwen4ServerEngine:
     prefix_ssd_dir: Path | None = None,
     prefix_ssd_gb: float = 0.0,
     allow_local_images: bool = True,
+    on_worker_fatal: typing.Callable[[str], None] | None = None,
   ):
     self.model = model
     self.tok = tok
@@ -415,6 +424,9 @@ class Qwen4ServerEngine:
     self._stop = False
     self._stop_ev = threading.Event()
     self._worker_error: str | None = None
+    self._on_worker_fatal: typing.Callable[[str], None] | None = on_worker_fatal
+    self._ple_prefetch_timeout_s: float = 10.0
+    self._ple_clear_timeout_s: float = 5.0
     self._cached_mincore_pages: int | None = None
     self._cached_mincore_ts: float = 0.0
     self._mincore_lock = threading.Lock()
@@ -448,6 +460,20 @@ class Qwen4ServerEngine:
   @property
   def worker_alive(self) -> bool:
     return self._worker.is_alive()
+
+  @property
+  def worker_error(self) -> str | None:
+    with self._cond:
+      return self._worker_error
+
+  def set_on_worker_fatal(self, cb: typing.Callable[[str], None] | None) -> None:
+    err: str | None = None
+    with self._cond:
+      self._on_worker_fatal = cb
+      if cb is not None and self._worker_error is not None and not self._stop_ev.is_set():
+        err = self._worker_error
+    if err is not None and cb is not None:
+      cb(err)
 
   def close(self) -> None:
     with self._cond:
@@ -839,16 +865,40 @@ class Qwen4ServerEngine:
       return req.thinking_temperature
     return req.temperature
 
-  def _clear_chunk_ple_prefetch(self, req: _GenRequest) -> None:
-    th = req.ple_prefetch_thread
-    if th is not None:
-      try:
-        th.join(timeout=5.0)
-      except Exception:
-        pass
-    req.ple_prefetch_thread = None
-    req.ple_prefetch_res = None
-    req.ple_next_off = -1
+  def _spec_params_for(self, req: _GenRequest) -> dict[str, typing.Any]:
+    cur_temp = self._active_temperature(req)
+    params: dict[str, typing.Any] = {
+      "temperature": cur_temp,
+      "top_p": req.top_p,
+      "top_k": req.top_k,
+      "min_p": req.min_p,
+      "repetition_penalty": req.repetition_penalty,
+      "presence_penalty": req.presence_penalty,
+      "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
+      "rng": req.rng,
+    }
+    if (
+      req.thinking_temperature is not None
+      and req.thinking_temperature != req.temperature
+      and (self._think_close_id is not None or self._think_open_id is not None)
+    ):
+      params["alt_temperature"] = req.temperature if req.in_thinking else req.thinking_temperature
+      params["in_thinking"] = bool(req.in_thinking)
+      params["think_close_id"] = self._think_close_id
+      params["think_open_id"] = self._think_open_id
+    return params
+
+  def _clear_chunk_ple_prefetch(self, req: _GenRequest, wait_timeout: float | None = None) -> None:
+    job = req.ple_prefetch_job
+    req.ple_prefetch_job = None
+    if job is not None:
+      job.cancel_ev.set()
+      if job.thread is not None:
+        timeout = self._ple_clear_timeout_s if wait_timeout is None else wait_timeout
+        try:
+          job.thread.join(timeout=timeout)
+        except Exception:
+          pass
 
   def _start_chunk_ple_prefetch(self, req: _GenRequest) -> None:
     self._clear_chunk_ple_prefetch(req)
@@ -870,32 +920,42 @@ class Qwen4ServerEngine:
       eos=ple_m["eos"], multipliers=ple_m["multipliers"],
       sizes=ple_m["sizes"], offsets=ple_m["offsets"],
     )
-    req.ple_next_off = off
+    job = _PlePrefetchJob(offset=off, n_tokens=len(sub))
 
-    def _run_pf() -> None:
+    def _run_pf(cur_job: _PlePrefetchJob = job) -> None:
       try:
-        if not req.cancel_ev.is_set() and not self._stop_ev.is_set():
-          req.ple_prefetch_res = ple_st.lookup_rows_raw_bg(rids)
+        if not cur_job.cancel_ev.is_set() and not req.cancel_ev.is_set() and not self._stop_ev.is_set():
+          data = ple_st.lookup_rows_raw_bg(rids)
+          if not cur_job.cancel_ev.is_set() and not req.cancel_ev.is_set() and not self._stop_ev.is_set():
+            cur_job.result = data
       except Exception:
-        req.ple_prefetch_res = None
+        cur_job.result = None
+      finally:
+        cur_job.done_ev.set()
 
     th = threading.Thread(target=_run_pf, name=f"q4-pf-ple-{req.slot}", daemon=True)
-    req.ple_prefetch_thread = th
+    job.thread = th
+    req.ple_prefetch_job = job
     th.start()
 
-  def _take_chunk_ple_prefetch(self, req: _GenRequest) -> np.ndarray | None:
-    th = req.ple_prefetch_thread
-    if th is None:
+  def _take_chunk_ple_prefetch(self, req: _GenRequest, expected_len: int | None = None) -> np.ndarray | None:
+    job = req.ple_prefetch_job
+    req.ple_prefetch_job = None
+    if job is None:
       return None
-    if req.ple_next_off != req.prefill_offset:
-      self._clear_chunk_ple_prefetch(req)
+    if job.offset != req.prefill_offset or (expected_len is not None and job.n_tokens != expected_len):
+      job.cancel_ev.set()
+      if job.thread is not None:
+        try:
+          job.thread.join(timeout=self._ple_clear_timeout_s)
+        except Exception:
+          pass
       return None
-    th.join(timeout=10.0)
-    res = req.ple_prefetch_res
-    req.ple_prefetch_thread = None
-    req.ple_prefetch_res = None
-    req.ple_next_off = -1
-    return res
+    finished = job.done_ev.wait(timeout=self._ple_prefetch_timeout_s)
+    if not finished or job.cancel_ev.is_set():
+      job.cancel_ev.set()
+      return None
+    return job.result
 
   def _finish_req(self, req: _GenRequest, finish_reason: str) -> None:
     self._clear_chunk_ple_prefetch(req)
@@ -1094,8 +1154,11 @@ class Qwen4ServerEngine:
         self._finish_req(req, "cancelled")
         return
       assert req.prefill_suffix is not None
-      preloaded_ple = self._take_chunk_ple_prefetch(req)
       split_off = req.prefill_split_offs[0] if req.prefill_split_offs else None
+      chunk_end = min(len(req.prefill_suffix), req.prefill_offset + self.model.prefill_chunk_size)
+      if split_off is not None:
+        chunk_end = min(chunk_end, split_off)
+      preloaded_ple = self._take_chunk_ple_prefetch(req, expected_len=chunk_end - req.prefill_offset)
       try:
         new_off, logits_t = self.model.prefill_slot_one_chunk(
           req.slot,
@@ -1318,16 +1381,7 @@ class Qwen4ServerEngine:
             if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
               req.dflash2_tv = 4
             cur_tv = req.dflash2_tv
-          param_dict = {
-            "temperature": self._active_temperature(req),
-            "top_p": req.top_p,
-            "top_k": req.top_k,
-            "min_p": req.min_p,
-            "repetition_penalty": req.repetition_penalty,
-            "presence_penalty": req.presence_penalty,
-            "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
-            "rng": req.rng,
-          }
+          param_dict = self._spec_params_for(req)
           try:
             emitted, n_acc, _timing = self.model.dflash2_decode_step(
               s, req.last_tok, cur_tv=cur_tv, params=param_dict, sync_commit=False, tree_mode=use_tree_step,
@@ -1397,16 +1451,7 @@ class Qwen4ServerEngine:
           params_by_slot: dict[int, dict[str, typing.Any]] = {}
           for s in df2_slots:
             req = self._active[s]
-            params_by_slot[s] = {
-              "temperature": self._active_temperature(req),
-              "top_p": req.top_p,
-              "top_k": req.top_k,
-              "min_p": req.min_p,
-              "repetition_penalty": req.repetition_penalty,
-              "presence_penalty": req.presence_penalty,
-              "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
-              "rng": req.rng,
-            }
+            params_by_slot[s] = self._spec_params_for(req)
           b_key = 2 if len(df2_slots) == 2 else self.max_batch
           use_tree_b = bool(
             self.dflash2_tree
@@ -1527,16 +1572,7 @@ class Qwen4ServerEngine:
           req = self._active[s]
           if not self.model._mtp_active_slots[s]:
             self.model.seed_mtp_slot(s, req.last_tok)
-          params_by_slot[s] = {
-            "temperature": self._active_temperature(req),
-            "top_p": req.top_p,
-            "top_k": req.top_k,
-            "min_p": req.min_p,
-            "repetition_penalty": req.repetition_penalty,
-            "presence_penalty": req.presence_penalty,
-            "seen_tokens": req.seen_tokens if (req.repetition_penalty != 1.0 or req.presence_penalty != 0.0) else None,
-            "rng": req.rng,
-          }
+          params_by_slot[s] = self._spec_params_for(req)
         emitted_by_slot, acc_by_slot, _timing = self.model.mtp_decode_batch_step(
           mtp_slots, params_by_slot=params_by_slot,
         )
@@ -1664,12 +1700,16 @@ class Qwen4ServerEngine:
           self._step_active()
           with self._cond:
             self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
-    except Exception as e:
+    except BaseException as e:
+      if self._stop_ev.is_set() and isinstance(e, SystemExit):
+        return
       err_str = f"{type(e).__name__}: {e}"
-      self._worker_error = err_str
       traceback.print_exc()
       msg = f"Worker fatal error: {err_str}"
+      pf: _GenRequest | None = None
+      cb: typing.Callable[[str], None] | None = None
       with self._cond:
+        self._worker_error = err_str
         for req in list(self._active.values()):
           req.cancel_ev.set()
           req.out_q.put(("error", msg))
@@ -1684,7 +1724,15 @@ class Qwen4ServerEngine:
           req.cancel_ev.set()
           req.out_q.put(("error", msg))
         self._active_count_view = 0
+        cb = self._on_worker_fatal
         self._cond.notify_all()
+      if pf is not None:
+        self._clear_chunk_ple_prefetch(pf, wait_timeout=1.0)
+      if cb is not None and not self._stop_ev.is_set():
+        try:
+          cb(err_str)
+        except Exception:
+          traceback.print_exc()
 
 
 def _format_openai_tool_calls(tool_calls: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
@@ -2257,6 +2305,121 @@ def create_http_server(host: str, port: int, engine: Qwen4ServerEngine) -> Threa
   return ReusableThreadingHTTPServer((host, port), _make_handler(engine))
 
 
+def serve_http_until_exit(
+  srv: ThreadingHTTPServer,
+  engine: Qwen4ServerEngine,
+  *,
+  install_signals: bool = True,
+  close_model: typing.Callable[[], None] | None = None,
+  hard_exit_on_close_hang: bool = False,
+  close_model_timeout_s: float = 5.0,
+) -> int:
+  """Serve HTTP requests until signal shutdown or fatal GPU worker failure (returns 1 on worker fatal)."""
+  sig_r, sig_w = os.pipe()
+  os.set_blocking(sig_w, False)
+  serving_started = getattr(srv, "serving_started", None)
+  if serving_started is None:
+    serving_started = threading.Event()
+    serving_started.set()
+  shutdown_stop = threading.Event()
+  fatal_triggered = threading.Event()
+
+  def _shutdown_watcher() -> None:
+    try:
+      data = os.read(sig_r, 1)
+      if data and not shutdown_stop.is_set():
+        serving_started.wait(timeout=5.0)
+        if not shutdown_stop.is_set():
+          srv.shutdown()
+    except OSError:
+      pass
+    finally:
+      try:
+        os.close(sig_r)
+      except OSError:
+        pass
+
+  shutdown_thread = threading.Thread(target=_shutdown_watcher, name="qwen4-shutdown-watcher", daemon=True)
+  shutdown_thread.start()
+
+  def _wake_shutdown(reason_byte: bytes) -> None:
+    try:
+      os.write(sig_w, reason_byte)
+    except OSError:
+      pass
+
+  def _on_worker_fatal(err: str) -> None:
+    if not fatal_triggered.is_set():
+      fatal_triggered.set()
+      print(f"[server] FATAL: GPU worker died ({err}); exiting for supervisor recovery", file=sys.stderr, flush=True)
+    _wake_shutdown(b"F")
+
+  def _handle_signal(_signum, _frame) -> None:
+    _wake_shutdown(b"S")
+
+  prev_sigterm = prev_sigint = None
+  if install_signals:
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+
+  engine.set_on_worker_fatal(_on_worker_fatal)
+
+  try:
+    if not fatal_triggered.is_set():
+      srv.serve_forever()
+  except KeyboardInterrupt:
+    pass
+  finally:
+    shutdown_stop.set()
+    serving_started.set()
+    engine.set_on_worker_fatal(None)
+    if install_signals:
+      if prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+      if prev_sigint is not None:
+        signal.signal(signal.SIGINT, prev_sigint)
+    try:
+      os.close(sig_w)
+    except OSError:
+      pass
+    shutdown_thread.join(timeout=1.0)
+    srv.server_close()
+    engine.close()
+    if not engine.worker_alive:
+      if close_model is not None:
+        if fatal_triggered.is_set():
+          close_done = threading.Event()
+
+          def _run_close() -> None:
+            try:
+              close_model()
+            except Exception as exc:
+              print(f"[server] WARNING: model.close() after worker fatal failed: {exc}", file=sys.stderr, flush=True)
+            finally:
+              close_done.set()
+
+          t_close = threading.Thread(target=_run_close, name="qwen4-fatal-model-close", daemon=True)
+          t_close.start()
+          if not close_done.wait(timeout=max(0.0, float(close_model_timeout_s))):
+            print(
+              f"[server] WARNING: model.close() did not finish within {close_model_timeout_s:.1f}s after worker fatal",
+              file=sys.stderr,
+              flush=True,
+            )
+            if hard_exit_on_close_hang:
+              sys.stderr.flush()
+              os._exit(1)
+        else:
+          close_model()
+    else:
+      print(
+        "[server] WARNING: GPU worker thread did not exit within 30s; skipping model.close() to avoid cross-thread CUDA UAF",
+        file=sys.stderr,
+        flush=True,
+      )
+  return 1 if (fatal_triggered.is_set() or engine.worker_error is not None) else 0
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(
     description=(
@@ -2371,38 +2534,6 @@ def main() -> None:
   engine.start()
 
   srv = create_http_server(args.host, args.port, engine)
-  sig_r, sig_w = os.pipe()
-  os.set_blocking(sig_w, False)
-  serving_started = srv.serving_started
-  shutdown_stop = threading.Event()
-
-  def _shutdown_watcher() -> None:
-    try:
-      data = os.read(sig_r, 1)
-      if data and not shutdown_stop.is_set():
-        serving_started.wait(timeout=5.0)
-        if not shutdown_stop.is_set():
-          srv.shutdown()
-    except OSError:
-      pass
-    finally:
-      try:
-        os.close(sig_r)
-      except OSError:
-        pass
-
-  shutdown_thread = threading.Thread(target=_shutdown_watcher, name="qwen4-shutdown-watcher", daemon=True)
-  shutdown_thread.start()
-
-  def _handle_signal(_signum, _frame) -> None:
-    try:
-      os.write(sig_w, b"1")
-    except OSError:
-      pass
-
-  signal.signal(signal.SIGTERM, _handle_signal)
-  signal.signal(signal.SIGINT, _handle_signal)
-
   print(
     f"[server] listening on http://{args.host}:{args.port} "
     f"(model={args.model_alias}, max_context={args.max_context}, max_batch={args.max_batch}, "
@@ -2414,27 +2545,11 @@ def main() -> None:
     f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature})",
     flush=True,
   )
-  try:
-    srv.serve_forever()
-  except KeyboardInterrupt:
-    pass
-  finally:
-    shutdown_stop.set()
-    serving_started.set()
-    try:
-      os.close(sig_w)
-    except OSError:
-      pass
-    srv.server_close()
-    engine.close()
-    if not engine.worker_alive:
-      model.close()
-    else:
-      print(
-        "[server] WARNING: GPU worker thread did not exit within 30s; skipping model.close() to avoid cross-thread CUDA UAF",
-        file=sys.stderr,
-        flush=True,
-      )
+  rc = serve_http_until_exit(
+    srv, engine, install_signals=True, close_model=model.close, hard_exit_on_close_hang=True,
+  )
+  if rc != 0:
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

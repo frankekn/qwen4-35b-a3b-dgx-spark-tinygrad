@@ -1587,11 +1587,11 @@ class Qwen4DFlash2VerifyGraphRunner:
       from tinygrad.runtime.ops_cuda import check
 
       packed_cols = (self.t_v + 3) if self.tree_mode else (self.t_v + 1)
-      self.accept_params_buf = Tensor.zeros((self.batch_size, 9), dtype=dtypes.int32, device=self.device).realize()
+      self.accept_params_buf = Tensor.zeros((self.batch_size, 13), dtype=dtypes.int32, device=self.device).realize()
       self.accept_packed_buf = Tensor.zeros((self.batch_size, packed_cols), dtype=dtypes.int32, device=self.device).realize()
       if self.tree_mode:
         self.accept_cmeta_buf = Tensor.zeros((self.batch_size, 4), dtype=dtypes.int32, device=self.device).realize()
-      self._h_acc_params, self._p_acc_params = _alloc_pinned_np(self.dev, (self.batch_size, 9), np.int32)
+      self._h_acc_params, self._p_acc_params = _alloc_pinned_np(self.dev, (self.batch_size, 13), np.int32)
       self._h_acc_packed, self._p_acc_packed = _alloc_pinned_np(self.dev, (self.batch_size, packed_cols), np.int32)
       self._d_acc_params = self.accept_params_buf.uop.buffer._buf
       self._d_acc_packed = self.accept_packed_buf.uop.buffer._buf

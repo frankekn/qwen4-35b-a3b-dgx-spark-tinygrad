@@ -4,22 +4,35 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import io
 import json
 from pathlib import Path
+import queue
 import shutil
 import threading
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
+from tinygrad import Device, Tensor, dtypes
 
+from cuda_kernels_qwen4 import cuda_dflash2_accept_block, cuda_dflash2_accept_tree
 from encoding_qwen4 import IM_END, IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O
+from model_qwen4 import (
+  Qwen4TinygradModel,
+  _filtered_distribution_from_topk,
+  _verify_dflash2_penalized_or_full_block,
+  _verify_dflash2_topk_block,
+  _verify_dflash2_tree_step,
+)
 from ple_nvme import count_resident_pages
 from server_qwen4 import (
   Qwen4ServerEngine,
   Qwen4TokenStreamParser,
   create_http_server,
   normalize_reasoning_effort,
+  serve_http_until_exit,
 )
 from test_batch_multiway_qwen4 import _build_synthetic_4l
 from test_dflash2_qwen4 import _make_synth_dflash2_dir
@@ -1052,6 +1065,831 @@ class TestQwen4ServerHTTP(unittest.TestCase):
     finally:
       model_mtp.close()
       ple_mtp.unlink(missing_ok=True)
+
+  def test_07_ple_prefetch_timeout_ownership_isolation(self):
+    tok = _build_synthetic_tokenizer(1024)
+    model, ple_bin = _build_synthetic_4l(seed=2071, max_context=256, prefill_chunk=32, with_mtp=False)
+    engine = Qwen4ServerEngine(
+      model,
+      tok,
+      model_alias="qwen4-synth-ple-race",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      ple_bin_path=ple_bin,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    engine._ple_prefetch_timeout_s = 0.04
+    engine._ple_clear_timeout_s = 0.04
+    orig_ple_storage = model.ple_storage
+    assert orig_ple_storage is not None
+    ple_rb = model.ple_row_bytes
+
+    c1_entered = threading.Event()
+    c1_release = threading.Event()
+    c1_exited = threading.Event()
+    c2_entered = threading.Event()
+    c2_release = threading.Event()
+    c3_entered = threading.Event()
+    c3_release = threading.Event()
+    c3_exited = threading.Event()
+    call_idx = 0
+    call_lock = threading.Lock()
+
+    class _ControlledPleStorage:
+      def lookup_rows_raw_bg(self, rids: np.ndarray) -> np.ndarray:
+        nonlocal call_idx
+        with call_lock:
+          call_idx += 1
+          cid = call_idx
+        rshape = np.asarray(rids).shape
+        if cid == 1:
+          c1_entered.set()
+          c1_release.wait(timeout=5.0)
+          out = np.full((*rshape, ple_rb), 41, dtype=np.uint8)
+          c1_exited.set()
+          return out
+        if cid == 2:
+          c2_entered.set()
+          c2_release.wait(timeout=5.0)
+          return np.full((*rshape, ple_rb), 42, dtype=np.uint8)
+        if cid == 3:
+          c3_entered.set()
+          c3_release.wait(timeout=5.0)
+          out = np.full((*rshape, ple_rb), 43, dtype=np.uint8)
+          c3_exited.set()
+          return out
+        return np.full((*rshape, ple_rb), 44, dtype=np.uint8)
+
+    try:
+      model.ple_storage = _ControlledPleStorage()  # type: ignore[assignment]
+      req = engine.submit(
+        [10 + (i % 50) for i in range(160)],
+        max_tokens=4,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=1,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        seed=1,
+        cancel_ev=threading.Event(),
+        req_id="ple-race",
+      )
+      req.slot = 0
+      req.prefill_suffix = list(req.prompt_ids)
+      req.prefill_offset = 0
+
+      # 1. Chunk 1 (offset=0, marker=41) times out in _take_chunk_ple_prefetch -> must return None
+      engine._start_chunk_ple_prefetch(req)
+      self.assertTrue(c1_entered.wait(timeout=2.0))
+      got_c1 = engine._take_chunk_ple_prefetch(req, expected_len=32)
+      self.assertIsNone(got_c1)
+
+      # 2. Start chunk 2 (offset=32, marker=42); let chunk 1 finish while chunk 2 is running
+      req.prefill_offset = 32
+      engine._start_chunk_ple_prefetch(req)
+      self.assertTrue(c2_entered.wait(timeout=2.0))
+      c1_release.set()
+      self.assertTrue(c1_exited.wait(timeout=2.0))
+      c2_release.set()
+
+      got_c2 = engine._take_chunk_ple_prefetch(req, expected_len=32)
+      self.assertIsNotNone(got_c2)
+      self.assertEqual(got_c2.shape, (1, 32, model.num_ple_heads, ple_rb))
+      self.assertTrue(np.all(got_c2 == 42), f"Expected marker 42, got unique={np.unique(got_c2)}")
+
+      # 3. _clear_chunk_ple_prefetch times out on chunk 3 (marker=43), then chunk 4 (marker=44) runs and completes
+      #    before chunk 3 finishes -> req.ple_prefetch_job must stay isolated.
+      req.prefill_offset = 64
+      engine._start_chunk_ple_prefetch(req)
+      self.assertTrue(c3_entered.wait(timeout=2.0))
+      engine._clear_chunk_ple_prefetch(req)
+      self.assertIsNone(req.ple_prefetch_job)
+
+      req.prefill_offset = 96
+      engine._start_chunk_ple_prefetch(req)
+      got_c4 = engine._take_chunk_ple_prefetch(req, expected_len=32)
+      self.assertIsNotNone(got_c4)
+      self.assertTrue(np.all(got_c4 == 44), f"Expected marker 44, got unique={np.unique(got_c4)}")
+
+      c3_release.set()
+      self.assertTrue(c3_exited.wait(timeout=2.0))
+      self.assertIsNone(req.ple_prefetch_job)
+
+      # 4. Offset and expected_len mismatches reject stale prefetch cleanly
+      req.prefill_offset = 96
+      engine._start_chunk_ple_prefetch(req)
+      self.assertIsNone(engine._take_chunk_ple_prefetch(req, expected_len=16))
+      engine._start_chunk_ple_prefetch(req)
+      req.prefill_offset = 128
+      self.assertIsNone(engine._take_chunk_ple_prefetch(req, expected_len=32))
+    finally:
+      c1_release.set()
+      c2_release.set()
+      c3_release.set()
+      model.ple_storage = orig_ple_storage
+      engine.close()
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+  def test_08_speculative_thinking_temperature_cross_boundary(self):
+    tok = _build_synthetic_tokenizer(1024)
+    tc_id = int(tok.tokenize_segment(THINK_C, allow_special=True)[0])
+    to_id = int(tok.tokenize_segment(THINK_O, allow_special=True)[0])
+
+    # Shared synthetic target distribution at pos 1 (immediately after </think>)
+    k_out, q_w = 64, 16
+    cand_4_ids = np.array([20, 21, 22, 23], dtype=np.int32)
+    topi_row_0 = np.arange(k_out, dtype=np.int32) + 300
+    topi_row_0[0] = tc_id
+    topv_row_0 = np.full((k_out,), -30.0, dtype=np.float32)
+    topv_row_0[0] = 12.0
+
+    topi_row_1 = np.arange(k_out, dtype=np.int32) + 400
+    topi_row_1[:4] = cand_4_ids
+    topv_row_1 = np.full((k_out,), -30.0, dtype=np.float32)
+    topv_row_1[:4] = np.array([3.0, 2.5, 2.0, 1.5], dtype=np.float32)
+
+    topi_row_open = topi_row_0.copy()
+    topi_row_open[0] = to_id
+    topv_row_open = topv_row_0.copy()
+
+    def _ref_4(temp_v: float) -> np.ndarray:
+      idx_r, pr_r = _filtered_distribution_from_topk(
+        topv_row_1, topi_row_1, temperature=temp_v, top_p=1.0, top_k=20, min_p=0.0,
+      )
+      out = np.zeros((4,), dtype=np.float64)
+      for ii, pp in zip(idx_r.tolist(), pr_r.tolist()):
+        if 20 <= ii <= 23:
+          out[ii - 20] = pp
+      return out
+
+    p_t04 = _ref_4(0.4)
+    p_t20 = _ref_4(2.0)
+    p_t15 = _ref_4(1.5)
+    self.assertGreater(float(np.sum(np.abs(p_t04 - p_t20))), 0.40)
+
+    # 1. CPU host block verification (_verify_dflash2_topk_block): 2.0 -> 0.4 across </think>
+    rng = np.random.default_rng(202612081)
+    q4 = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
+    topv_b = np.stack([topv_row_0, topv_row_1, topv_row_1, topv_row_1], axis=0)
+    topi_b = np.stack([topi_row_0, topi_row_1, topi_row_1, topi_row_1], axis=0)
+    q_ids_b = np.zeros((3, q_w), dtype=np.int32)
+    q_probs_b = np.zeros((3, q_w), dtype=np.float32)
+    q_ids_b[0, 0], q_probs_b[0, 0] = tc_id, 1.0
+    q_ids_b[1, :4], q_probs_b[1, :4] = cand_4_ids, q4.astype(np.float32)
+    q_ids_b[2, :4], q_probs_b[2, :4] = cand_4_ids, q4.astype(np.float32)
+
+    cnt_cpu = np.zeros((4,), dtype=np.int64)
+    n_cpu = 4000
+    for _ in range(n_cpu):
+      d_samp = np.array(
+        [tc_id, int(rng.choice(cand_4_ids, p=q4)), int(rng.choice(cand_4_ids, p=q4))],
+        dtype=np.int32,
+      )
+      em, _ = _verify_dflash2_topk_block(
+        d_samp, topv_b, topi_b, q_ids_b, q_probs_b,
+        2.0, 1.0, 20, 0.0, rng,
+        alt_temperature=0.4, in_thinking=True, think_close_id=tc_id, think_open_id=to_id,
+      )
+      self.assertEqual(em[0], tc_id)
+      cnt_cpu[em[1] - 20] += 1
+    emp_cpu = cnt_cpu / float(n_cpu)
+    self.assertLess(float(np.sum(np.abs(emp_cpu - p_t04))), 0.04)
+    self.assertGreater(float(np.sum(np.abs(emp_cpu - p_t20))), 0.35)
+
+    # 2. CPU penalized/full-logits block verification: >0 -> 0.0 and 0.0 -> 1.5 across </think>
+    full_lg = np.full((4, 1024), -30.0, dtype=np.float32)
+    full_lg[0, tc_id] = 12.0
+    full_lg[1, 20:24] = np.array([3.0, 2.5, 2.0, 1.5], dtype=np.float32)
+    full_lg[2, 20:24] = np.array([3.0, 2.5, 2.0, 1.5], dtype=np.float32)
+    full_lg[3, 20:24] = np.array([3.0, 2.5, 2.0, 1.5], dtype=np.float32)
+    for _ in range(128):
+      d_pen = np.array(
+        [tc_id, int(rng.choice(cand_4_ids, p=q4)), int(rng.choice(cand_4_ids, p=q4))],
+        dtype=np.int32,
+      )
+      em_g, _ = _verify_dflash2_penalized_or_full_block(
+        d_pen,
+        topv_b, topi_b, lambda: full_lg, q_ids_b, q_probs_b,
+        1.5, 1.0, 20, 0.0, 1.0, 1.5, {20}, k_out, rng,
+        alt_temperature=0.0, in_thinking=True, think_close_id=tc_id, think_open_id=to_id,
+      )
+      # With presence_penalty=1.5 on token 20, penalized logits at pos 1 are [1.5, 2.5, 2.0, 1.5] -> greedy argmax=21
+      self.assertEqual(em_g[:2], [tc_id, 21])
+
+    cnt_0_to_15 = np.zeros((4,), dtype=np.int64)
+    for _ in range(n_cpu):
+      em_s, _ = _verify_dflash2_penalized_or_full_block(
+        np.array([tc_id, 22, 20], dtype=np.int32),
+        topv_b, topi_b, lambda: full_lg, None, None,
+        0.0, 1.0, 20, 0.0, 1.0, 0.0, set(), k_out, rng,
+        alt_temperature=1.5, in_thinking=True, think_close_id=tc_id, think_open_id=to_id,
+      )
+      cnt_0_to_15[em_s[1] - 20] += 1
+    self.assertLess(float(np.sum(np.abs(cnt_0_to_15 / float(n_cpu) - p_t15))), 0.04)
+
+    # 3. CPU tree verification (_verify_dflash2_tree_step) for chain AND branching
+    # Tree: 0 -> 1 (</think>) -> {2, 3} sampled without replacement from q4 (branching at node 1)
+    tr_par_br = np.array([-1, 0, 1, 1], dtype=np.int32)
+    tr_cids_br = np.zeros((3, q_w), dtype=np.int32)
+    tr_cprobs_br = np.zeros((3, q_w), dtype=np.float32)
+    tr_cids_br[0, 0], tr_cprobs_br[0, 0] = tc_id, 1.0
+    tr_cids_br[1, :4], tr_cprobs_br[1, :4] = cand_4_ids, q4.astype(np.float32)
+    cnt_tr_br = np.zeros((4,), dtype=np.int64)
+    for _ in range(n_cpu):
+      ch_br = rng.choice(cand_4_ids, size=2, replace=False, p=q4)
+      tr_toks_br = np.array([10, tc_id, int(ch_br[0]), int(ch_br[1])], dtype=np.int32)
+      em_tb, _, _, _ = _verify_dflash2_tree_step(
+        tr_toks_br, tr_par_br, topv_b, topi_b, lambda: full_lg,
+        2.0, 1.0, 20, 0.0, 1.0, 0.0, None, k_out, rng,
+        cand_ids=tr_cids_br, cand_probs=tr_cprobs_br,
+        alt_temperature=0.4, in_thinking=True, think_close_id=tc_id, think_open_id=to_id,
+      )
+      self.assertEqual(em_tb[0], tc_id)
+      cnt_tr_br[em_tb[1] - 20] += 1
+    self.assertLess(float(np.sum(np.abs(cnt_tr_br / float(n_cpu) - p_t04))), 0.04)
+
+    # Re-entering <think>: in_thinking=False, temp=0.0 -> alt_temp=1.5 across <think>
+    topv_re = np.stack([topv_row_open, topv_row_1, topv_row_1, topv_row_1], axis=0)
+    topi_re = np.stack([topi_row_open, topi_row_1, topi_row_1, topi_row_1], axis=0)
+    tr_toks_ch = np.array([10, to_id, 22, 20], dtype=np.int32)
+    tr_par_ch = np.array([-1, 0, 1, 2], dtype=np.int32)
+    cnt_re = np.zeros((4,), dtype=np.int64)
+    for _ in range(n_cpu):
+      em_re, _, _, _ = _verify_dflash2_tree_step(
+        tr_toks_ch, tr_par_ch, topv_re, topi_re, lambda: full_lg,
+        0.0, 1.0, 20, 0.0, 1.0, 0.0, None, k_out, rng,
+        alt_temperature=1.5, in_thinking=False, think_close_id=tc_id, think_open_id=to_id,
+      )
+      self.assertEqual(em_re[0], to_id)
+      cnt_re[em_re[1] - 20] += 1
+    self.assertLess(float(np.sum(np.abs(cnt_re / float(n_cpu) - p_t15))), 0.04)
+
+    # 4. GPU device_accept kernels (block T_V in {4, 8} + tree T_V in {4, 8} chain & branch + 9-col compat)
+    dev = "CUDA"
+    b_mc, n_rounds = 2000, 3
+    for tv in (4, 8):
+      depth = tv - 1
+      cand_blk = np.empty((b_mc, tv), dtype=np.int32)
+      cand_blk[:, 0] = 99
+      cand_blk[:, 1] = tc_id
+      cand_blk[:, 2:] = rng.choice(cand_4_ids, size=(b_mc, tv - 2), p=q4).astype(np.int32)
+      topv_blk = np.broadcast_to(topv_row_1[None, None, :], (b_mc, tv, k_out)).copy()
+      topi_blk = np.broadcast_to(topi_row_1[None, None, :], (b_mc, tv, k_out)).copy()
+      topv_blk[:, 0, :] = topv_row_0
+      topi_blk[:, 0, :] = topi_row_0
+      cids_blk = np.zeros((b_mc, depth, q_w), dtype=np.int32)
+      cprobs_blk = np.zeros((b_mc, depth, q_w), dtype=np.float32)
+      cids_blk[:, 0, 0], cprobs_blk[:, 0, 0] = tc_id, 1.0
+      cids_blk[:, 1:, :4] = cand_4_ids
+      cprobs_blk[:, 1:, :4] = 0.25
+
+      cand_t = Tensor(cand_blk, dtype=dtypes.int32, device=dev).realize()
+      tv_t = Tensor(topv_blk, device=dev).realize()
+      ti_t = Tensor(topi_blk, dtype=dtypes.int32, device=dev).realize()
+      ci_t = Tensor(cids_blk, dtype=dtypes.int32, device=dev).realize()
+      cp_t = Tensor(cprobs_blk, device=dev).realize()
+      pk_b = Tensor.zeros((b_mc, tv + 1), dtype=dtypes.int32, device=dev).realize()
+      im_b = Tensor.zeros((b_mc, 4), dtype=dtypes.int32, device=dev).realize()
+
+      # 4a. Block: 2.0 -> 0.4 across </think>
+      cnt_gb = np.zeros((4,), dtype=np.int64)
+      for rd in range(n_rounds):
+        sds = rng.integers(1, (1 << 62), size=b_mc).tolist()
+        p_blk = Qwen4TinygradModel._pack_dflash2_accept_params(
+          [0] * b_mc, [10 + rd * 8] * b_mc,
+          [2.0] * b_mc, [1.0] * b_mc, [0.0] * b_mc, [20] * b_mc, sds, [1] * b_mc,
+          padded_alt_temps=[0.4] * b_mc, padded_in_thinking=[1] * b_mc,
+          padded_think_close_ids=[tc_id] * b_mc, padded_think_open_ids=[to_id] * b_mc,
+        )
+        pk_b, im_b = cuda_dflash2_accept_block(
+          cand_t, tv_t, ti_t, ci_t, cp_t, Tensor(p_blk, dtype=dtypes.int32, device=dev).realize(), pk_b, im_b,
+        )
+        Tensor.realize(pk_b, im_b)
+        arr = pk_b.numpy()
+        self.assertTrue(np.all(arr[:, 1] == tc_id))
+        cnt_gb += np.bincount(arr[:, 2] - 20, minlength=4)[:4]
+      emp_gb = cnt_gb / float(b_mc * n_rounds)
+      self.assertLess(float(np.sum(np.abs(emp_gb - p_t04))), 0.04, f"GPU block tv={tv} 2.0->0.4 L1 mismatch")
+      self.assertGreater(float(np.sum(np.abs(emp_gb - p_t20))), 0.35)
+
+      # 4b. Block: >0 -> 0.0 (deterministic argmax=20) and 0.0 -> 1.5 (has_q=0) + 9-col backward compat
+      p_g0 = Qwen4TinygradModel._pack_dflash2_accept_params(
+        [0] * b_mc, [10] * b_mc, [1.5] * b_mc, [1.0] * b_mc, [0.0] * b_mc, [20] * b_mc,
+        rng.integers(1, (1 << 62), size=b_mc).tolist(), [1] * b_mc,
+        padded_alt_temps=[0.0] * b_mc, padded_in_thinking=[1] * b_mc,
+        padded_think_close_ids=[tc_id] * b_mc, padded_think_open_ids=[to_id] * b_mc,
+      )
+      pk_b, im_b = cuda_dflash2_accept_block(
+        cand_t, tv_t, ti_t, ci_t, cp_t, Tensor(p_g0, dtype=dtypes.int32, device=dev).realize(), pk_b, im_b,
+      )
+      Tensor.realize(pk_b)
+      arr_g0 = pk_b.numpy()
+      self.assertTrue(np.all(arr_g0[:, 1] == tc_id))
+      self.assertTrue(np.all(arr_g0[:, 2] == 20))
+
+      cnt_0_15 = np.zeros((4,), dtype=np.int64)
+      for rd in range(n_rounds):
+        p_015 = Qwen4TinygradModel._pack_dflash2_accept_params(
+          [0] * b_mc, [50 + rd * 8] * b_mc, [0.0] * b_mc, [1.0] * b_mc, [0.0] * b_mc, [20] * b_mc,
+          rng.integers(1, (1 << 62), size=b_mc).tolist(), [0] * b_mc,
+          padded_alt_temps=[1.5] * b_mc, padded_in_thinking=[1] * b_mc,
+          padded_think_close_ids=[tc_id] * b_mc, padded_think_open_ids=[to_id] * b_mc,
+        )
+        pk_b, im_b = cuda_dflash2_accept_block(
+          cand_t, tv_t, ti_t, ci_t, cp_t, Tensor(p_015, dtype=dtypes.int32, device=dev).realize(), pk_b, im_b,
+        )
+        Tensor.realize(pk_b)
+        arr_015 = pk_b.numpy()
+        self.assertTrue(np.all(arr_015[:, 1] == tc_id))
+        cnt_0_15 += np.bincount(arr_015[:, 2] - 20, minlength=4)[:4]
+      self.assertLess(float(np.sum(np.abs(cnt_0_15 / float(b_mc * n_rounds) - p_t15))), 0.04)
+
+      # 9-col backward compatibility smoke check on block
+      pk_b9, im_b9 = cuda_dflash2_accept_block(
+        cand_t, tv_t, ti_t, ci_t, cp_t,
+        Tensor(p_g0[:, :9].copy(), dtype=dtypes.int32, device=dev).realize(), pk_b, im_b,
+      )
+      Tensor.realize(pk_b9, im_b9)
+      self.assertEqual(int(pk_b9.numpy()[0, 1]), tc_id)
+
+      # 4c. Tree (is_chain AND branching) with T_V in {4, 8}
+      tmeta_chain = np.zeros((b_mc, tv, 4), dtype=np.int32)
+      for t_i in range(tv):
+        tmeta_chain[:, t_i, 0] = t_i - 1
+      tt_chain = np.empty((b_mc, tv), dtype=np.int32)
+      tt_chain[:, 0] = 99
+      tt_chain[:, 1] = tc_id
+      tt_chain[:, 2:] = rng.choice(cand_4_ids, size=(b_mc, tv - 2), p=q4).astype(np.int32)
+
+      tmeta_br = np.zeros((b_mc, tv, 4), dtype=np.int32)
+      tmeta_br[:, 0, 0] = -1
+      tmeta_br[:, 1, 0] = 0
+      tmeta_br[:, 2, 0] = 1
+      tmeta_br[:, 3, 0] = 1
+      for t_i in range(4, tv):
+        tmeta_br[:, t_i, 0] = t_i - 1
+      tt_br = np.empty((b_mc, tv), dtype=np.int32)
+      tt_br[:, 0] = 99
+      tt_br[:, 1] = tc_id
+      for r_i in range(b_mc):
+        tt_br[r_i, 2:4] = rng.choice(cand_4_ids, size=2, replace=False, p=q4).astype(np.int32)
+      if tv > 4:
+        tt_br[:, 4:] = rng.choice(cand_4_ids, size=(b_mc, tv - 4), p=q4).astype(np.int32)
+
+      pk_tr = Tensor.zeros((b_mc, tv + 3), dtype=dtypes.int32, device=dev).realize()
+      cm_tr = Tensor.zeros((b_mc, 4), dtype=dtypes.int32, device=dev).realize()
+      im_tr = Tensor.zeros((b_mc, 4), dtype=dtypes.int32, device=dev).realize()
+
+      for tag, tt_arr, tm_arr in (("chain", tt_chain, tmeta_chain), ("branch", tt_br, tmeta_br)):
+        tt_t = Tensor(tt_arr, dtype=dtypes.int32, device=dev).realize()
+        tm_t = Tensor(tm_arr, dtype=dtypes.int32, device=dev).realize()
+        cnt_gt = np.zeros((4,), dtype=np.int64)
+        for rd in range(n_rounds):
+          p_tr = Qwen4TinygradModel._pack_dflash2_accept_params(
+            [0] * b_mc, [100 + rd * 8] * b_mc, [2.0] * b_mc, [1.0] * b_mc, [0.0] * b_mc, [20] * b_mc,
+            rng.integers(1, (1 << 62), size=b_mc).tolist(), [1] * b_mc,
+            padded_alt_temps=[0.4] * b_mc, padded_in_thinking=[1] * b_mc,
+            padded_think_close_ids=[tc_id] * b_mc, padded_think_open_ids=[to_id] * b_mc,
+          )
+          pk_tr, cm_tr, im_tr = cuda_dflash2_accept_tree(
+            tt_t, tm_t, tv_t, ti_t, ci_t, cp_t, Tensor(p_tr, dtype=dtypes.int32, device=dev).realize(),
+            pk_tr, cm_tr, im_tr,
+          )
+          Tensor.realize(pk_tr, cm_tr, im_tr)
+          arr_t = pk_tr.numpy()
+          self.assertTrue(np.all(arr_t[:, 3] == tc_id))
+          cnt_gt += np.bincount(arr_t[:, 4] - 20, minlength=4)[:4]
+        emp_gt = cnt_gt / float(b_mc * n_rounds)
+        self.assertLess(float(np.sum(np.abs(emp_gt - p_t04))), 0.04, f"GPU tree {tag} tv={tv} mismatch")
+        self.assertGreater(float(np.sum(np.abs(emp_gt - p_t20))), 0.35)
+
+        # Also check 0.0 -> 1.5 (has_q=0) on tree branch & chain
+        cnt_gt0 = np.zeros((4,), dtype=np.int64)
+        for rd in range(n_rounds):
+          p_tr0 = Qwen4TinygradModel._pack_dflash2_accept_params(
+            [0] * b_mc, [200 + rd * 8] * b_mc, [0.0] * b_mc, [1.0] * b_mc, [0.0] * b_mc, [20] * b_mc,
+            rng.integers(1, (1 << 62), size=b_mc).tolist(), [0] * b_mc,
+            padded_alt_temps=[1.5] * b_mc, padded_in_thinking=[1] * b_mc,
+            padded_think_close_ids=[tc_id] * b_mc, padded_think_open_ids=[to_id] * b_mc,
+          )
+          pk_tr, cm_tr, im_tr = cuda_dflash2_accept_tree(
+            tt_t, tm_t, tv_t, ti_t, ci_t, cp_t, Tensor(p_tr0, dtype=dtypes.int32, device=dev).realize(),
+            pk_tr, cm_tr, im_tr,
+          )
+          Tensor.realize(pk_tr)
+          arr_t0 = pk_tr.numpy()
+          self.assertTrue(np.all(arr_t0[:, 3] == tc_id))
+          cnt_gt0 += np.bincount(arr_t0[:, 4] - 20, minlength=4)[:4]
+        self.assertLess(float(np.sum(np.abs(cnt_gt0 / float(b_mc * n_rounds) - p_t15))), 0.04)
+
+    # 5. Real Qwen4ServerEngine scheduler passes alt_temperature / boundaries on step 1 and flips after </think>
+    recorded_params: list[dict] = []
+
+    class _FakeDrafter:
+      block_size = 8
+      max_batch = 2
+
+      def __init__(self):
+        self.ring_end = [0, 0]
+
+      def reset_slot(self, _slot: int) -> None:
+        pass
+
+    class _FakeModel:
+      def __init__(self):
+        self.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+        self.batch_size = 2
+        self.prefill_chunk_size = 32
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = "CUDA"
+        self.vision = None
+        self.mtp = None
+        self.mtp_k = 0
+        self.t_v = 8
+        self.dflash2 = _FakeDrafter()
+        self.dflash2.ring_end = [0, 0]
+        self.ple_storage = None
+        self.ple_meta = None
+        self.seq_positions = [0, 0]
+        self.token_histories = [[], []]
+        self._mtp_active_slots = [False, False]
+        self._dflash2_active_slots = [False, False]
+        self._mtp_slots = [0, 0]
+        self._mtp_prev_emitted_slots = [[], []]
+        self._slot_rope_dirty = [False, False]
+        self._step_i = 0
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        self.dflash2.ring_end[slot] = len(prompt_ids)
+        logits = np.full((1024,), -20.0, dtype=np.float32)
+        logits[42] = 20.0
+        return Tensor(logits)
+
+      def dflash2_decode_step(self, slot: int, _pending_tok: int, *, cur_tv: int = 8, params=None, **_kw):
+        recorded_params.append(dict(params or {}))
+        self._step_i += 1
+        if self._step_i == 1:
+          em = [tc_id, 43]
+        else:
+          em = [44, 45]
+        self.seq_positions[slot] += len(em)
+        self.dflash2.ring_end[slot] = self.seq_positions[slot]
+        return em, len(em) - 1, {"step_s": 0.001}
+
+    fake_m = _FakeModel()
+    eng_sched = Qwen4ServerEngine(
+      fake_m,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-sched-thinktemp",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_tree=True,
+      default_reasoning_effort="high",
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    try:
+      req_s = eng_sched.submit(
+        [10, 11],
+        max_tokens=5,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=20,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        presence_penalty=0.0,
+        seed=7,
+        cancel_ev=threading.Event(),
+        req_id="sched-tt",
+        expect_think=True,
+      )
+      eng_sched._admit_and_prefill_tick()
+      self.assertIn(0, eng_sched._active)
+      self.assertTrue(req_s.in_thinking)
+      eng_sched._step_active()
+      self.assertFalse(req_s.in_thinking)
+      eng_sched._step_active()
+      self.assertEqual(len(recorded_params), 2)
+      self.assertAlmostEqual(recorded_params[0]["temperature"], 0.9)
+      self.assertAlmostEqual(recorded_params[0]["alt_temperature"], 0.6)
+      self.assertTrue(recorded_params[0]["in_thinking"])
+      self.assertEqual(recorded_params[0]["think_close_id"], tc_id)
+      self.assertEqual(recorded_params[0]["think_open_id"], to_id)
+      self.assertAlmostEqual(recorded_params[1]["temperature"], 0.6)
+      self.assertAlmostEqual(recorded_params[1]["alt_temperature"], 0.9)
+      self.assertFalse(recorded_params[1]["in_thinking"])
+    finally:
+      eng_sched.close()
+
+    # 5b. MTP mid-step </think> temperature switch (top-K and full-logits/penalized branches)
+    class _FakeMtpRunner:
+      top_k_out = k_out
+
+      def __init__(self, d1_tok: int):
+        self.d1_tok = d1_tok
+        self.topv_arr = np.stack([topv_row_0, topv_row_1, topv_row_1], axis=0)[None, :, :]
+        self.topi_arr = np.stack([topi_row_0, topi_row_1, topi_row_1], axis=0)[None, :, :]
+
+      def step(self, *_a, **_kw):
+        cand_m = np.array([[99, tc_id, self.d1_tok]], dtype=np.int32)
+        return cand_m, self.topv_arr, self.topi_arr, {"step_s": 0.001}
+
+      def read_vlogits(self) -> np.ndarray:
+        return full_lg[:3][None, :, :]
+
+    mtp_stub = object.__new__(Qwen4TinygradModel)
+    mtp_stub.batch_size = 1
+    mtp_stub.mtp = object()
+    mtp_stub.mtp_k = 2
+    mtp_stub.t_v = 3
+    mtp_stub.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+    mtp_stub.mtp_v_hyper_x_slots = object()
+    mtp_stub._mtp_active_slots = [True]
+    mtp_stub.seq_positions = [10]
+    mtp_stub.seq_pos = 10
+    mtp_stub.token_histories = [[]]
+    mtp_stub._mtp_slots = [0]
+    mtp_stub._mtp_base_positions = [10]
+    mtp_stub._mtp_prev_emitted_slots = [[0]]
+    mtp_stub._slot_mtp_synced_pos = [-1]
+    mtp_stub.flush_pending_gdn_commit = lambda **_kw: None  # type: ignore[method-assign]
+    mtp_runner = _FakeMtpRunner(22)
+    mtp_stub._ensure_batch_mtp_runner = lambda _b: (mtp_runner, None, None, None)  # type: ignore[method-assign]
+
+    # Top-K branch: 1.5 -> 0.0 across </think> must deterministically emit argmax=20 at pos 1
+    for _ in range(32):
+      mtp_stub.seq_positions[0] = 10
+      em_m, _, _ = mtp_stub.mtp_decode_batch_step(
+        [0],
+        params_by_slot={0: {
+          "temperature": 1.5, "alt_temperature": 0.0, "in_thinking": True,
+          "think_close_id": tc_id, "think_open_id": to_id, "top_p": 1.0, "top_k": 20, "min_p": 0.0, "rng": rng,
+        }},
+      )
+      self.assertEqual(em_m[0][:2], [tc_id, 20])
+
+    # Full-logits/penalized branch: 1.5 -> 0.0 with presence_penalty=1.5 on {20} emits penalized argmax=21
+    for _ in range(32):
+      mtp_stub.seq_positions[0] = 10
+      em_mp, _, _ = mtp_stub.mtp_decode_batch_step(
+        [0],
+        params_by_slot={0: {
+          "temperature": 1.5, "alt_temperature": 0.0, "in_thinking": True,
+          "think_close_id": tc_id, "think_open_id": to_id, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+          "repetition_penalty": 1.0, "presence_penalty": 1.5, "seen_tokens": {20}, "rng": rng,
+        }},
+      )
+      self.assertEqual(em_mp[0][:2], [tc_id, 21])
+
+    # Top-K & full-logits branches: 2.0 -> 0.4 across </think> must match p_t04 over 4,000 draws
+    for label, topk_val in (("topk", 20), ("full", 0)):
+      cnt_mtp = np.zeros((4,), dtype=np.int64)
+      n_mtp = 4000
+      for _ in range(n_mtp):
+        mtp_stub.seq_positions[0] = 10
+        em_ms, _, _ = mtp_stub.mtp_decode_batch_step(
+          [0],
+          params_by_slot={0: {
+            "temperature": 2.0, "alt_temperature": 0.4, "in_thinking": True,
+            "think_close_id": tc_id, "think_open_id": to_id, "top_p": 1.0, "top_k": topk_val, "min_p": 0.0, "rng": rng,
+          }},
+        )
+        self.assertEqual(em_ms[0][0], tc_id)
+        cnt_mtp[em_ms[0][1] - 20] += 1
+      emp_mtp = cnt_mtp / float(n_mtp)
+      self.assertLess(float(np.sum(np.abs(emp_mtp - p_t04))), 0.04, f"MTP {label} L1 mismatch")
+      self.assertGreater(float(np.sum(np.abs(emp_mtp - p_t20))), 0.35)
+
+    # 6. End-to-end synthetic 4L DFlash2 tree + MTP with thinking_temperature=0.9 & temperature=0.6
+    model_4l, ple_4l = _build_synthetic_4l(seed=2082, max_context=256, prefill_chunk=32, with_mtp=False)
+    df_dir = Path(__file__).resolve().parent / ".test_scratch" / "synth_df2_thinktemp_test"
+    if df_dir.exists():
+      shutil.rmtree(df_dir)
+    _make_synth_dflash2_dir(
+      df_dir, np.random.default_rng(202612082), n_layers=2, hidden_size=2048, inter_size=6144,
+      vocab_size=model_4l.cfg.vocab_size, target_layer_ids=[0, 1, 2], sliding_window=64, is_causal=True,
+    )
+    model_4l.attach_dflash2(df_dir, weight_fmt="mxfp8")
+    eng_4l = Qwen4ServerEngine(
+      model_4l,
+      tok,
+      model_alias="qwen4-4l-df2-tt",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_tree=True,
+      ple_bin_path=ple_4l,
+      default_reasoning_effort="high",
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    srv_4l = None
+    srv_t = None
+    try:
+      eng_4l.warmup()
+      eng_4l.start()
+      srv_4l = create_http_server("127.0.0.1", 0, eng_4l)
+      port_4l = int(srv_4l.server_address[1])
+      srv_t = threading.Thread(target=srv_4l.serve_forever, daemon=True)
+      srv_t.start()
+      st, resp = _http_json(port_4l, "POST", "/v1/chat/completions", {
+        "model": "qwen4-4l-df2-tt",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 12,
+        "temperature": 0.6,
+        "thinking_temperature": 0.9,
+        "seed": 11,
+      })
+      self.assertEqual(st, 200)
+      self.assertGreater(resp["timings"]["dflash2_steps"], 0)
+    finally:
+      if srv_4l is not None:
+        srv_4l.shutdown()
+        srv_4l.server_close()
+      if srv_t is not None:
+        srv_t.join(timeout=5.0)
+      eng_4l.close()
+      model_4l.close()
+      ple_4l.unlink(missing_ok=True)
+      if df_dir.exists():
+        shutil.rmtree(df_dir, ignore_errors=True)
+
+  def test_09_worker_fatal_error_triggers_nonzero_exit(self):
+    tok = _build_synthetic_tokenizer(1024)
+    model, ple_bin = _build_synthetic_4l(seed=2091, max_context=256, prefill_chunk=32, with_mtp=False)
+    engine = Qwen4ServerEngine(
+      model,
+      tok,
+      model_alias="qwen4-synth-fatal",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=False,
+      ple_bin_path=ple_bin,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    srv = None
+    orig_ple = model.ple_storage
+    pf_release = threading.Event()
+    boom_gate = threading.Event()
+    try:
+      # 1. Fatal error during active + prefilling + pending requests triggers serve_http_until_exit -> 1
+      req_act = engine.submit(
+        [10, 11], max_tokens=4, temperature=0.0, top_p=1.0, top_k=1, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=1, cancel_ev=threading.Event(), req_id="f-act",
+      )
+      req_pf = engine.submit(
+        [12, 13], max_tokens=4, temperature=0.0, top_p=1.0, top_k=1, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=2, cancel_ev=threading.Event(), req_id="f-pf",
+      )
+      req_pend = engine.submit(
+        [14, 15], max_tokens=4, temperature=0.0, top_p=1.0, top_k=1, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=3, cancel_ev=threading.Event(), req_id="f-pend",
+      )
+
+      pf_entered = threading.Event()
+
+      class _SlowPle:
+        def lookup_rows_raw_bg(self, rids: np.ndarray) -> np.ndarray:
+          pf_entered.set()
+          pf_release.wait(timeout=5.0)
+          return np.zeros((*np.asarray(rids).shape, model.ple_row_bytes), dtype=np.uint8)
+
+      model.ple_storage = _SlowPle()  # type: ignore[assignment]
+      req_pf.slot = 1
+      req_pf.prefill_suffix = [12, 13, 14, 15]
+      req_pf.prefill_offset = 0
+      engine._start_chunk_ple_prefetch(req_pf)
+      self.assertTrue(pf_entered.wait(timeout=2.0))
+
+      with engine._cond:
+        engine._pending.clear()
+        req_act.slot = 0
+        engine._active[0] = req_act
+        engine._prefilling_req = req_pf
+        engine._pending.append(req_pend)
+
+      def _boom() -> None:
+        boom_gate.wait(timeout=5.0)
+        raise RuntimeError("simulated GPU fault")
+
+      engine._step_active = _boom  # type: ignore[method-assign]
+      engine._admit_and_prefill_tick = lambda: None  # type: ignore[method-assign]
+      engine.start()
+      srv = create_http_server("127.0.0.1", 0, engine)
+
+      close_called = threading.Event()
+      rc_box: list[int] = []
+
+      def _run_http() -> None:
+        with mock.patch("sys.stderr", new=io.StringIO()):
+          rc_box.append(
+            serve_http_until_exit(
+              srv, engine, install_signals=False, close_model=close_called.set, close_model_timeout_s=2.0,
+            )
+          )
+
+      http_thread = threading.Thread(target=_run_http, daemon=True)
+      http_thread.start()
+      self.assertTrue(srv.serving_started.wait(timeout=3.0))
+      boom_gate.set()
+      pf_release.set()
+
+      http_thread.join(timeout=5.0)
+      self.assertFalse(http_thread.is_alive(), "serve_http_until_exit did not exit promptly after worker fatal")
+      self.assertEqual(rc_box, [1])
+      self.assertTrue(close_called.is_set())
+      self.assertIn("RuntimeError: simulated GPU fault", engine.worker_error or "")
+      self.assertIsNone(req_pf.ple_prefetch_job)
+      for r_chk in (req_act, req_pf, req_pend):
+        kind, payload = r_chk.out_q.get(timeout=2.0)
+        self.assertEqual(kind, "error")
+        self.assertIn("Worker fatal error: RuntimeError: simulated GPU fault", str(payload))
+      model.ple_storage = orig_ple
+
+      # 2. Pre-crashed worker: /health returns 503 when callback isn't installed,
+      #    and serve_http_until_exit immediately exits with 1 when attached.
+      eng2 = Qwen4ServerEngine(
+        model, tok, model_alias="qwen4-synth-fatal2", max_batch=1,
+        use_mtp=False, use_dflash2=False, ple_bin_path=ple_bin, max_checkpoints=0, max_checkpoint_gb=0.0,
+      )
+      eng2._admit_and_prefill_tick = lambda: (_ for _ in ()).throw(RuntimeError("early fatal"))  # type: ignore[method-assign]
+      srv2 = create_http_server("127.0.0.1", 0, eng2)
+      port2 = int(srv2.server_address[1])
+      srv2_t = threading.Thread(target=srv2.serve_forever, daemon=True)
+      srv2_t.start()
+      try:
+        self.assertTrue(srv2.serving_started.wait(timeout=3.0))
+        eng2.start()
+        eng2.submit(
+          [10, 11], max_tokens=2, temperature=0.0, top_p=1.0, top_k=1, min_p=0.0,
+          repetition_penalty=1.0, presence_penalty=0.0, seed=1, cancel_ev=threading.Event(), req_id="f-early",
+        )
+        deadline = time.monotonic() + 3.0
+        while eng2.worker_alive and time.monotonic() < deadline:
+          time.sleep(0.02)
+        self.assertFalse(eng2.worker_alive)
+        st_h, health = _http_json(port2, "GET", "/health")
+        self.assertEqual(st_h, 503)
+        self.assertEqual(health["status"], "error")
+        self.assertFalse(health["worker_alive"])
+        srv2.shutdown()
+        srv2_t.join(timeout=3.0)
+        with mock.patch("sys.stderr", new=io.StringIO()):
+          rc2 = serve_http_until_exit(srv2, eng2, install_signals=False)
+        self.assertEqual(rc2, 1)
+      finally:
+        srv2.server_close()
+        eng2.close()
+
+      # 3. Clean shutdown returns 0
+      eng3 = Qwen4ServerEngine(
+        model, tok, model_alias="qwen4-synth-clean", max_batch=1,
+        use_mtp=False, use_dflash2=False, ple_bin_path=ple_bin, max_checkpoints=0, max_checkpoint_gb=0.0,
+      )
+      eng3.start()
+      srv3 = create_http_server("127.0.0.1", 0, eng3)
+      rc3_box: list[int] = []
+
+      def _run_clean() -> None:
+        rc3_box.append(serve_http_until_exit(srv3, eng3, install_signals=False))
+
+      t_clean = threading.Thread(target=_run_clean, daemon=True)
+      t_clean.start()
+      self.assertTrue(srv3.serving_started.wait(timeout=3.0))
+      srv3.shutdown()
+      t_clean.join(timeout=3.0)
+      self.assertFalse(t_clean.is_alive())
+      self.assertEqual(rc3_box, [0])
+    finally:
+      boom_gate.set()
+      pf_release.set()
+      model.ple_storage = orig_ple
+      if srv is not None:
+        srv.server_close()
+      engine.close()
+      model.close()
+      ple_bin.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

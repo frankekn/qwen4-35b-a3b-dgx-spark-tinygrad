@@ -250,6 +250,31 @@ Measured apples-to-apples on the full 40-layer model (`Blackfrost-AI/Cyber-Frost
 
 Verification: **239/239** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **47/47** core tests and **70/70** across all 8 offline/synthetic suites PASS (`0` skipped); `PLE mincore_pages = 0`.
 
+### J. `v0.9.0` Opt-In GPU-Resident PLE, Ring-Buffer Conv1D State & Direct GGUF Compatibility
+
+`v0.9.0` delivers three opt-in/structural packages plus entry-point and converter hardening while keeping NVMe `O_DIRECT` + `io_uring` as the default PLE path so large-context batched serving (`256K` `B=4`) preserves `~62 GiB` available unified memory:
+
+1. **Opt-In GPU-Resident PLE (`--ple-resident`, `PLE_RESIDENT=1`)**: Loads the entire quantized PLE table into GPU device memory via `O_DIRECT` chunked reads (`ple_mincore_pages = 0`), executes `cuda_ple_resident_gather` inside CUDA Graphs with zero-sync GPU chaining, and shares the resident path across `generate_greedy()` (1-token and multi-token prompts), `generate_dflash2()` (block and tree verify), `run_qwen4.py`, `server_qwen4.py`, and `serve.sh` (`ple_resident` reported in `/health`).
+2. **Ring-Buffer `conv1d` State (`R=16` GDN `D=1`, `R=32` PLE `D=3`)**: Adds 10 `conv1d_ring_*` kernels across decode, verify, tree verify, prefill, and `tree_commit` while keeping all legacy `conv1d` kernels intact and preserving canonical `(s_len, C)` `PrefixCheckpoint` capture/restore compatibility (`test_conv_ring_qwen4.py`: `3/3` PASS).
+3. **Direct Streaming GGUF Conversion (`pack_qwen4.py --gguf`) & Offline Numerical Oracle**: Streams local GGUF v2/v3 checkpoints directly into `sm_121a` shards (`--ple-fmt nvfp4|mxfp8|bf16`, `--tokenizer-dir`, `--allow-missing-tokenizer`), adding PR `#19722` fused weight names, PR `#19530` NVFP4 type 40, `_untile_gdn_v_heads` tiled-to-grouped GDN V-head untiling, atomic `.staging` swap with rollback on interrupted re-packs, NextN/MTP `blk.{num_layers}.*` / `.nextn.*` export, formal `qwen4exp.attention.recurrent_layers` slicing, and fail-fast `tiktoken.model` validation (`test_gguf_oracle_qwen4.py`: `5/5` PASS on both `tinygrad 166777c` and pinned `requirements.txt` `bbb064c`, 7-step logits cosine `0.9974–0.9986` vs upstream `Transformer.from_gguf`, MXFP8 vs BF16 PLE cosine `0.999953–0.999981`).
+
+#### 1. Live 40L Default NVMe (`O_DIRECT`) vs `--ple-resident` (`Blackfrost-AI/Cyber-Frost-35B`, `max_context=2048`)
+
+| Mode / Shape | Default NVMe (`O_DIRECT`) | **`--ple-resident`** | Delta | Notes (`PLE mincore_pages=0`) |
+|---|---:|---:|---:|---|
+| **`decode_b1`** | `18.53 ms` (`54.11 tok/s`) | **`17.95 ms` (`55.33 tok/s`)** | **`+2.3%`** | CUDA Graphs captured; greedy 1-tok & 2-tok exact match |
+| **`decode_b4`** | `25.95 ms` (`153.04 tok/s`) | **`25.81 ms` (`153.58 tok/s`)** | **`+0.4%`** | Batched decode (`B=4`) |
+| **`blk_1x4`** | `27.65 ms` (`108.30 tok/s`) | **`26.76 ms` (`109.54 tok/s`)** | **`+1.1%`** | DFlash2 block verify (`B=1, T_v=4`) |
+| **`blk_1x8`** | `33.81 ms` (`133.89 tok/s`) | **`32.61 ms` (`136.31 tok/s`)** | **`+1.8%`** | DFlash2 block verify (`B=1, T_v=8`) |
+| **`blk_4x8`** | `41.00 ms` (`465.48 tok/s`) | **`40.38 ms` (`475.98 tok/s`)** | **`+2.3%`** | DFlash2 block verify (`B=4, T_v=8`) |
+| **`tree_1x4`** | `26.81 ms` (`115.57 tok/s`) | **`26.55 ms` (`116.45 tok/s`)** | **`+0.8%`** | DFlash2 tree verify (`B=1, T_v=4`) |
+| **`tree_4x4`** | **`32.76 ms` (`383.75 tok/s`)** | `33.37 ms` (`361.02 tok/s`) | `-5.9%` | DRAM contention favors NVMe `O_DIRECT` + `io_uring` default |
+| **`tree_4x8`** | `41.28 ms` (**`366.52 tok/s`**) | `41.01 ms` (`360.71 tok/s`) | `-1.6%` | DRAM contention favors NVMe `O_DIRECT` + `io_uring` default |
+
+40L CLI entry-point parity (`generate_greedy` 1-token and 2-token prompts, `generate_dflash2` block and tree): exact token match between default NVMe `O_DIRECT` and `--ple-resident` (`ple_mincore_pages = 0`). 40L `PrefixCheckpoint` ring-wraparound parity at `pos=33` (crossing `R=16` GDN and `R=32` PLE): `ckpt_bytes == est_bytes == 66,890,240`, 4-step decode `max_abs_diff = 0.0` (`0-ULP`) on both NVMe default and `--ple-resident`.
+
+Verification: **256/256** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **47/47** core tests and **82/82** across all 11 offline/synthetic suites PASS (`0` skipped, including `test_m0_qwen4.py` with `QWEN4_MODEL_DIR`); `test_gguf_oracle_qwen4.py` (`5/5`) also PASS on pinned `tinygrad@bbb064c`; `PLE mincore_pages = 0`.
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep

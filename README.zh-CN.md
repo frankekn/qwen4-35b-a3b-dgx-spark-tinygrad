@@ -6,7 +6,7 @@
 
 [![单台 DGX Spark 实测：单路解码 60.17 tok/s、四路合计 131.05 tok/s、约 9K token 冷缓存测试的首 token 延迟 5.20 秒。SGLang 使用社区实测与其原有权重及缓存格式。](assets/hero.png)](docs/BENCHMARKS.md#8c-unmodified-tonyd2wildab_benchpy-512-tok-thinkingoff-dropped_cachestrue--published-single-spark-references)
 
-面向单台 NVIDIA DGX Spark（GB10，128 GiB 统一 LPDDR5X 内存，理论峰值带宽 273 GB/s）打造的 [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 原生 `sm_121a` 推理引擎，直接构建于未修改 HCQ 运行时的上游原版 TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy 和 Python 3.12 标准库之上。零 PyTorch、零 `transformers`、零 `tiktoken`、零 `safetensors`、零 vLLM、零 SGLang——通过 **208/208** 个经审计的 `sm_121a` CUDA/PTX 内核实现 **`0B/0B` PTXAS 寄存器溢出（register spills）**、**41/41** 核心单元测试通过（`compute-sanitizer` 0 错误 / 0 竞争风险），并在已捕获的 CUDA Graph 中达到最高 **GB10 理论 DRAM 带宽的 89.2%（`243.6 / 273 GB/s`）**。
+面向单台 NVIDIA DGX Spark（GB10，128 GiB 统一 LPDDR5X 内存，理论峰值带宽 273 GB/s）打造的 [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 原生 `sm_121a` 推理引擎，直接构建于未修改 HCQ 运行时的上游原版 TinyGrad（`tinygrad/tinygrad@bbb064c`）、NumPy 和 Python 3.12 标准库之上。零 PyTorch、零 `transformers`、零 `tiktoken`、零 `safetensors`、零 vLLM、零 SGLang——通过 **226/226** 个经审计的 `sm_121a` CUDA/PTX 内核实现 **`0B/0B` PTXAS 寄存器溢出（register spills）**、**46/46** 核心单元测试（**8 套共 68/68** 通过，`0` 跳过；`compute-sanitizer` 0 错误 / 0 竞争风险），并在已捕获的 CUDA Graph 中达到最高 **GB10 理论 DRAM 带宽的 89.2%（`243.6 / 273 GB/s`）**。
 
 ## 核心基准测试（单台 GB10 完整 40 层模型）
 
@@ -19,13 +19,14 @@
 | **Batched MTP（`K=2`）HTTP 服务器** | 256K | **134.3 / 144.6 tok/s** | `B=1`: `74.7 tok/s`，`B=2`: **`134.3 tok/s`**，`B=4`: **`144.6 tok/s`**（`avg_acc=1.28`） |
 | **纯 TinyGrad DFlash2（`B=1`, 自适应 `T_v`）** | 4K / 32K | **最高 187.3 tok/s** | 4K CLI：`PY_code` **`187.3 tok/s`**（`AL=6.33`）、`EN_math` `110.1`、`ZHTW_dgx` `67.9`；0-ULP `B=1 == T_v=4 == T_v=8` |
 | **Batched DFlash2 HTTP 服务器（`--dflash2`, `--dflash2-tree`）** | 32K（`B=4`，`fp16` / 可选 `nvfp4`） | **180.3 / 217.4 / 223.9 tok/s** | `v0.5.0` Hybrid Tree+Block（`DFLASH2_TREE=1`）：`B=1` 贪婪 `79.04–141.01`、`T=0.9` `90.10` prose / `89.24` code；`B=4` `214.07` 贪婪 / `215.78` `T=0.9`（`tree4`/`tree8`）；线性 `v6 device_accept` `217.40`（`fp16`） / `223.85`（`nvfp4`，KV 显存节省 `3.56x`） |
+| **`v0.7.0` DFlash2 Tree（`B=1..4`，原生 `B=3`）** | 40L 实机（`4K` `fp16` KV） | **102.8 / 233.9 / 287.0 tok/s** | `UNCENSORED-NVFP4` 无损 A/B（`PLE mincore=0`、`spec_prefetched=27,648`）：`1x4` **`102.8`**（`+3.7%`）、`2x4` **`167.4`**、原生 `3x4` **`233.9`**（`41.15 ms`、`78.0`/路）、`4x4` **`287.0`**（`+7.7%`、`45.74 ms`）、`4x8` **`251.6 tok/s`**（`+7.7%`、`61.61 ms`）；Target Verify **`-4.1%` 至 `-20.8%`** |
 | **Prefill（`chunk=1024`, `S=8` 条带 MoE BF16-TC）** | 32K / 64K | **3,398.6 / 3,199.1 tok/s**（`1K / 9K`） | `v0.5.1` `S=8` 列条带 MoE（基于 `v0.4.0` QSA TQ4 与 `t128`/`O128`）：`real_1k` **`301.30 ms`**（`3,398.6 tok/s`）、`syn_1k` **`286.97 ms`**（`3,568.3 tok/s`）、`real_9k` **`2,860.22 ms`**（`3,199.1 tok/s`，wall `2,861.56 ms`）、`syn_9k` **`2,719.82 ms`**（`3,364.2 tok/s`），比特级无损 `cos=1.0, max_abs=0.0` |
 | **共享前缀分割点检查点（`align=64`）** | HTTP E2E（`max_checkpoints=48`） | **344.18 ms TTFT（`3.45x`）** | `v0.5.1`（`3,072 + 768` tok，DFlash2 tree，`PLE mincore=0`）：warm 分割命中 **`344.18 ms`** 对比冷启动 `1,186.65 ms`（`-842.47 ms`，捕获 `10.39 ms` / 恢复 `7.74 ms`，`32/32` 精确一致） |
 | **原生视觉（`Qwen4VisionModel`, 27L ViT）** | `--vision`（`851.8 MiB` BF16） | **88.4–101.7 tok/s** decode | 3D 交错 MRoPE（`ROPE_SLOT_STRIDE`）、零外部依赖 JPEG/PNG/WebP/BMP/PPM 解码、图文并发多槽、`6/6` E2E 与 `9/9` 单元测试通过（`PLE mincore=0`） |
 | **多路并发 `B=1..8 × 256K` Decode** | 每槽 256K（共 2M KV） | **51.3 -> 192.1 tok/s** | `B=1: 51.3`、`B=2: 87.9`、`B=4: 131.8`、`B=8: 192.1 tok/s`（剩余 `16.24 GiB` MemAvail） |
 | **完整 `256K` 与原生 `1M` 上下文** | 262K / 1,048,576 | **1,951.5 / 2,831.5 tok/s** prefill | `256K`（`45.1 tok/s` decode）与 `1M`（`369.96s`、`1.73x`；`pos=1M` 纯解码 `42.99` / DFlash2 Tree `79.07 tok/s`，`1%..97%` 高难度多针 NIAH PASS） |
 | **Graph 内峰值内核内存带宽** | 40L CUDA Graph | **243.6 GB/s（89.2% 峰值）** | GDN `out_proj` `243.6`、`bf16x` LM head `230.3`、GDN `in_proj` `214.2`、MoE `compact_gu` `212.3 GB/s` |
-| **内核与 Sanitizer 审计** | `sm_121a` | **0B/0B 溢出（`208/208` `sm_121a`）** | `208/208` 内核（含 `1M` QSA indexer / top-k）均 `0B/0B` 溢出，`41/41` 单元测试通过；`compute-sanitizer`（`memcheck` / `racecheck` / `synccheck`）：0 错误、0 竞争风险 |
+| **内核与 Sanitizer 审计** | `sm_121a` | **0B/0B 溢出（`226/226` `sm_121a`）** | `226/226` `test_m0_qwen4.py` 内核（含 `1M` QSA、原生 `B=3`、TC Union QSA、Dual-BF16 router TC 及融合排序）均 `0B/0B` 溢出，核心 **46/46**（8 套共 **68/68**、`0` 跳过）通过；`compute-sanitizer`：0 错误、0 竞争风险 |
 | **Needlefish `public87`（`high-x3`, 261 次采样）** | 256K（`B=4` MTP `K=2`） | **92.86% 平衡得分 / 0.00% 误报** | 召回率 `86.89%`（`T1 95.24% / T2 88.89% / T3 79.63%`），均值 `121.6s`，总耗时 `2h14m55s`，`1,385/1,385` 请求 |
 | **Needlefish `public87`（`high-x3`, 261 次采样）** | 256K（`B=4` DFlash2 v5） | **92.90% 平衡得分 / 0.00% 误报** | 召回率 `85.79%`（`T1 90.48% / T2 88.89% / T3 77.78%`），均值 `100.3s` / 中位 `73.7s`，**`1h49m26s`**（较 MTP 快 `25m29s`），`1,803/1,803` 请求（`37.69 tok/s`、`avg_acc=1.770`、`81.3%` 前缀命中） |
 | **AIME 2024 / 2025（`30/30` 全量，`B=4` DFlash2）** | 256K（`fp16` KV） | **28/30 (93.33%) / 265.66 tok/s** | `AIME 2025`（`bf16+bf16x`, `temp=1.0`）：`28/30`（`93.33%`, `225.65 tok/s`）；`v0.2.0`（`MXFP8+nvfp4`, `high`）：`AIME 2024` **`28/30`**（`246.59` `u0.6` / `245.72 tok/s` `think=0.9/out=0.6`）、`AIME 2025`（`0.9/0.6`）`27/30`（`265.66 tok/s`），`0` 题错误 |
@@ -65,6 +66,7 @@ Qwen4 生成了六个独立可运行的 HTML 动画。模型为每个场景输�
 8. **`v0.3.0` 可选 DFlash2 树状验证（`--dflash2-tree`）与 `v0.4.0` 无损 `1.26x` 9K Prefill**：`v0.3.0` 新增可选且无损的概率引导 `T_v=8` 树状验证（`--dflash2-tree`：`B=1` 散文贪婪解码 `+19.8%`，`B=4` 较线性 `T_v=8` `+9.4%`）。`v0.4.0` 通过 4-query 共享并集 QSA（`q4_qsa_fp_gqa_tc_tq4` 配 shared-memory bitonic 排序与精确 `sum8` 归约，单内核加速 `4.30x–6.72x`）、快速 256E MoE 排序 + BF16 激活 `t128` GU 与零原子 `O128` Down（MoE Prefill `1.31x`）及 `M>512` Hyper-Connections（`bf16x_hc_di_pf` `NT=2`、`bf16x_hc_up_64x128`）加速确定性大 `M` Prefill，实现 `1K` `+14.8%`（`311.18 ms`）和 `9K` `+25.9%`（`2,934.82 ms`，`3,117.7 tok/s`）加速，同时保持 `175/175` 内核 `0B/0B` 溢出及 `chunk=256/1024` 精确等价。详见 [docs/BENCHMARKS.md#d-v040-lossless-1k9k-prefill-optimization-115x126x-over-v030-deterministic-sm_121a](docs/BENCHMARKS.md#d-v040-lossless-1k9k-prefill-optimization-115x126x-over-v030-deterministic-sm_121a)。
 9. **`v0.5.0` 无损 Hybrid Tree+Block DFlash2 验证（`--dflash2-tree`、`DFLASH2_TREE=1`）**：将树状投机解码升级为自适应 `T_v ∈ {4, 8}`（`tree4` 与 `tree8`）、无放回 Gumbel-Top-K 随机树展开与不依赖 Gumbel key 的概率引导父节点选择，并以 GPU 常驻 `cuda_dflash2_accept_tree` 执行 Hybrid Tree+Block 验证（分支节点顺序无放回残差验证 + 单链子树应用 Sun et al. 整块验证），重叠 GPU 驱动 `tree_commit_dev`、`run_ingest_taps_batch_dev` 与 C 加速 `q4_ple_batch_tree_row_ids` + `col0_buf` 预取。实测 `B=1` 贪婪达 `79.04 / 81.60 / 141.01 / 140.79 tok/s`（较线性自适应快 `+2.0%` 至 `+19.8%`），将 `v0.3.0` 在 `T=0.9` 的 `-6.3%` 至 `-11.8%` 退化反转为 **`+9.3%` 至 `+17.8%`**（`pp0` `tree_adaptive`：prose `90.10`、code `89.24`）和 **`+3.1%` 至 `+12.5%`**（`pp15` `tree_adaptive`：`80.38` / `80.85`），`B=4` 亦达贪婪 `214.07 tok/s`（`tree4`、`+5.9%`、`48.18 ms/step`）与 `T=0.9` `215.78 tok/s`（`tree8`）；`186/186` 内核均为 `0B/0B` 溢出，5 万次 CPU/GPU 蒙特卡洛无偏验证 `L1 < 0.025`，`>2048` 稀疏 QSA 精确等价且 `PLE mincore_pages=0`。详见 [docs/BENCHMARKS.md#e-v050-lossless-hybrid-treeblock-dflash2-verification-adaptive-t_v-in-4-8](docs/BENCHMARKS.md#e-v050-lossless-hybrid-treeblock-dflash2-verification-adaptive-t_v-in-4-8)。
 10. **`v0.5.1` 共享前缀分割点检查点 & `S=8` 条带 MoE 与 `v0.6.0` 无损 `0-ULP` 单路 `1M` QSA 加速**：`v0.5.1` 新增 64-token 对齐共享前缀分割点捕获与恢复（HTTP 流式 TTFT `1,186.65 -> 344.18 ms`，`3.45x`）与 L2 常驻 `S=8` 列条带 MoE Prefill（`9K` `2,860.22 ms`、`3,199.1 tok/s`）。`v0.6.0` 针对 `B=1` 原生 `1M` 上下文进一步引入 256-thread shared-K 8-shfl `bfly` + 并行 radix top-k（`T<=8` decode/verify `10L` `2.82x–3.42x`）以及 2-pass pilot-threshold FP16-TC 过滤 + 确定性 fallback（`1M T=1024` `10L` `466.4 -> 66.03 ms`，**`7.06x`**，真实文本 fallback 率 `0%`），将 40 层原生 `1M fp16` 冷 Prefill 从 `1,638.9`（`639.7s`）提升至 **`2,831.5 tok/s`**（**`369.96s`**、**`1.73x`**），`pos=1M` 纯解码达 **`42.99 tok/s`**（`23.22 ms`）/ DFlash2 Tree 达 **`79.07 tok/s`**，并在非重复 61 文件 `1M` 高难度 NIAH（含 `1%` 最远端、`>50%` 三针与 `15/54/72/91/97%` 四版覆写链）全部通过，同时实现 `208/208` 内核 `0B/0B` 溢出、`41/41` 单元测试通过与 `compute-sanitizer` 0 错误/0 竞争风险（含修复 `_QSA_IDX_SCORE_TREE_EXTRA_TMPL` RoPE shared-memory WAR race）。详见 [docs/BENCHMARKS.md#g-v060-native-1m-single-stream-b1-qsa-indexer--top-k-acceleration-lossless-0-ulp](docs/BENCHMARKS.md#g-v060-native-1m-single-stream-b1-qsa-indexer--top-k-acceleration-lossless-0-ulp)。
+11. **`v0.7.0` 无损 DFlash2 Tree 与小 `M` Verify 加速（`B=1..4`、原生 `B=3`）与服务健壮性强化**：通过 `M=3` NVFP4 `shx` 草稿头、原生 `B=3`（`3x4, M=12`）图与 `prefer_bf16tc=use_ro_gdn`、128-thread TC Split-K Union QSA、Dual-BF16 流水线化 `cuda_bf16_router_tc` + 0-ULP 融合路由排序、`bf16x_hc_down_inj` K-split（`17 <= M <= 32`）+ `_MXFP8_GEMM_SMALLM_BF16TC_SHX_TMPL`（`M <= 32`）、GDN tree SMEM staging 以及树状感知投机 PLE 预取（`q4_ple_spec_build_rids_tree`），将 40 层 DFlash2 Tree 端到端推升至 `1x4` `102.8`、原生 `3x4` **`233.9`**、`4x4` **`287.0`**、`4x8` **`251.6 tok/s`**（Target Verify **`-4.1%` 至 `-20.8%`**，`PLE mincore_pages=0`，`spec_prefetched_total=27,648`）。同步修复多项正确性与服务稳定性问题：设置 `stop` 时在进入 `<think>` 与 `finish()` 前刷新缓冲正文；全 6 条 CPU/C/CUDA 采样路径支持 `min_p <= 1.0`；窗口化/按需增长每槽 mRoPE（`512` 尾段/`2048` 增长/dirty HWM 重置）；前缀检查点默认上限提升至 `6.0 GiB` 并纳入 `capture_limit_bytes` SSD 计量；decode 后失效 `_slot_last_hyper_x`；多模态检查点保存 `rope_delta` 与尾段 mRoPE；修复 `generate_batch_greedy`/`generate_mtp` 容量边界；并涵盖 PLE 超时隔离、thinking 中途切换输出温度及 worker 致命错误退出（`226/226` `sm_121a` `0B/0B` spills，8 套共 `68/68` 单元测试通过）。详见 [docs/BENCHMARKS.md#h-v070-lossless-dflash2-tree--small-m-verify-acceleration-native-b3-qsa-tc-union-fused-router-speculative-ple](docs/BENCHMARKS.md#h-v070-lossless-dflash2-tree--small-m-verify-acceleration-native-b3-qsa-tc-union-fused-router-speculative-ple)。
 
 ## 快速开始
 
@@ -187,7 +189,7 @@ python server_qwen4.py \
   --dflash2 "$QWEN4_DFLASH2_DIR" --dflash2-tree \
   --max-context 262144 --max-batch 4 --prefill-chunk 1024 --ple-cache-mb 2048
 
-# 或通过 serve.sh 进程组管理脚本（默认 MAX_CHECKPOINTS=48、DEFAULT_THINKING_TEMPERATURE=0.9；支持 DFLASH2_TREE=1、KV_FORMAT=nvfp4、DEVICE_ACCEPT=1、PREFIX_SSD_DIR=...）
+# 或通过 serve.sh 进程组管理脚本（默认 MAX_CHECKPOINTS=48、MAX_CHECKPOINT_GB=6.0、DEFAULT_THINKING_TEMPERATURE=0.9；支持 DFLASH2_TREE=1、KV_FORMAT=nvfp4、DEVICE_ACCEPT=1、PREFIX_SSD_DIR=...）
 QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" DFLASH2_TREE=1 ./serve.sh start
 # 原生 1M 单路服务（B=1 × 1,048,576 fp16 KV）：
 QWEN4_MODEL_DIR="$QWEN4_MODEL_DIR" QWEN4_DFLASH2_DIR="$QWEN4_DFLASH2_DIR" \
@@ -222,14 +224,14 @@ python -m unittest -v test_parity_real_qwen4.py
 
 | 文件 | 行数 | 职责 |
 |---|---:|---|
-| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 23,526 | `sm_121a` CUDA/PTX 内核：MXFP8/NVFP4 GEMM/GEMV、BF16-TC + `S=8` 条带 MoE Prefill、GDN、QSA（`1M` 2-pass indexer/top-k、FP16 与 NVFP4 KV、MRoPE）、Top-K、DFlash2 Tree + 设备端验证 |
-| [model_qwen4.py](model_qwen4.py) | 7,469 | 40 层 `Qwen4TinygradModel`、权重加载器、异步 Prefill/Decode/MTP/DFlash2 执行器、`PrefixCheckpointCache`（含 `align=64` 分割检查点） |
-| [ple_nvme.py](ple_nvme.py) | 3,152 | NVMe `O_DIRECT` + `io_uring` 排序批量读取器 + S3-FIFO 热缓存（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,441 | OpenAI 兼容 HTTP/SSE 服务器、图像输入、思考双温度、Radix/SSD 前缀缓存、`--dflash2-tree`、`--kv-format` |
-| [bf16x_qwen4.py](bf16x_qwen4.py) | 2,218 | 无损 12-bit `bf16x` 打包器 + Blackwell BF16 Tensor Core GEMM 与 HC 内核 |
+| [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 24,885 | `sm_121a` CUDA/PTX 内核：MXFP8/NVFP4 GEMM/GEMV、Dual-BF16 router TC + 融合排序、BF16-TC + `S=8` 条带 MoE Prefill、GDN、QSA（`1M` 2-pass indexer/top-k、128t TC Union、FP16 与 NVFP4 KV、MRoPE）、Top-K、DFlash2 Tree + 设备端验证 |
+| [model_qwen4.py](model_qwen4.py) | 7,877 | 40 层 `Qwen4TinygradModel`、权重加载器、异步 Prefill/Decode/MTP/DFlash2（原生 `B=1..4`）执行器、窗口化 mRoPE、`PrefixCheckpointCache`（含 `align=64` 分割检查点） |
+| [ple_nvme.py](ple_nvme.py) | 3,294 | NVMe `O_DIRECT` + `io_uring` 排序批量读取器 + S3-FIFO 热缓存 + 树状感知投机 PLE 预取（`mincore=0`） |
+| [server_qwen4.py](server_qwen4.py) | 2,560 | OpenAI 兼容 HTTP/SSE 服务器、图像输入、thinking 中途温度切换、`stop`+`<think>` 正文保护、Radix/SSD 前缀缓存（`6.0 GiB`）、`--dflash2-tree`、`--kv-format` |
+| [bf16x_qwen4.py](bf16x_qwen4.py) | 2,440 | 无损 12-bit `bf16x` 打包器 + Blackwell BF16 Tensor Core GEMM 与 HC（含 `17<=M<=32` K-split）内核 |
 | [cuda_runtime.py](cuda_runtime.py) | 1,862 | CUDA 编译（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` 捕获/剥离与设备端验证执行器 |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | 零依赖图像解码、双立方缩放、27 层 `Qwen4VisionModel`、ViT FlashAttn/RoPE、3D 交错 MRoPE |
-| [prefix_radix.py](prefix_radix.py) | 1,396 | 256-token + 64-aligned 分割 Radix 前缀缓存 + 可选 CRC32 `O_DIRECT` NVMe SSD 分层 |
+| [prefix_radix.py](prefix_radix.py) | 1,425 | 256-token + 64-aligned 分割 Radix 前缀缓存（默认 `6.0 GiB`、多模态 `rope_delta` 快照）+ 可选 CRC32 `O_DIRECT` NVMe SSD 分层 |
 | [dflash2_qwen4.py](dflash2_qwen4.py) | 1,105 | 纯 TinyGrad 5 层 DFlash2 块扩散草稿器 + GPU 驱动异步 tap 注入与树状展开 |
 | [encoding_qwen4.py](encoding_qwen4.py) | 867 | Qwen4 对话与多模态协议编码器（`EncodeSegment` 控制 token 隔离）与助理响应解析器 |
 | [verify_bf16_ref_40l.py](verify_bf16_ref_40l.py) | 744 | 门禁 3：独立 40 层流式未量化 HF BF16 参考前向计算 |
@@ -240,9 +242,9 @@ python -m unittest -v test_parity_real_qwen4.py
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 237 | 零依赖纯 Python Qwen4 `tiktoken.model` BPE 分词器（`248,320` 词表） |
 | [run_qwen4.py](run_qwen4.py) | 234 | CLI 入口（纯 `B=1`、`--mtp`、`--dflash2`、`--kv-format`、`--bench`、`--bench-batch`） |
 | [safetensors_io.py](safetensors_io.py) | 221 | 极简零依赖 safetensors 读写器 |
-| [serve.sh](serve.sh) | 194 | 进程组管理的服务启动脚本（`run` / `start` / `stop` / `status`，支持 `DFLASH2_TREE`、`MAX_CHECKPOINTS=48`） |
+| [serve.sh](serve.sh) | 194 | 进程组管理的服务启动脚本（`run` / `start` / `stop` / `status`，支持 `DFLASH2_TREE`、`MAX_CHECKPOINTS=48`、`MAX_CHECKPOINT_GB=6.0`） |
 | [checkpoint.py](checkpoint.py) | 148 | Hugging Face 检查点清单与认证 HTTP Range 分片客户端 |
-| `test_*.py`（9 套测试，含 `test_vision_qwen4.py` 与 `test_hibana_ideas_qwen4.py`） | 9,905 | 单元测试（核心 `41/41` 通过）、`208/208` `sm_121a` 零溢出审计、`compute-sanitizer` 检查、合成 4L 与真实 40L 一致性门禁 |
+| `test_*.py`（9 套测试，含 `test_vision_qwen4.py` 与 `test_hibana_ideas_qwen4.py`） | 11,259 | 单元测试（核心 **46/46** / 8 套 **68/68** 通过，`0` 跳过）、`226/226` `sm_121a` 零溢出审计、`compute-sanitizer` 检查、合成 4L 与真实 40L 一致性门禁 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | 完整模型架构、内核套件对照表、`bf16x`、PLE `io_uring`、两阶段 GDN、DFlash2 与服务器内部实现 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline 分析、Prefill / MTP / DFlash2 / 256K / 1M / 批处理基准、一致性门禁与 Needlefish 评测 |
 

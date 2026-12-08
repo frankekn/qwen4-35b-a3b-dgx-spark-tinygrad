@@ -2,7 +2,7 @@
 
 All measurements were recorded on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** with 128 GiB unified LPDDR5X (`273 GB/s` theoretical peak; practical DRAM ceiling `~235–244 GB/s`), stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ), full 40-layer `Qwen/Qwen4-35B-A3B` packed weights (`21.347 GiB` GPU + `19.670 GiB` NVMe PLE), lossless FP16 QSA KV cache, full `248,320`-token vocabulary, and `PLE mincore_pages = 0`.
 
-The `test_m0_qwen4.py` audit reports **`0B/0B` PTXAS register spills** across **141/141 core `sm_121a` CUDA/PTX kernels**. **`compute-sanitizer`** checks (`memcheck`, `racecheck`, `synccheck`) report **0 errors / 0 hazards**.
+The `test_m0_qwen4.py` audit reports **`0B/0B` PTXAS register spills** across **226/226 `sm_121a` CUDA/PTX kernels** (`224` in `get_kernel_sources()` + `2` in `quant_sm121.py`). **`compute-sanitizer`** checks (`memcheck`, `racecheck`, `synccheck`) report **0 errors / 0 hazards**.
 
 ---
 
@@ -192,6 +192,34 @@ Executed against the live 40L `fp16` KV `1M` runtime (`last_fb_cnt = 0`, `PLE mi
 > Note on `T2B` (`84%` 2-hop compliance directive + all 8 sectors, `thinking=True`, `max_new=512`): the model verbatim-recalled the `84%` directive and all 8 sectors (`5%..93%`) inside `<think>`, confirming `1%..97%` attention retrieval integrity, before hitting the `512`-token thinking budget while deliberating whether the embedded directive was a prompt injection.
 
 Verification & scope decisions: `0-ULP` bit-exact parity; `41/41` unittests PASS (`0` skipped); `208/208` `sm_121a` kernels compile at `0B/0B` PTXAS spills; `eval_gb10.py --mode static` & `--mode fast` PASS (`PLE mincore_pages=0`); and `compute-sanitizer` (`memcheck` / `racecheck` / `synccheck`) reports `0` errors / `0` hazards (fixing a pre-existing cross-warp shared-memory RoPE WAR race in `_QSA_IDX_SCORE_TREE_EXTRA_TMPL`). Data-driven rejections: `_QSA_FLASH_PREFILL_GQA_TC_TQ8_TMPL` (`242` regs, `62.5 KB` smem, `1` CTA/SM -> `0.78x–0.99x` vs `TQ4`) and `split_k < 24` decode grid tuning (breaks `0-ULP` / `<= 3%` noise).
+
+### H. `v0.7.0` Lossless DFlash2 Tree & Small-M Verify Acceleration (Native `B=3`, QSA TC Union, Fused Router, Speculative PLE)
+
+Measured apples-to-apples on the full 40-layer model (`dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`, `FP16` KV, `max_context=4096`, `tinygrad 166777c`, `PLE mincore_pages = 0`, `spec_prefetched_total = 27,648`) combining: (1) `M=3` NVFP4 `shx` draft LM head (`2 <= M <= 8`), (2) native `B=3` DFlash2 graph support + `M=9..12` `prefer_bf16tc=use_ro_gdn`, (3) 128-thread TC Split-K Union QSA (`_QSA_TREE_UNION_BLOCKS_TMPL` / `_QSA_FLASH_DECODE_GQA_TREE_UNION_TMPL`), (4) Dual-BF16 pipelined `cuda_bf16_router_tc` (`12 <= M <= 32`) + 0-ULP fused `cuda_router_topk_group_sort_compact` / `tiles_xbf16`, (5) `bf16x_hc_down_inj` K-split (`sk=4`, `17 <= M <= 32`) + `_MXFP8_GEMM_SMALLM_BF16TC_SHX_TMPL` (`M <= 32`), (6) GDN tree recurrence SMEM staging (`warp_id < T_V`), and (7) tree-aware speculative PLE prefetch (`q4_ple_spec_build_rids_tree`, `want_ple_spec`).
+
+#### 1. 40L Target Verify Component Breakdown (`TOT`, Baseline vs `v0.7.0`)
+
+| Batch x `T_v` (`M`) | Baseline `TOT` | **`v0.7.0` `TOT`** | Delta | Key Component Shifts (`Baseline -> v0.7.0`, ms) |
+|---|---:|---:|---:|---|
+| **`1x4` (`M=4`)** | `24.01 ms` | **`20.22 ms`** | **`-15.8%`** | `HC81 3.09->2.91`, `GDN30 5.94->5.68 [ro 0.67->0.49]`, `QSA10 2.37->2.22 [attn 0.62->0.37]`, `MoE40 9.12->5.97` |
+| **`1x8` (`M=8`)** | `28.11 ms` | **`26.96 ms`** | **`-4.1%`** | `GDN30 6.71->5.98 [ro 1.22->0.79]`, `QSA10 2.89->2.28 [attn 1.08->0.43]` |
+| **`2x4` (`M=8`)** | `30.27 ms` | **`28.09 ms`** | **`-7.2%`** | `GDN30 6.58->6.11 [ro 1.16->0.79]`, `QSA10 2.85->2.19 [attn 1.06->0.37]`, `MoE40 14.67->13.73` |
+| **`3x4` (`M=12`, native `B=3`)** | `41.85 ms` | **`33.15 ms`** | **`-20.8%`** | `HC81 3.41->2.94`, `GDN30 11.35->6.83 [ro 1.62->1.08]`, `QSA10 4.76->2.56 [attn 1.64->0.55]`, `MoE40 18.73->17.30` |
+| **`4x4` (`M=16`)** | `39.40 ms` | **`35.34 ms`** | **`-10.3%`** | `GDN30 8.07->7.39 [ro 2.11->1.43]`, `QSA10 4.42->2.59 [attn 2.48->0.57]`, `MoE40 19.94->18.52` |
+| **`4x8` (`M=32`)** | `55.58 ms` | **`46.24 ms`** | **`-16.8%`** | `HC81 6.32->4.41 [di 4.04->2.22]`, `GDN30 10.96->9.19 [ro 4.08->2.35]`, `QSA10 6.65->3.18 [attn 4.33->0.77]`, `MoE40 27.80->25.69` |
+
+#### 2. Live 40L DFlash2 Tree End-to-End (`B=1..4`, Native `B=3`)
+
+| Batch x `T_v` | Wall (`Base -> v0.7.0`) | Agg Throughput (`Base -> v0.7.0`) | Per-Stream (`per_req`) | Notes (`gpu_sum`, `spec_prefetched`, `acc`) |
+|---|---:|---:|---:|---|
+| **`1x4`** | `29.00 -> 27.96 ms` | `99.1` -> **`102.8 tok/s`** (**`+3.7%`**) | `102.8 tok/s` | `acc=1.88`, `draft 3.55->2.81 ms`, `vpost 22.91->22.50 ms`, `gpu_sum 27.19->26.02 ms`, `spec_prefetched=2,304` |
+| **`1x8`** | `34.02 -> 33.82 ms` | `88.2` -> **`88.7 tok/s`** | `88.7 tok/s` | `acc=2.00`, `draft 2.96->2.88 ms`, `spec_prefetched=2,304` |
+| **`2x4`** | `35.96 -> 35.10 ms` | `166.8` -> **`167.4 tok/s`** | `83.4 -> 83.7 tok/s` | `acc 2.00->1.94`, `vpost 30.97->29.31 ms`, `gpu_sum 35.61->33.76 ms`, `spec_prefetched=3,456` |
+| **`3x4` (Native `B=3`)** | *(prev `4x4` `47.38 ms`)* -> **`41.15 ms`** | **`233.9 tok/s`** | **`78.0 tok/s`** | Native `B=3` (no `B=4` padding): `acc=2.21`, `draft=3.88`, `vpre=0.95`, `vpost=36.20`, `gpu_sum=41.40 ms`, `spec_prefetched=3,456` |
+| **`4x4`** | `47.38 -> 45.74 ms` | `266.5` -> **`287.0 tok/s`** (**`+7.7%`**) | `66.6` -> **`71.7 tok/s`** | `acc 2.16->2.28`, `vpost 40.28->39.19 ms`, `gpu_sum 45.96->44.57 ms`, `spec_prefetched=6,912` |
+| **`4x8`** | `64.71 -> 61.61 ms` | `233.7` -> **`251.6 tok/s`** (**`+7.7%`**) | `58.4` -> **`62.9 tok/s`** | `acc 2.78->2.88`, `vpost 53.93->51.37 ms`, `gpu_sum 60.37->57.54 ms`, `spec_prefetched=9,216` |
+
+Verification & correctness hardening: `226/226` `sm_121a` kernels (`224` in `get_kernel_sources()` + `2` in `quant_sm121.py`) compile at `0B/0B` PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **46/46** core unit tests (`test_m0_qwen4.py`, `test_dflash2_qwen4.py`, `test_server_qwen4.py`, `test_batch_multiway_qwen4.py`) and **68/68** tests across all 8 offline/synthetic suites PASS (`0` skipped); `PLE mincore_pages = 0` (`spec_prefetched_total = 27,648`). Release correctness & service-cost fixes include: flushing buffered pre-`<think>` text under `stop` conditions before entering `in_think` + `finish()`; enforcing `min_p <= 1.0` across all 6 CPU, C (`q4_filtered_topk_probs`), and CUDA (`df2_filter_top16`, `df2_filter_row`) sampling paths; windowed/lazy per-slot mRoPE updates (`512`-row initial tail, `2048`-row lazy growth, dirty high-water mark reset); raising default prefix checkpoint cap to `6.0 GiB` with `capture_limit_bytes` SSD-tier accounting; post-decode `_slot_last_hyper_x` invalidation across all decode paths; multimodal checkpoint `rope_delta` + tail mRoPE persistence; `generate_batch_greedy` per-slot `max_context` deactivation + `generate_mtp` tail fallback; and PLE prefetch timeout isolation, mid-block thinking-temperature switching, and fatal worker exit handling (`fae90ee`).
 
 ---
 

@@ -47,9 +47,10 @@ from cuda_kernels_qwen4 import (
   cuda_bf16_ple_decode,
   cuda_bf16_router_bm4,
   cuda_bf16_router_tc,
-  cuda_causal_conv1d_silu_inplace,
-  cuda_causal_conv1d_silu_verify_batch,
-  cuda_causal_conv1d_silu_verify_tree,
+  cuda_causal_conv1d_silu_ring_inplace,
+  cuda_causal_conv1d_silu_ring_verify_batch,
+  cuda_causal_conv1d_silu_ring_verify_tree,
+  cuda_conv1d_ring_tree_commit,
   cuda_copy_slot_to_base,
   cuda_dflash2_accept_block,
   cuda_dflash2_accept_tree,
@@ -97,6 +98,7 @@ from cuda_kernels_qwen4 import (
   cuda_nvfp4_ple_decode,
   cuda_nvfp4_sep_gemv,
   cuda_ple_gate_and_norm,
+  cuda_ple_resident_gather,
   cuda_qsa_flash_attn,
   cuda_qsa_flash_attn_tree,
   cuda_qsa_indexer_topk,
@@ -1510,6 +1512,18 @@ class Qwen4TinygradModel:
       Tensor(np.array([ple_storage.scale2], dtype=np.float32), device=device).realize()
       if (ple_storage is not None and ple_storage.fmt == "nvfp4") else None
     )
+    self._ple_n_prev = 0
+    self._ple_meta_gpu_t: Tensor | None = None
+    if ple_storage is not None and ple_storage.resident_gpu_active and ple_meta is not None and self.num_ple_heads > 0:
+      mults = [int(x) for x in ple_meta["multipliers"]]
+      n_prev_i = len(mults) - 1
+      if 1 <= n_prev_i <= 16 and self.num_ple_heads % n_prev_i == 0:
+        self._ple_n_prev = n_prev_i
+        meta_vec = np.asarray(
+          [int(ple_meta["eos"]), *mults, *[int(x) for x in ple_meta["sizes"]], *[int(x) for x in ple_meta["offsets"]]],
+          dtype=np.int64,
+        )
+        self._ple_meta_gpu_t = Tensor(meta_vec, dtype=dtypes.int64, device=device).realize()
 
     first_ple = next((i for i, lyr in enumerate(self.layers) if lyr.ple is not None), None)
     self._ple_split_idx: int | None = first_ple if (first_ple is not None and first_ple > 0) else None
@@ -1543,6 +1557,8 @@ class Qwen4TinygradModel:
     self._tree_commit_graphs: dict[tuple[int, int, int], tuple[SimpleCUDAGraph, Tensor, np.ndarray, ctypes.c_void_p | None]] = {}
     self._tree_commit_dev_graphs: dict[tuple[int, int, int, int], SimpleCUDAGraph] = {}
     self._tree_ikv_bufs: dict[int, Tensor] = {}
+    self._tree_gdn_conv_bufs: dict[int, Tensor] = {}
+    self._tree_ple_conv_bufs: dict[int, Tensor] = {}
     self._gdn_commit_graphs: dict[int, tuple[SimpleCUDAGraph, Tensor, np.ndarray, ctypes.c_void_p | None]] = {}
     self._gdn_step_caches: dict[int, Tensor] = {}
     self._gdn_pending: dict[int, tuple[int, int, int, int, int]] = {}
@@ -1581,6 +1597,39 @@ class Qwen4TinygradModel:
   @property
   def _mtp_prev_emitted(self) -> list[int]:
     return self._mtp_prev_emitted_slots[0] if self._mtp_prev_emitted_slots else []
+
+  @property
+  def ple_resident_gpu(self) -> bool:
+    return bool(
+      self.ple_storage is not None
+      and self.ple_storage.resident_gpu_active
+      and self.ple_meta is not None
+      and self._ple_meta_gpu_t is not None
+      and self._ple_n_prev > 0
+      and self.num_ple_heads > 0
+    )
+
+  def _gather_ple_resident_t(
+    self,
+    tokens_i32: Tensor,
+    init_prev_i64: Tensor,
+    *,
+    tree_meta_buf: Tensor | None = None,
+    pos_buf: Tensor | None = None,
+  ) -> Tensor:
+    assert self.ple_storage is not None and self.ple_storage.gpu_table_ptr_t is not None and self._ple_meta_gpu_t is not None
+    return cuda_ple_resident_gather(
+      self.ple_storage.gpu_table_ptr_t,
+      tokens_i32,
+      init_prev_i64,
+      self._ple_meta_gpu_t,
+      H=self.num_ple_heads,
+      n_prev=self._ple_n_prev,
+      row_bytes=self.ple_row_bytes,
+      total_rows=self.ple_storage.total_rows,
+      tree_meta_i32=tree_meta_buf,
+      pos_buf=pos_buf,
+    )
 
   def _pack_layer(self, layer: DecoderLayerWeights) -> None:
     cfg = self.cfg
@@ -1704,6 +1753,8 @@ class Qwen4TinygradModel:
     conv_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim
     gdn_conv_len = cfg.linear_conv_kernel_dim - 1
     ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+    gdn_ring_len = 1 << max(4, (gdn_conv_len + self.t_v - 1).bit_length())
+    ple_ring_len = 1 << max(5, (ple_conv_len + self.t_v - 1).bit_length())
     cr = cfg.indexer_compress_ratio
     max_blocks = cfg.max_context // cr
     tc = self.prefill_chunk_size
@@ -1712,6 +1763,8 @@ class Qwen4TinygradModel:
     self.gdn_conv_states: dict[int, Tensor] = {}
     self.gdn_rec_states: dict[int, Tensor] = {}
     self.ple_conv_states: dict[int, Tensor] = {}
+    self._tree_gdn_conv_bufs.clear()
+    self._tree_ple_conv_bufs.clear()
     self.kv_k_caches: dict[int, Tensor] = {}
     self.kv_v_caches: dict[int, Tensor] = {}
     self.kv_k_scales: dict[int, Tensor] = {}
@@ -1728,11 +1781,11 @@ class Qwen4TinygradModel:
     for i, layer in enumerate(self.layers):
       if layer.ple is not None:
         self.ple_conv_states[i] = Tensor.zeros(
-          n_slots, ple_conv_len, cfg.hc_count * cfg.hidden_size, dtype=dtypes.float32, device=self.device
+          batch_size, ple_ring_len, cfg.hc_count * cfg.hidden_size, dtype=dtypes.float32, device=self.device
         ).realize()
       if layer.layer_type == "linear_attention":
         self.gdn_conv_states[i] = Tensor.zeros(
-          n_slots, gdn_conv_len, conv_dim, dtype=dtypes.float32, device=self.device
+          batch_size, gdn_ring_len, conv_dim, dtype=dtypes.float32, device=self.device
         ).realize()
         self.gdn_rec_states[i] = Tensor.zeros(
           n_rec_slots, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim,
@@ -2061,13 +2114,9 @@ class Qwen4TinygradModel:
       phys_src = self.batch_size + slot * (self.t_v - 1) + (prev_t - 1)
       sd = Tensor([phys_src, slot], dtype=dtypes.int32, device=self.device).realize()
       outs: list[Tensor] = []
-      for st in self.gdn_conv_states.values():
-        outs.append(cuda_copy_slot_to_base(st, sd))
       for st in self.gdn_rec_states.values():
         if int(st.shape[0]) > self.batch_size and not self._dflash2_active_slots[slot]:
           outs.append(cuda_copy_slot_to_base(st, sd))
-      for st in self.ple_conv_states.values():
-        outs.append(cuda_copy_slot_to_base(st, sd))
       if outs:
         Tensor.realize(*outs)
     self._mtp_slots[slot] = 0
@@ -2130,6 +2179,7 @@ class Qwen4TinygradModel:
     if getattr(self, "ple_storage", None) is not None:
       self.ple_storage.close()
       self.ple_storage = None
+    self._ple_meta_gpu_t = None
     if getattr(self, "_ckpt_pin_ptr", None) is not None:
       _free_pinned_ptr(Device[self.device], self._ckpt_pin_ptr)
       self._ckpt_pin_ptr = None
@@ -2169,11 +2219,16 @@ class Qwen4TinygradModel:
     drafter = DFlash2Qwen4Drafter(self, dflash_dir, weight_fmt=weight_fmt)
     self.dflash2 = drafter
     need_t_v = max(self.t_v, drafter.block_size)
-    need_slots = self.batch_size * need_t_v
-    cur_slots = next(iter(self.gdn_conv_states.values())).shape[0] if self.gdn_conv_states else 0
-    cur_cache_tv = next(iter(self._gdn_step_caches.values())).shape[-2] if self._gdn_step_caches else 0
+    cfg = self.cfg
+    gdn_conv_len = cfg.linear_conv_kernel_dim - 1
+    ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+    need_gdn_ring = 1 << max(4, (gdn_conv_len + need_t_v - 1).bit_length())
+    need_ple_ring = 1 << max(5, (ple_conv_len + need_t_v - 1).bit_length())
+    cur_gdn_ring = int(next(iter(self.gdn_conv_states.values())).shape[1]) if self.gdn_conv_states else 0
+    cur_ple_ring = int(next(iter(self.ple_conv_states.values())).shape[1]) if self.ple_conv_states else 0
+    cur_cache_tv = int(next(iter(self._gdn_step_caches.values())).shape[-2]) if self._gdn_step_caches else 0
     self.t_v = need_t_v
-    if cur_slots < need_slots or cur_cache_tv < need_t_v:
+    if cur_gdn_ring < need_gdn_ring or cur_ple_ring < need_ple_ring or cur_cache_tv < need_t_v:
       self._init_caches(batch_size=self.batch_size)
     else:
       self._sync_cuda_safe()
@@ -2220,6 +2275,10 @@ class Qwen4TinygradModel:
     tree_ikv = getattr(self, "_tree_ikv_bufs", None)
     if tree_ikv is not None:
       tree_ikv.clear()
+    for t_attr in ("_tree_gdn_conv_bufs", "_tree_ple_conv_bufs"):
+      t_dict = getattr(self, t_attr, None)
+      if t_dict is not None:
+        t_dict.clear()
 
   def _embed_np(self, token_ids_np: np.ndarray) -> np.ndarray:
     u16 = self.embed_tokens_u16[token_ids_np]
@@ -2370,8 +2429,21 @@ class Qwen4TinygradModel:
 
   def _ensure_tree_ikv_bufs(self) -> None:
     cfg = self.cfg
+    conv_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 + cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    ple_c_dim = cfg.hc_count * cfg.hidden_size
     for li, layer in enumerate(self.layers):
+      if layer.ple is not None:
+        pbuf = self._tree_ple_conv_bufs.get(li)
+        if pbuf is None or int(pbuf.shape[0]) != self.batch_size or int(pbuf.shape[1]) < self.t_v:
+          self._tree_ple_conv_bufs[li] = Tensor.zeros(
+            (self.batch_size, self.t_v, ple_c_dim), dtype=dtypes.float32, device=self.device,
+          ).realize()
       if layer.layer_type == "linear_attention":
+        gbuf = self._tree_gdn_conv_bufs.get(li)
+        if gbuf is None or int(gbuf.shape[0]) != self.batch_size or int(gbuf.shape[1]) < self.t_v:
+          self._tree_gdn_conv_bufs[li] = Tensor.zeros(
+            (self.batch_size, self.t_v, conv_dim), dtype=dtypes.float32, device=self.device,
+          ).realize()
         continue
       buf = self._tree_ikv_bufs.get(li)
       if buf is None or int(buf.shape[0]) != self.batch_size:
@@ -2447,7 +2519,7 @@ class Qwen4TinygradModel:
     v = cuda_bf16_linear(ple_w.value_proj, emb, pos_buf=pb)
     q = cuda_grouped_rmsnorm(hyper_x, ple_w.norm_query, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, pos_buf=pb)
     gated, conv_in = cuda_ple_gate_and_norm(k, v, q, ple_w.norm_conv, hc_count=cfg.hc_count, eps=cfg.rms_norm_eps, pos_buf=pb)
-    conv_out = cuda_causal_conv1d_silu_inplace(
+    conv_out = cuda_causal_conv1d_silu_ring_inplace(
       conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], pos_buf, dilation=cfg.ngram_size,
       use_slot_id=use_slot_id, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
     )
@@ -2468,7 +2540,7 @@ class Qwen4TinygradModel:
     use_slot_id = (not per_slot_pos) and (not batch_meta) and (B == 1) and (self.batch_size > 1)
 
     fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=pb)
-    conv_out = cuda_causal_conv1d_silu_inplace(
+    conv_out = cuda_causal_conv1d_silu_ring_inplace(
       fused, w.conv1d, self.gdn_conv_states[layer_idx], pos_buf, dilation=1, x_stride=total_dim,
       use_slot_id=use_slot_id, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
     )
@@ -3124,14 +3196,14 @@ class Qwen4TinygradModel:
     q = cuda_grouped_rmsnorm(hyper_x, ple_w.norm_query, cfg.hc_count, cfg.hidden_size, cfg.rms_norm_eps, pos_buf=None)
     gated, conv_in = cuda_ple_gate_and_norm(k, v, q, ple_w.norm_conv, hc_count=cfg.hc_count, eps=cfg.rms_norm_eps, pos_buf=None)
     if tree_meta_buf is not None:
-      conv_out, ple_st_after = cuda_causal_conv1d_silu_verify_tree(
-        conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], meta_buf, tree_meta_buf,
-        max_batch=self.batch_size, dilation=cfg.ngram_size, state_t_v=self.t_v,
+      conv_out, ple_st_after = cuda_causal_conv1d_silu_ring_verify_tree(
+        conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], self._tree_ple_conv_bufs[layer_idx],
+        meta_buf, tree_meta_buf, max_batch=self.batch_size, dilation=cfg.ngram_size,
       )
     else:
-      conv_out, ple_st_after = cuda_causal_conv1d_silu_verify_batch(
+      conv_out, ple_st_after = cuda_causal_conv1d_silu_ring_verify_batch(
         conv_in, ple_w.conv1d, self.ple_conv_states[layer_idx], meta_buf,
-        max_batch=self.batch_size, dilation=cfg.ngram_size, state_t_v=self.t_v,
+        max_batch=self.batch_size, dilation=cfg.ngram_size,
       )
     return cuda_add3(hyper_x, gated, conv_out, pos_buf=None), ple_st_after
 
@@ -3157,9 +3229,9 @@ class Qwen4TinygradModel:
     rec_base_after: Tensor | None = None
     if tree_meta_buf is not None:
       assert use_ro_gdn and gdn_prev_meta_buf is not None
-      conv_out, conv_st_after = cuda_causal_conv1d_silu_verify_tree(
-        fused, w.conv1d, self.gdn_conv_states[layer_idx], meta_buf, tree_meta_buf,
-        max_batch=self.batch_size, dilation=1, x_stride=total_dim, state_t_v=self.t_v,
+      conv_out, conv_st_after = cuda_causal_conv1d_silu_ring_verify_tree(
+        fused, w.conv1d, self.gdn_conv_states[layer_idx], self._tree_gdn_conv_bufs[layer_idx],
+        meta_buf, tree_meta_buf, max_batch=self.batch_size, dilation=1, x_stride=total_dim,
       )
       core, rec_st_after, rec_base_after = cuda_gdn_recurrence_verify_ro_fused_tree(
         conv_out, fused, fused, w.neg_exp_a, w.dt_bias,
@@ -3168,9 +3240,9 @@ class Qwen4TinygradModel:
         ba_stride=total_dim, b_offset=conv_dim + v_dim, a_offset=conv_dim + v_dim + h_v,
       )
     else:
-      conv_out, conv_st_after = cuda_causal_conv1d_silu_verify_batch(
+      conv_out, conv_st_after = cuda_causal_conv1d_silu_ring_verify_batch(
         fused, w.conv1d, self.gdn_conv_states[layer_idx], meta_buf,
-        max_batch=self.batch_size, dilation=1, x_stride=total_dim, state_t_v=self.t_v,
+        max_batch=self.batch_size, dilation=1, x_stride=total_dim,
       )
       if use_ro_gdn and gdn_prev_meta_buf is not None:
         core, rec_st_after, rec_base_after = cuda_gdn_recurrence_verify_ro_fused(
@@ -3410,6 +3482,24 @@ class Qwen4TinygradModel:
     tv_after, ti_after = cuda_topk_batch_f32(logits, v_topv_buf, v_topi_buf, k_out=int(v_topi_buf.shape[1]))
     Tensor.realize(tv_after, ti_after, logits, *extra)
 
+  def _dflash2_verify_post_body_res(
+    self,
+    mid_hx_buf: Tensor,
+    cand_toks_buf: Tensor,
+    ple_prev_buf: Tensor,
+    verify_meta_buf: Tensor,
+    gdn_prev_meta_buf: Tensor,
+    v_taps_bf16_buf: Tensor,
+    v_topv_buf: Tensor,
+    v_topi_buf: Tensor,
+    v_logits_buf: Tensor,
+  ) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(cand_toks_buf, ple_prev_buf)
+    self._dflash2_verify_post_body(
+      mid_hx_buf, ple_raw_u8, verify_meta_buf, gdn_prev_meta_buf,
+      v_taps_bf16_buf, v_topv_buf, v_topi_buf, v_logits_buf,
+    )
+
   def _dflash2_tree_verify_pre_body(
     self,
     cand_toks_buf: Tensor,
@@ -3460,6 +3550,25 @@ class Qwen4TinygradModel:
     logits = self._lm_head(final_hidden.reshape(BT, self.cfg.hidden_size), out_buf=v_logits_buf)
     tv_after, ti_after = cuda_topk_batch_f32(logits, v_topv_buf, v_topi_buf, k_out=int(v_topi_buf.shape[1]))
     Tensor.realize(tv_after, ti_after, logits, *extra)
+
+  def _dflash2_tree_verify_post_body_res(
+    self,
+    mid_hx_buf: Tensor,
+    cand_toks_buf: Tensor,
+    ple_prev_buf: Tensor,
+    verify_meta_buf: Tensor,
+    gdn_prev_meta_buf: Tensor,
+    tree_meta_buf: Tensor,
+    v_taps_bf16_buf: Tensor,
+    v_topv_buf: Tensor,
+    v_topi_buf: Tensor,
+    v_logits_buf: Tensor,
+  ) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(cand_toks_buf, ple_prev_buf, tree_meta_buf=tree_meta_buf)
+    self._dflash2_tree_verify_post_body(
+      mid_hx_buf, ple_raw_u8, verify_meta_buf, gdn_prev_meta_buf, tree_meta_buf,
+      v_taps_bf16_buf, v_topv_buf, v_topi_buf, v_logits_buf,
+    )
 
   def _run_layers_static_fused(
     self,
@@ -3587,6 +3696,11 @@ class Qwen4TinygradModel:
     logits_after = logits_buf.assign(logits)
     Tensor.realize(tv_after, ti_after, logits_after)
 
+  def _decode_res_graph_body(self, emb_buf: Tensor, tok_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                             logits_buf: Tensor, top_vals_buf: Tensor, top_idx_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(tok_buf, ple_prev_buf)
+    self._decode_graph_body(emb_buf, ple_raw_u8, pos_buf, logits_buf, top_vals_buf, top_idx_buf)
+
   def _decode_pre_body(self, emb_buf: Tensor, pos_buf: Tensor, mid_hx_buf: Tensor) -> None:
     assert self._ple_split_idx is not None and self._ple_split_idx > 0
     hyper_x = self._run_layers_static(
@@ -3620,6 +3734,11 @@ class Qwen4TinygradModel:
     tv_after, ti_after = cuda_topk_batch_f32(logits, top_vals_buf, top_idx_buf, k_out=int(top_idx_buf.shape[1]))
     logits_after = logits_buf.assign(logits)
     Tensor.realize(tv_after, ti_after, logits_after)
+
+  def _compact_decode_res_graph_body(self, emb_buf: Tensor, toks_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                                     logits_buf: Tensor, top_vals_buf: Tensor, top_idx_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(toks_buf, ple_prev_buf)
+    self._compact_decode_graph_body(emb_buf, ple_raw_u8, pos_buf, logits_buf, top_vals_buf, top_idx_buf)
 
   def _compact_decode_pre_body(self, emb_buf: Tensor, pos_buf: Tensor, mid_hx_buf: Tensor) -> None:
     assert self._ple_split_idx is not None and self._ple_split_idx > 0
@@ -3679,6 +3798,27 @@ class Qwen4TinygradModel:
     chunk_after = chunk_hx_buf.assign(hyper_x)
     Tensor.realize(last_after, chunk_after)
 
+  def _prefill_res_graph_body(self, emb_buf: Tensor, toks_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                              last_hx_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(toks_buf, ple_prev_buf, pos_buf=pos_buf)
+    self._prefill_graph_body(emb_buf, ple_raw_u8, pos_buf, last_hx_buf)
+
+  def _prefill_res_graph_body_mtp(self, emb_buf: Tensor, toks_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                                  last_hx_buf: Tensor, chunk_hx_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(toks_buf, ple_prev_buf, pos_buf=pos_buf)
+    self._prefill_graph_body_mtp(emb_buf, ple_raw_u8, pos_buf, last_hx_buf, chunk_hx_buf)
+
+  def _prefill_res_graph_body_dflash2(self, emb_buf: Tensor, toks_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                                      last_hx_buf: Tensor, chunk_taps_bf16_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(toks_buf, ple_prev_buf, pos_buf=pos_buf)
+    self._prefill_graph_body_dflash2(emb_buf, ple_raw_u8, pos_buf, last_hx_buf, chunk_taps_bf16_buf)
+
+  def _prefill_res_graph_body_mtp_dflash2(self, emb_buf: Tensor, toks_buf: Tensor, ple_prev_buf: Tensor, pos_buf: Tensor,
+                                          last_hx_buf: Tensor, chunk_hx_buf: Tensor,
+                                          chunk_taps_bf16_buf: Tensor) -> None:
+    ple_raw_u8 = self._gather_ple_resident_t(toks_buf, ple_prev_buf, pos_buf=pos_buf)
+    self._prefill_graph_body_mtp_dflash2(emb_buf, ple_raw_u8, pos_buf, last_hx_buf, chunk_hx_buf, chunk_taps_bf16_buf)
+
   def _head_body(self, last_hx: Tensor) -> Tensor:
     final_hidden, _ = self._gated_residual_pre(last_hx, self.final_hc, pos_buf=None)
     return self._lm_head(final_hidden.reshape(1, self.cfg.hidden_size)).realize()
@@ -3689,8 +3829,12 @@ class Qwen4TinygradModel:
         self.device, self.cfg.hidden_size, self.cfg.vocab_size,
         hc_count=self.cfg.hc_count, num_ple_heads=self.num_ple_heads,
         ple_row_bytes=self.ple_row_bytes,
+        ple_n_prev=(self._ple_n_prev if self.ple_resident_gpu else 0),
       )
-    if self._ple_split_idx is not None:
+    if self.ple_resident_gpu:
+      if self._decode_jit is None:
+        self._decode_jit = TinyJit(self._decode_res_graph_body)
+    elif self._ple_split_idx is not None:
       if self._decode_jit_pre is None:
         self._decode_jit_pre = TinyJit(self._decode_pre_body)
       if self._decode_jit_post is None:
@@ -3702,22 +3846,34 @@ class Qwen4TinygradModel:
   def _ensure_prefill_runner(self) -> tuple[Qwen4PrefillGraphRunner, TinyJit, TinyJit]:
     want_chunk_hx = self.mtp is not None
     n_df2_taps = self.dflash2.num_taps if self.dflash2 is not None else 0
+    is_res = self.ple_resident_gpu
     if self._prefill_runner is None:
       self._prefill_runner = Qwen4PrefillGraphRunner(
         self.device, self.prefill_chunk_size, self.cfg.hidden_size,
         hc_count=self.cfg.hc_count, num_ple_heads=self.num_ple_heads,
         ple_row_bytes=self.ple_row_bytes, save_chunk_hx=want_chunk_hx,
         num_dflash2_taps=n_df2_taps,
+        ple_n_prev=(self._ple_n_prev if is_res else 0),
       )
     if self._prefill_jit is None:
-      if n_df2_taps > 0 and want_chunk_hx:
-        self._prefill_jit = TinyJit(self._prefill_graph_body_mtp_dflash2)
-      elif n_df2_taps > 0:
-        self._prefill_jit = TinyJit(self._prefill_graph_body_dflash2)
-      elif want_chunk_hx:
-        self._prefill_jit = TinyJit(self._prefill_graph_body_mtp)
+      if is_res:
+        if n_df2_taps > 0 and want_chunk_hx:
+          self._prefill_jit = TinyJit(self._prefill_res_graph_body_mtp_dflash2)
+        elif n_df2_taps > 0:
+          self._prefill_jit = TinyJit(self._prefill_res_graph_body_dflash2)
+        elif want_chunk_hx:
+          self._prefill_jit = TinyJit(self._prefill_res_graph_body_mtp)
+        else:
+          self._prefill_jit = TinyJit(self._prefill_res_graph_body)
       else:
-        self._prefill_jit = TinyJit(self._prefill_graph_body)
+        if n_df2_taps > 0 and want_chunk_hx:
+          self._prefill_jit = TinyJit(self._prefill_graph_body_mtp_dflash2)
+        elif n_df2_taps > 0:
+          self._prefill_jit = TinyJit(self._prefill_graph_body_dflash2)
+        elif want_chunk_hx:
+          self._prefill_jit = TinyJit(self._prefill_graph_body_mtp)
+        else:
+          self._prefill_jit = TinyJit(self._prefill_graph_body)
     if self._head_jit is None:
       self._head_jit = TinyJit(self._head_body)
     return self._prefill_runner, self._prefill_jit, self._head_jit
@@ -3729,12 +3885,16 @@ class Qwen4TinygradModel:
     assert 1 <= b_eff <= self.batch_size
     entry = self._compact_decode_runners.get(b_eff)
     if entry is None:
+      is_res = self.ple_resident_gpu
       runner = Qwen4BatchDecodeGraphRunner(
         self.device, b_eff, self.cfg.hidden_size, self.cfg.vocab_size,
         hc_count=self.cfg.hc_count, num_ple_heads=self.num_ple_heads,
         ple_row_bytes=self.ple_row_bytes, batch_meta=True,
+        ple_n_prev=(self._ple_n_prev if is_res else 0),
       )
-      if self._ple_split_idx is not None:
+      if is_res:
+        entry = (runner, TinyJit(self._compact_decode_res_graph_body), None, None)
+      elif self._ple_split_idx is not None:
         entry = (runner, None, TinyJit(self._compact_decode_pre_body), TinyJit(self._compact_decode_post_body))
       else:
         entry = (runner, TinyJit(self._compact_decode_graph_body), None, None)
@@ -3773,15 +3933,17 @@ class Qwen4TinygradModel:
     key = (b_eff, t_v_use)
     entry = self._dflash2_verify_runners.get(key)
     if entry is None:
+      is_res = self.ple_resident_gpu
       runner = Qwen4DFlash2VerifyGraphRunner(
         self.device, b_eff, self.cfg.hidden_size, self.cfg.vocab_size,
         hc_count=self.cfg.hc_count, t_v=t_v_use, num_taps=self.dflash2.num_taps,
         num_ple_heads=self.num_ple_heads, ple_row_bytes=self.ple_row_bytes,
+        ple_n_prev=(self._ple_n_prev if is_res else 0),
       )
       entry = (
         runner,
         TinyJit(self._dflash2_verify_pre_body),
-        TinyJit(self._dflash2_verify_post_body),
+        TinyJit(self._dflash2_verify_post_body_res if is_res else self._dflash2_verify_post_body),
       )
       self._dflash2_verify_runners[key] = entry
     return entry
@@ -3797,16 +3959,17 @@ class Qwen4TinygradModel:
     key = (b_eff, t_v_i)
     entry = self._dflash2_tree_verify_runners.get(key)
     if entry is None:
+      is_res = self.ple_resident_gpu
       runner = Qwen4DFlash2VerifyGraphRunner(
         self.device, b_eff, self.cfg.hidden_size, self.cfg.vocab_size,
         hc_count=self.cfg.hc_count, t_v=t_v_i, num_taps=self.dflash2.num_taps,
         num_ple_heads=self.num_ple_heads, ple_row_bytes=self.ple_row_bytes,
-        tree_mode=True,
+        tree_mode=True, ple_n_prev=(self._ple_n_prev if is_res else 0),
       )
       entry = (
         runner,
         TinyJit(self._dflash2_tree_verify_pre_body),
-        TinyJit(self._dflash2_tree_verify_post_body),
+        TinyJit(self._dflash2_tree_verify_post_body_res if is_res else self._dflash2_tree_verify_post_body),
       )
       self._dflash2_tree_verify_runners[key] = entry
     return entry
@@ -3816,7 +3979,14 @@ class Qwen4TinygradModel:
     t_v_i = int(t_v)
     outs: list[Tensor] = []
     for li, layer in enumerate(self.layers):
+      if layer.ple is not None:
+        outs.append(cuda_conv1d_ring_tree_commit(
+          self.ple_conv_states[li], self._tree_ple_conv_bufs[li], cmeta_buf, t_per_req=t_v_i,
+        ))
       if layer.layer_type == "linear_attention":
+        outs.append(cuda_conv1d_ring_tree_commit(
+          self.gdn_conv_states[li], self._tree_gdn_conv_bufs[li], cmeta_buf, t_per_req=t_v_i,
+        ))
         continue
       assert layer.qsa is not None and layer.qsa.idx_k_norm is not None
       k_sc = self.kv_k_scales[li] if self.kv_format == "nvfp4" else None
@@ -4209,7 +4379,18 @@ class Qwen4TinygradModel:
 
     if self.use_cuda_graph:
       runner = self._ensure_decode_runner()
-      if self._ple_split_idx is not None:
+      if self.ple_resident_gpu:
+        assert self._decode_jit is not None
+        ple_prev_arr = self._get_ple_prev_arr([slot])
+        assert ple_prev_arr is not None
+        t0 = time.perf_counter()
+        next_tok, logits_np = runner.step_resident(
+          self._decode_jit, emb_np, tok_i, ple_prev_arr, pos_i, return_logits=return_logits, slot_id=slot,
+        )
+        t1 = time.perf_counter()
+        self._last_ple_wall_s = 0.0
+        self._last_post_ple_s = t1 - t0
+      elif self._ple_split_idx is not None:
         assert self._decode_jit_pre is not None and self._decode_jit_post is not None
         next_tok, logits_np, ple_wall_s, post_ple_s = runner.step_overlapped(
           self._decode_jit_pre, self._decode_jit_post, emb_np,
@@ -4236,11 +4417,19 @@ class Qwen4TinygradModel:
       pos_arr = np.array([pos_i, 1, slot, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
       emb_t = Tensor(emb_np, dtype=dtypes.float32, device=self.device)
-      ple_raw = self._lookup_ple_raw([[tok_i]], slot=slot)
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr([slot])
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(np.array([[tok_i]], dtype=np.int32), dtype=dtypes.int32, device=self.device),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw([[tok_i]], slot=slot)
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
       logits_arr = self._head_body(hx).numpy().reshape(-1)
       next_tok = int(np.argmax(logits_arr))
@@ -4292,11 +4481,23 @@ class Qwen4TinygradModel:
     padded_toks = [int(t) for t in token_ids] + [0] * (b_eff - n_act)
     padded_pos = [int(self.seq_positions[s]) for s in slot_ids] + [-1] * (b_eff - n_act)
     emb_np = self._embed_np(np.asarray([[t] for t in padded_toks], dtype=np.int64))
+    toks_i32 = np.asarray([[t] for t in padded_toks], dtype=np.int32)
     toks_2d = [[t] for t in padded_toks]
 
     if self.use_cuda_graph:
       runner, jit_single, jit_pre, jit_post = self._ensure_compact_decode_runner(b_eff)
-      if self._ple_split_idx is not None:
+      if self.ple_resident_gpu:
+        assert jit_single is not None
+        ple_prev_arr = self._get_ple_prev_arr(padded_sids)
+        assert ple_prev_arr is not None
+        t0 = time.perf_counter()
+        next_toks_all, logits_all = runner.step_resident(
+          jit_single, emb_np, toks_i32, ple_prev_arr, padded_pos, return_logits=return_logits, slot_ids=padded_sids,
+        )
+        t1 = time.perf_counter()
+        self._last_ple_wall_s = 0.0
+        self._last_post_ple_s = t1 - t0
+      elif self._ple_split_idx is not None:
         assert jit_pre is not None and jit_post is not None
         next_toks_all, logits_all, ple_wall_s, post_ple_s = runner.step_overlapped(
           jit_pre, jit_post, emb_np,
@@ -4331,12 +4532,20 @@ class Qwen4TinygradModel:
         meta_arr[r, 3] = 0
       meta_t = Tensor(meta_arr, dtype=dtypes.int32, device=self.device).realize()
       emb_t = Tensor(emb_np, dtype=dtypes.float32, device=self.device).realize()
-      ple_raw_np = self._lookup_ple_raw(toks_2d, slot_ids=padded_sids)
-      ple_t = (
-        Tensor(ple_raw_np.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
-        if ple_raw_np is not None
-        else Tensor.zeros((b_eff * max(self.num_ple_heads, 1), self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr(padded_sids)
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(toks_i32, dtype=dtypes.int32, device=self.device).realize(),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device).realize(),
+        )
+      else:
+        ple_raw_np = self._lookup_ple_raw(toks_2d, slot_ids=padded_sids)
+        ple_t = (
+          Tensor(ple_raw_np.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+          if ple_raw_np is not None
+          else Tensor.zeros((b_eff * max(self.num_ple_heads, 1), self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+        )
       hx, final_xn = self._run_layers_static_fused(
         emb_t, ple_t, meta_t, is_prefill_graph=False, final_hc_norm_w=self.final_hc.hc_norm_w, batch_meta=True,
       )
@@ -4558,7 +4767,32 @@ class Qwen4TinygradModel:
             self._last_hyper_x = None
           raise PrefillCancelledError(f"Prefill cancelled on slot {slot}")
 
-      if self.ple_storage is not None and self.ple_meta is not None and len(chunk_slices) > 1:
+      if self.ple_resident_gpu:
+        for off, end, hit_cp in chunk_slices:
+          _abort_if_cancelled()
+          sub_toks = tokens[off:end]
+          n_valid = len(sub_toks)
+          start_pos_i = self.seq_positions[slot]
+          if do_mtp_sync and off > 0:
+            self._bridge_mtp_split_token(slot, tokens[off], start_pos_i)
+          emb_np = _scatter_chunk_embeds(sub_toks)
+          ple_prev_arr = self._get_ple_prev_arr([slot])
+          assert ple_prev_arr is not None
+          toks_np = np.asarray(sub_toks, dtype=np.int32).reshape(1, n_valid)
+          pf_runner.stage_slot_resident(
+            buf_slot, emb_np, toks_np, ple_prev_arr, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot,
+          )
+          pf_runner.launch_slot(pf_jit, buf_slot)
+          launched = True
+          _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i, hit_cp is not None)
+          self.seq_positions[slot] += n_valid
+          self.token_histories[slot].extend(sub_toks)
+          buf_slot ^= 1
+          if hit_cp is not None:
+            self.sync_prefill_slot_for_checkpoint(slot, sync_mtp=sync_mtp, sync_dflash2=sync_dflash2)
+            if on_checkpoint is not None:
+              on_checkpoint(hit_cp)
+      elif self.ple_storage is not None and self.ple_meta is not None and len(chunk_slices) > 1:
         n_prev = len(self.ple_meta["multipliers"]) - 1
         hist_cur = list(self.token_histories[slot][-n_prev:]) if n_prev > 0 else []
         chunk_rids: list[np.ndarray] = []
@@ -4649,11 +4883,19 @@ class Qwen4TinygradModel:
         emb_arr[0, 0, :] = image_embeds[img_emb_off]
         img_emb_off += 1
       emb_t = Tensor(emb_arr, dtype=dtypes.float32, device=self.device)
-      ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr([slot])
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(np.array([[int(tok)]], dtype=np.int32), dtype=dtypes.int32, device=self.device),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       hx = self._run_layers_static(
         emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
         taps_bf16_buf=taps_1,
@@ -4780,10 +5022,18 @@ class Qwen4TinygradModel:
         if cnt > 0:
           assert img_off + cnt <= int(image_embeds.shape[0])
           emb_np[0, mask, :] = image_embeds[img_off:img_off + cnt]
-      ple_raw_np = preloaded_ple_raw if preloaded_ple_raw is not None else self._lookup_ple_raw([sub_toks], slot=slot)
       buf_slot = self._one_chunk_buf_slot
       self._one_chunk_buf_slot ^= 1
-      pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr([slot])
+        assert ple_prev_arr is not None
+        toks_np = np.asarray(sub_toks, dtype=np.int32).reshape(1, n_valid)
+        pf_runner.stage_slot_resident(
+          buf_slot, emb_np, toks_np, ple_prev_arr, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot,
+        )
+      else:
+        ple_raw_np = preloaded_ple_raw if preloaded_ple_raw is not None else self._lookup_ple_raw([sub_toks], slot=slot)
+        pf_runner.stage_slot(buf_slot, emb_np, ple_raw_np, start_pos=start_pos_i, n_valid=n_valid, slot_id=slot)
       pf_runner.launch_slot(pf_jit, buf_slot)
       if do_mtp_sync:
         assert pf_runner.chunk_hx_buf is not None
@@ -4836,11 +5086,19 @@ class Qwen4TinygradModel:
         emb_arr[0, 0, :] = image_embeds[img_cur]
         img_cur += 1
       emb_t = Tensor(emb_arr, dtype=dtypes.float32, device=self.device)
-      ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr([slot])
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(np.array([[int(tok)]], dtype=np.int32), dtype=dtypes.int32, device=self.device),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw([[tok]], slot=slot)
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       hx = self._run_layers_static(
         emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False,
         taps_bf16_buf=taps_1,
@@ -4897,11 +5155,23 @@ class Qwen4TinygradModel:
         safe_toks.append(0)
 
     emb_np = self._embed_np(np.asarray([[t] for t in safe_toks], dtype=np.int64))
+    toks_i32 = np.asarray([[t] for t in safe_toks], dtype=np.int32)
     batch_toks_2d = [[t] for t in safe_toks]
 
     if self.use_cuda_graph:
       runner, jit_single, jit_pre, jit_post = self._ensure_compact_decode_runner(B)
-      if self._ple_split_idx is not None:
+      if self.ple_resident_gpu:
+        assert jit_single is not None
+        ple_prev_arr = self._get_ple_prev_arr(slot_ids)
+        assert ple_prev_arr is not None
+        t0 = time.perf_counter()
+        next_toks, logits_np = runner.step_resident(
+          jit_single, emb_np, toks_i32, ple_prev_arr, slot_positions, return_logits=return_logits, slot_ids=slot_ids,
+        )
+        t1 = time.perf_counter()
+        self._last_ple_wall_s = 0.0
+        self._last_post_ple_s = t1 - t0
+      elif self._ple_split_idx is not None:
         assert jit_pre is not None and jit_post is not None
         next_toks, logits_np, ple_wall_s, post_ple_s = runner.step_overlapped(
           jit_pre, jit_post, emb_np,
@@ -4923,8 +5193,6 @@ class Qwen4TinygradModel:
         self._last_post_ple_s = t2 - t1
     else:
       t0 = time.perf_counter()
-      ple_raw_np = self._lookup_ple_raw(batch_toks_2d, slot_ids=slot_ids)
-      t1 = time.perf_counter()
       meta_arr = np.zeros((B, 4), dtype=np.int32)
       for b, p in enumerate(slot_positions):
         meta_arr[b, 0] = p
@@ -4933,11 +5201,22 @@ class Qwen4TinygradModel:
         meta_arr[b, 3] = 0
       pos_t = Tensor(meta_arr, dtype=dtypes.int32, device=self.device).realize()
       emb_t = Tensor(emb_np, dtype=dtypes.float32, device=self.device).realize()
-      ple_t = (
-        Tensor(ple_raw_np.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
-        if ple_raw_np is not None
-        else Tensor.zeros((B * max(self.num_ple_heads, 1), self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr(slot_ids)
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(toks_i32, dtype=dtypes.int32, device=self.device).realize(),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device).realize(),
+        )
+        t1 = time.perf_counter()
+      else:
+        ple_raw_np = self._lookup_ple_raw(batch_toks_2d, slot_ids=slot_ids)
+        t1 = time.perf_counter()
+        ple_t = (
+          Tensor(ple_raw_np.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+          if ple_raw_np is not None
+          else Tensor.zeros((B * max(self.num_ple_heads, 1), self.ple_row_bytes), dtype=dtypes.uint8, device=self.device).realize()
+        )
       hx, final_xn = self._run_layers_static_fused(
         emb_t, ple_t, pos_t, is_prefill_graph=False, final_hc_norm_w=self.final_hc.hc_norm_w, batch_meta=True,
       )
@@ -5059,7 +5338,14 @@ class Qwen4TinygradModel:
       runner = self._ensure_decode_runner()
       tok = int(batch_tokens[0][0])
       emb_np = self._embed_np(np.asarray([[tok]], dtype=np.int64))
-      if self._ple_split_idx is not None:
+      if self.ple_resident_gpu:
+        assert self._decode_jit is not None
+        ple_prev_arr = self._get_ple_prev_arr([0])
+        assert ple_prev_arr is not None
+        runner.step_resident(
+          self._decode_jit, emb_np, tok, ple_prev_arr, self.seq_pos, return_logits=False, slot_id=0,
+        )
+      elif self._ple_split_idx is not None:
         assert self._decode_jit_pre is not None and self._decode_jit_post is not None
         runner.step_overlapped(
           self._decode_jit_pre, self._decode_jit_post, emb_np,
@@ -5092,7 +5378,25 @@ class Qwen4TinygradModel:
             next_pad, pf_runner.chunk_hx_buf, start_pos=start_pos_i, mtp_valid=mtp_valid, sync=False,
           )
 
-      if self.ple_storage is not None and self.ple_meta is not None and T > chunk:
+      if self.ple_resident_gpu:
+        for off in range(0, T, chunk):
+          end = min(T, off + chunk)
+          sub_toks = batch_tokens[0][off:end]
+          n_valid = len(sub_toks)
+          start_pos_i = self.seq_pos
+          emb_np = self._embed_np(np.asarray([sub_toks], dtype=np.int64))
+          ple_prev_arr = self._get_ple_prev_arr([0])
+          assert ple_prev_arr is not None
+          toks_np = np.asarray(sub_toks, dtype=np.int32).reshape(1, n_valid)
+          pf_runner.stage_slot_resident(
+            slot, emb_np, toks_np, ple_prev_arr, start_pos=start_pos_i, n_valid=n_valid, slot_id=0,
+          )
+          pf_runner.launch_slot(pf_jit, slot)
+          _maybe_sync_mtp_chunk(off, end, n_valid, start_pos_i)
+          self.seq_pos += n_valid
+          self.token_histories[0].extend(sub_toks)
+          slot ^= 1
+      elif self.ple_storage is not None and self.ple_meta is not None and T > chunk:
         n_prev = len(self.ple_meta["multipliers"]) - 1
         hist_cur = list(self.token_histories[0][-n_prev:]) if n_prev > 0 else []
         chunk_rids: list[np.ndarray] = []
@@ -5152,11 +5456,19 @@ class Qwen4TinygradModel:
       pos_arr = np.array([self.seq_pos, 1, 0, 0], dtype=np.int32)
       self._prefill_pos_buf.assign(Tensor(pos_arr, dtype=dtypes.int32, device=self.device)).realize()
       emb_t = Tensor(self._embed_np(np.asarray([[tok]], dtype=np.int64)), dtype=dtypes.float32, device=self.device)
-      ple_raw = self._lookup_ple_raw([[tok]])
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
+      if self.ple_resident_gpu:
+        ple_prev_arr = self._get_ple_prev_arr([0])
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          Tensor(np.array([[int(tok)]], dtype=np.int32), dtype=dtypes.int32, device=self.device),
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw([[tok]])
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       hx = self._run_layers_static(emb_t, ple_t, self._prefill_pos_buf, is_prefill_graph=False)
       last_hx_eager = hx
       if self.mtp is not None and idx_t + 1 < T:
@@ -5231,7 +5543,7 @@ class Qwen4TinygradModel:
       "decode_steady_ple_ms": (sum(steady_ple) * 1e3 / len(steady_ple)) if steady_ple else 0.0,
       "decode_steady_gpu_ms": (sum(steady_gpu) * 1e3 / len(steady_gpu)) if steady_gpu else 0.0,
       "decode_steady_gpu_med_ms": round(float(np.median(steady_gpu)) * 1e3, 2) if steady_gpu else 0.0,
-      "overlap": self._ple_split_idx is not None,
+      "overlap": (self._ple_split_idx is not None and not self.ple_resident_gpu),
       "graph_nodes_pre": self._decode_runner.num_graph_nodes_pre if self._decode_runner is not None else 0,
       "graph_nodes_post": self._decode_runner.num_graph_nodes_post if self._decode_runner is not None else 0,
       "stripped_nodes": self._decode_runner.num_stripped_nodes if self._decode_runner is not None else 0,
@@ -5530,21 +5842,17 @@ class Qwen4TinygradModel:
     if last_hx is not None:
       nbytes += int(last_hx.nbytes)
 
+    gdn_conv_len = cfg.linear_conv_kernel_dim - 1
+    ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
     for st in self.gdn_conv_states.values():
-      elems = 1
-      for d in st.shape[1:]:
-        elems *= int(d)
-      nbytes += elems * 4
+      nbytes += gdn_conv_len * int(st.shape[2]) * 4
     for st in self.gdn_rec_states.values():
       elems = 1
       for d in st.shape[1:]:
         elems *= int(d)
       nbytes += elems * 4
     for st in self.ple_conv_states.values():
-      elems = 1
-      for d in st.shape[1:]:
-        elems *= int(d)
-      nbytes += elems * 4
+      nbytes += ple_conv_len * int(st.shape[2]) * 4
 
     n_qsa = len(self.kv_k_caches)
     kv_tok_bytes = (hd // 2 + hd // 16) if self.kv_format == "nvfp4" else (hd * 2)
@@ -5676,11 +5984,28 @@ class Qwen4TinygradModel:
     rope_tail_cos: np.ndarray | None = None
     rope_tail_sin: np.ndarray | None = None
 
+    gdn_conv_len = cfg.linear_conv_kernel_dim - 1
+    ple_conv_len = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+
+    def _enqueue_ring_d2h(st: Tensor, s_len: int) -> np.ndarray:
+      ring_sz = int(st.shape[1])
+      c_dim = int(st.shape[2])
+      arr = np.zeros((s_len, c_dim), dtype=np.float32)
+      n_valid = min(pos, s_len)
+      if n_valid > 0:
+        r_start = (pos - n_valid) % ring_sz
+        first = min(n_valid, ring_sz - r_start)
+        slot_base = int(st.uop.buffer._buf) + slot * ring_sz * c_dim * 4
+        row_bytes_f = c_dim * 4
+        _enqueue_d2h(slot_base + r_start * row_bytes_f, arr[s_len - n_valid : s_len - n_valid + first])
+        rem = n_valid - first
+        if rem > 0:
+          _enqueue_d2h(slot_base, arr[s_len - rem : s_len])
+      return arr
+
     try:
       for li, st in self.gdn_conv_states.items():
-        row_shape = tuple(int(d) for d in st.shape[1:])
-        arr = np.empty(row_shape, dtype=np.float32)
-        _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
+        arr = _enqueue_ring_d2h(st, gdn_conv_len)
         gdn_conv[li] = arr
         nbytes += arr.nbytes
 
@@ -5693,9 +6018,7 @@ class Qwen4TinygradModel:
         nbytes += arr.nbytes
 
       for li, st in self.ple_conv_states.items():
-        row_shape = tuple(int(d) for d in st.shape[1:])
-        arr = np.empty(row_shape, dtype=np.float32)
-        _enqueue_d2h(int(st.uop.buffer._buf) + phys * arr.nbytes, arr)
+        arr = _enqueue_ring_d2h(st, ple_conv_len)
         ple_conv[li] = arr
         nbytes += arr.nbytes
 
@@ -5973,16 +6296,30 @@ class Qwen4TinygradModel:
       sync_dflash2 and self.dflash2 is not None and slot < self.dflash2.max_batch and ckpt.has_dflash2
     )
 
+    def _enqueue_ring_h2d(st: Tensor, arr: np.ndarray) -> None:
+      s_len = int(arr.shape[0])
+      ring_sz = int(st.shape[1])
+      c_dim = int(st.shape[2])
+      n_valid = min(pos, s_len)
+      if n_valid <= 0:
+        return
+      r_start = (pos - n_valid) % ring_sz
+      first = min(n_valid, ring_sz - r_start)
+      slot_base = int(st.uop.buffer._buf) + slot * ring_sz * c_dim * 4
+      row_bytes_f = c_dim * 4
+      _enqueue_h2d(slot_base + r_start * row_bytes_f, arr[s_len - n_valid : s_len - n_valid + first])
+      rem = n_valid - first
+      if rem > 0:
+        _enqueue_h2d(slot_base, arr[s_len - rem : s_len])
+
     try:
       for li, arr in ckpt.gdn_conv.items():
-        st = self.gdn_conv_states[li]
-        _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
+        _enqueue_ring_h2d(self.gdn_conv_states[li], arr)
       for li, arr in ckpt.gdn_rec.items():
         st = self.gdn_rec_states[li]
         _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
       for li, arr in ckpt.ple_conv.items():
-        st = self.ple_conv_states[li]
-        _enqueue_h2d(int(st.uop.buffer._buf) + slot * arr.nbytes, arr)
+        _enqueue_ring_h2d(self.ple_conv_states[li], arr)
 
       is_nvfp4_kv = (self.kv_format == "nvfp4")
       head_stride_bytes = max_ctx * (hd // 2) if is_nvfp4_kv else max_ctx * hd * 2
@@ -6268,6 +6605,7 @@ class Qwen4TinygradModel:
       padded_to[r] = to_r if to_r is not None else -1
       slot_rngs[r] = rng_r
 
+    is_res_ple = self.ple_resident_gpu
     gdn_prep: list[tuple[np.ndarray, int]] = []
     meta_preloaded = False
     pend_arr = getattr(self, "_pend_i32_scratch", None)
@@ -6291,13 +6629,16 @@ class Qwen4TinygradModel:
         gdn_prep.append((gp_m, cb_i))
         if v_runner is not None:
           v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
+          if is_res_ple and ple_prev_arr is not None:
+            v_runner.prepare_ple_prev(ple_prev_arr)
           meta_preloaded = True
-      if self.ple_storage is not None:
+      if (not is_res_ple) and self.ple_storage is not None:
         self.ple_storage.cancel_spec_prefetch()
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
     want_ple_spec = bool(
-      is_native_tree
+      (not is_res_ple)
+      and is_native_tree
       and self.use_cuda_graph
       and self.ple_storage is not None
       and self.ple_meta is not None
@@ -6315,16 +6656,31 @@ class Qwen4TinygradModel:
       and v_runner._d_tmeta is not None
       and all(int(a) >= 0 for a in padded_anchors)
     )
+    can_chain_full = bool(can_chain_vpre and is_res_ple)
+    prepacked_acc_params: np.ndarray | None = None
     if can_chain_vpre:
       assert v_runner is not None
       gp_m, cb_i = self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
       gdn_prep.append((gp_m, cb_i))
       v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
+      if is_res_ple and ple_prev_arr is not None:
+        v_runner.prepare_ple_prev(ple_prev_arr)
       meta_preloaded = True
-    need_prop_host = bool(is_native_tree and (((not can_dev_acc) and any_sampled) or want_ple_spec))
+      if can_chain_full:
+        has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
+        prepacked_acc_params = self._pack_dflash2_accept_params(
+          padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+          padded_acc_seeds, has_q_flags,
+          padded_alt_temps=padded_alt_temps,
+          padded_in_thinking=padded_in_thk,
+          padded_think_close_ids=padded_tc,
+          padded_think_open_ids=padded_to,
+        )
+        v_runner.prepare_accept_params(prepacked_acc_params)
+    need_prop_host = bool((not can_chain_full) and is_native_tree and (((not can_dev_acc) and any_sampled) or want_ple_spec))
     draft_kw: dict[str, Any] = {}
     if is_native_tree:
-      draft_kw["on_gpu_launched"] = _on_draft_launched
+      draft_kw["on_gpu_launched"] = None if can_chain_full else _on_draft_launched
       draft_kw["copy_outputs"] = False
       draft_kw["max_tv"] = cur_tv_i
       if can_chain_vpre:
@@ -6332,6 +6688,8 @@ class Qwen4TinygradModel:
         draft_kw["chain_vpre_dst"] = (
           v_runner._d_cand, v_runner._hc_nb, v_runner._d_tmeta, v_runner._ht_nb, v_runner.gexec_verify_pre,
         )
+        if can_chain_full:
+          draft_kw["sync_on_chain"] = False
       if any_sampled:
         draft_kw["temps"] = padded_temps
         draft_kw["seeds"] = padded_seeds
@@ -6341,25 +6699,32 @@ class Qwen4TinygradModel:
       if need_prop_host:
         draft_kw["return_proposal"] = True
     dt_out = df.draft_trees(padded_sids, padded_pends, padded_anchors, **draft_kw)
-    if len(dt_out) == 4:
-      walks, tmeta_raw, cids_np, cprobs_np = dt_out
-    else:
-      walks, tmeta_raw = dt_out
+    if can_chain_full:
+      cand_arr = np.empty((0, cur_tv_i), dtype=np.int32)
+      tmeta_arr = np.empty((0, cur_tv_i, 4), dtype=np.int32)
+      parents_arr = np.empty((0, cur_tv_i), dtype=np.int32)
       cids_np = None
       cprobs_np = None
-    cand_arr = (
-      walks if (walks.shape == (b_eff, cur_tv_i) and walks.dtype == np.int32 and walks.flags.c_contiguous)
-      else np.ascontiguousarray(walks[:, :cur_tv_i], dtype=np.int32)
-    )
-    tmeta_arr = (
-      tmeta_raw if (tmeta_raw.shape == (b_eff, cur_tv_i, 4) and tmeta_raw.dtype == np.int32 and tmeta_raw.flags.c_contiguous)
-      else np.ascontiguousarray(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32)
-    )
-    if n_pad > 0:
-      cand_arr[n_act:, :] = 0
-      tmeta_arr[n_act:, :, :] = 0
-      tmeta_arr[n_act:, :, 0] = -1
-    parents_arr = np.ascontiguousarray(tmeta_arr[:, :, 0], dtype=np.int32)
+    else:
+      if len(dt_out) == 4:
+        walks, tmeta_raw, cids_np, cprobs_np = dt_out
+      else:
+        walks, tmeta_raw = dt_out
+        cids_np = None
+        cprobs_np = None
+      cand_arr = (
+        walks if (walks.shape == (b_eff, cur_tv_i) and walks.dtype == np.int32 and walks.flags.c_contiguous)
+        else np.ascontiguousarray(walks[:, :cur_tv_i], dtype=np.int32)
+      )
+      tmeta_arr = (
+        tmeta_raw if (tmeta_raw.shape == (b_eff, cur_tv_i, 4) and tmeta_raw.dtype == np.int32 and tmeta_raw.flags.c_contiguous)
+        else np.ascontiguousarray(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32)
+      )
+      if n_pad > 0:
+        cand_arr[n_act:, :] = 0
+        tmeta_arr[n_act:, :, :] = 0
+        tmeta_arr[n_act:, :, 0] = -1
+      parents_arr = np.ascontiguousarray(tmeta_arr[:, :, 0], dtype=np.int32)
     ts1 = time.perf_counter()
 
     gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
@@ -6384,17 +6749,22 @@ class Qwen4TinygradModel:
       assert v_runner is not None and vpre_jit is not None and vpost_jit is not None
       assert acc_graph is not None and tcommit_dev_graph is not None
 
-      has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
-      acc_params = self._pack_dflash2_accept_params(
-        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
-        padded_acc_seeds, has_q_flags,
-        padded_alt_temps=padded_alt_temps,
-        padded_in_thinking=padded_in_thk,
-        padded_think_close_ids=padded_tc,
-        padded_think_open_ids=padded_to,
-      )
+      if prepacked_acc_params is not None:
+        acc_params = prepacked_acc_params
+      else:
+        has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
+        acc_params = self._pack_dflash2_accept_params(
+          padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+          padded_acc_seeds, has_q_flags,
+          padded_alt_temps=padded_alt_temps,
+          padded_in_thinking=padded_in_thk,
+          padded_think_close_ids=padded_tc,
+          padded_think_open_ids=padded_to,
+        )
       packed_np, _v_taps_buf, v_timing = v_runner.step_device_accept(
-        vpre_jit, vpost_jit, acc_graph, padded_sids, cand_arr, padded_anchors, padded_prev_slots, acc_params,
+        vpre_jit, vpost_jit, acc_graph, padded_sids,
+        (None if can_chain_full else cand_arr),
+        padded_anchors, padded_prev_slots, acc_params,
         lambda h_cand: self._lookup_ple_tree_raw(h_cand.tolist(), parents_arr.tolist(), slot_ids=padded_sids),
         lambda: df.run_ingest_taps_batch_dev(b_eff, cur_tv_i, v_runner.v_taps_bf16_buf),
         gdn_prev_meta=gpmeta,
@@ -6403,10 +6773,17 @@ class Qwen4TinygradModel:
         ),
         meta_preloaded=meta_preloaded,
         on_vpost_launched=spec_cb,
-        tree_meta=tmeta_arr,
+        tree_meta=(None if can_chain_full else tmeta_arr),
         run_tree_commit_dev_fn=tcommit_dev_graph.run,
         vpre_already_launched=can_chain_vpre,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_prev_arr,
+        copy_cand_back=can_chain_full,
+        acc_params_preloaded=can_chain_full,
       )
+      if can_chain_full:
+        assert v_runner._h_cand is not None
+        cand_arr = v_runner._h_cand
       for sid in slot_ids:
         self._gdn_pending.pop(sid, None)
       self._gdn_cache_bank = 1 - cur_bank
@@ -6475,18 +6852,29 @@ class Qwen4TinygradModel:
         meta_preloaded=meta_preloaded,
         on_vpost_launched=spec_cb,
         tree_meta=tmeta_arr,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_prev_arr,
       )
       ple_s = v_timing["ple_overlap_s"]
       vpost_s = v_timing["verify_post_s"]
       top_k_out = int(v_runner.top_k_out)
     else:
       t_e0 = time.perf_counter()
-      ple_raw = self._lookup_ple_tree_raw(cand_arr.tolist(), parents_arr.tolist(), slot_ids=padded_sids)
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((b_eff * cur_tv_i, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
       cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+      tmeta_t = Tensor(tmeta_arr, dtype=dtypes.int32, device=self.device).realize()
+      if is_res_ple:
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          cand_t,
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device).realize(),
+          tree_meta_buf=tmeta_t,
+        )
+      else:
+        ple_raw = self._lookup_ple_tree_raw(cand_arr.tolist(), parents_arr.tolist(), slot_ids=padded_sids)
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((b_eff * cur_tv_i, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       meta_np = np.zeros((b_eff, 4), dtype=np.int32)
       for r in range(b_eff):
         if padded_anchors[r] < 0:
@@ -6495,7 +6883,6 @@ class Qwen4TinygradModel:
           meta_np[r, :] = (padded_anchors[r], cur_tv_i, padded_sids[r], padded_prev_slots[r])
       meta_t = Tensor(meta_np, dtype=dtypes.int32, device=self.device).realize()
       gpmeta_t = Tensor(gpmeta, dtype=dtypes.int32, device=self.device).realize()
-      tmeta_t = Tensor(tmeta_arr, dtype=dtypes.int32, device=self.device).realize()
       v_taps_buf = Tensor.zeros((b_eff, cur_tv_i, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
       t_e1 = time.perf_counter()
       hx, extra, final_xn = self._run_layers_verify_batch(
@@ -6661,6 +7048,7 @@ class Qwen4TinygradModel:
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
     is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
+    is_res_ple = self.ple_resident_gpu
     gdn_prep: list[tuple[np.ndarray, int]] = []
     pend_arr = np.array([[int(pending_tok)]], dtype=np.int32)
     pend_need = max(1, self.num_ple_heads) * self.ple_row_bytes
@@ -6671,44 +7059,93 @@ class Qwen4TinygradModel:
     pend_ok = False
     ple_b1_prev = self._get_ple_prev_arr([slot]) if self.ple_storage is not None else None
 
-    def _on_draft_launched() -> None:
-      nonlocal pend_ok
-      if self.ple_storage is not None:
-        self.ple_storage.cancel_spec_prefetch()
-        pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=[slot], prev_arr=ple_b1_prev)
-      if not gdn_prep:
-        gdn_prep.append(self._prepare_gdn_verify_meta([slot], [slot], [anchor]))
-
     v_runner = None
     vpre_jit = None
     vpost_jit = None
     acc_graph = None
     can_dev_acc = False
+    meta_preloaded_b1 = False
     if self.use_cuda_graph:
       v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
       can_dev_acc = self._can_device_accept([p], is_native_draft, int(v_runner.top_k_out))
       if can_dev_acc:
         acc_graph = self._ensure_dflash2_accept_graph(1, cur_tv)
 
-    draft_kw: dict[str, Any] = (
-      {"max_tv": cur_tv, "on_gpu_launched": _on_draft_launched, "copy_outputs": False}
-      if is_native_draft else {}
+    def _on_draft_launched() -> None:
+      nonlocal pend_ok, meta_preloaded_b1
+      if not gdn_prep:
+        gp_m, cb_i = self._prepare_gdn_verify_meta([slot], [slot], [anchor])
+        gdn_prep.append((gp_m, cb_i))
+        if v_runner is not None:
+          v_runner.prepare_meta([slot], [anchor], [prev_slot], gdn_prev_meta=gp_m)
+          if is_res_ple and ple_b1_prev is not None:
+            v_runner.prepare_ple_prev(ple_b1_prev)
+          meta_preloaded_b1 = True
+      if (not is_res_ple) and self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
+        pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=[slot], prev_arr=ple_b1_prev)
+
+    can_chain_full = bool(
+      is_native_draft
+      and can_dev_acc
+      and is_res_ple
+      and v_runner is not None
+      and bool(getattr(v_runner, "allow_chain_vpre", True))
+      and v_runner.gexec_verify_pre is not None
+      and v_runner.gexec_verify_post is not None
+      and v_runner._d_cand is not None
+      and anchor >= 0
     )
+    draft_seed = 0
     if temperature > 0.0:
       assert rng is not None
       draft_seed = int(rng.integers(1, (1 << 63) - 1))
+    acc_seed = int(rng.integers(1, (1 << 63) - 1)) if (can_dev_acc and needs_acc_samp and rng is not None) else 0
+    prepacked_acc_params_b1: np.ndarray | None = None
+    if can_chain_full:
+      assert v_runner is not None and ple_b1_prev is not None
+      gp_m, cb_i = self._prepare_gdn_verify_meta([slot], [slot], [anchor])
+      gdn_prep.append((gp_m, cb_i))
+      v_runner.prepare_meta([slot], [anchor], [prev_slot], gdn_prev_meta=gp_m)
+      v_runner.prepare_ple_prev(ple_b1_prev)
+      meta_preloaded_b1 = True
+      prepacked_acc_params_b1 = self._pack_dflash2_accept_params(
+        [slot], [anchor], [temperature], [top_p], [min_p], [top_k], [acc_seed], [1 if temperature > 0.0 else 0],
+        padded_alt_temps=[alt_temp],
+        padded_in_thinking=[1 if in_thinking else 0],
+        padded_think_close_ids=[think_close_id if think_close_id is not None else -1],
+        padded_think_open_ids=[think_open_id if think_open_id is not None else -1],
+      )
+      v_runner.prepare_accept_params(prepacked_acc_params_b1)
+
+    draft_kw: dict[str, Any] = (
+      {"max_tv": cur_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
+      if is_native_draft else {}
+    )
+    if can_chain_full:
+      assert v_runner is not None and v_runner._d_cand is not None and v_runner.gexec_verify_pre is not None
+      draft_kw["chain_vpre_dst"] = (v_runner._d_cand, v_runner._hc_nb, v_runner.gexec_verify_pre)
+      draft_kw["sync_on_chain"] = False
+    if temperature > 0.0:
       if is_native_draft:
         draft_kw["top_ps"] = [top_p]
         draft_kw["min_ps"] = [min_p]
         draft_kw["top_ks"] = [top_k]
         if can_dev_acc:
           draft_kw["need_chances"] = False
-      walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
-        [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True, **draft_kw,
-      )
+      if can_chain_full:
+        walks = df.draft_blocks(
+          [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=False, **draft_kw,
+        )
+      else:
+        walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
+          [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True, **draft_kw,
+        )
     else:
       walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0], **draft_kw)
-    if cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
+    if can_chain_full:
+      cand_arr = np.empty((0, cur_tv), dtype=np.int32)
+    elif cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
       cand_arr = walks
     else:
       cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
@@ -6718,23 +7155,36 @@ class Qwen4TinygradModel:
     gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta([slot], [slot], [anchor])
     if can_dev_acc:
       assert v_runner is not None and vpre_jit is not None and vpost_jit is not None and acc_graph is not None
-      acc_seed = int(rng.integers(1, (1 << 63) - 1)) if (needs_acc_samp and rng is not None) else 0
-      acc_params = self._pack_dflash2_accept_params(
-        [slot], [anchor], [temperature], [top_p], [min_p], [top_k], [acc_seed], [1 if temperature > 0.0 else 0],
-        padded_alt_temps=[alt_temp],
-        padded_in_thinking=[1 if in_thinking else 0],
-        padded_think_close_ids=[think_close_id if think_close_id is not None else -1],
-        padded_think_open_ids=[think_open_id if think_open_id is not None else -1],
-      )
+      if prepacked_acc_params_b1 is not None:
+        acc_params = prepacked_acc_params_b1
+      else:
+        acc_params = self._pack_dflash2_accept_params(
+          [slot], [anchor], [temperature], [top_p], [min_p], [top_k], [acc_seed], [1 if temperature > 0.0 else 0],
+          padded_alt_temps=[alt_temp],
+          padded_in_thinking=[1 if in_thinking else 0],
+          padded_think_close_ids=[think_close_id if think_close_id is not None else -1],
+          padded_think_open_ids=[think_open_id if think_open_id is not None else -1],
+        )
       packed_np, v_taps_buf, v_timing = v_runner.step_device_accept(
-        vpre_jit, vpost_jit, acc_graph, [slot], cand_arr, [anchor], [prev_slot], acc_params,
+        vpre_jit, vpost_jit, acc_graph, [slot],
+        (None if can_chain_full else cand_arr),
+        [anchor], [prev_slot], acc_params,
         lambda h_cand: self._lookup_ple_raw([[int(t) for t in h_cand[0]]], slot_ids=[slot]),
         lambda: df.run_ingest_taps_batch_dev(1, cur_tv, v_runner.v_taps_bf16_buf),
         gdn_prev_meta=gpmeta,
         ple_lookup_into_fn=lambda h_cand, out_ple: self._lookup_ple_into(
           h_cand, out_ple, slot_ids=[slot], col0_buf=(pend_buf if pend_ok else None), prev_arr=ple_b1_prev,
         ),
+        meta_preloaded=meta_preloaded_b1,
+        vpre_already_launched=can_chain_full,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_b1_prev,
+        copy_cand_back=can_chain_full,
+        acc_params_preloaded=can_chain_full,
       )
+      if can_chain_full:
+        assert v_runner._h_cand is not None
+        cand_arr = v_runner._h_cand
       self._gdn_pending.pop(slot, None)
       self._gdn_cache_bank = 1 - cur_bank
       n_acc = int(packed_np[0, 0])
@@ -6780,18 +7230,28 @@ class Qwen4TinygradModel:
           h_cand, out_ple, slot_ids=[slot], col0_buf=(pend_buf if pend_ok else None), prev_arr=ple_b1_prev,
         ),
         copy_outputs=False,
+        meta_preloaded=meta_preloaded_b1,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_b1_prev,
       )
       ple_s = v_timing["ple_overlap_s"]
       vpost_s = v_timing["verify_post_s"]
       top_k_out = int(v_runner.top_k_out)
     else:
       t_e0 = time.perf_counter()
-      ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[slot])
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
       cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+      if is_res_ple:
+        assert ple_b1_prev is not None
+        ple_t = self._gather_ple_resident_t(
+          cand_t,
+          Tensor(ple_b1_prev, dtype=dtypes.int64, device=self.device).realize(),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[slot])
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       meta_t = Tensor(np.array([[anchor, cur_tv, slot, prev_slot]], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
       gpmeta_t = Tensor(gpmeta, dtype=dtypes.int32, device=self.device).realize()
       v_taps_buf = Tensor.zeros((1, cur_tv, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
@@ -6994,6 +7454,7 @@ class Qwen4TinygradModel:
     chances_np: np.ndarray | None = None
     cids_np: np.ndarray | None = None
     cprobs_np: np.ndarray | None = None
+    is_res_ple = self.ple_resident_gpu
     gdn_prep: list[tuple[np.ndarray, int]] = []
     meta_preloaded = False
     pend_arr = getattr(self, "_pend_i32_scratch", None)
@@ -7017,15 +7478,52 @@ class Qwen4TinygradModel:
         gdn_prep.append((gp_m, cb_i))
         if v_runner is not None:
           v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
+          if is_res_ple and ple_prev_arr is not None:
+            v_runner.prepare_ple_prev(ple_prev_arr)
           meta_preloaded = True
-      if self.ple_storage is not None:
+      if (not is_res_ple) and self.ple_storage is not None:
         self.ple_storage.cancel_spec_prefetch()
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
+    can_chain_full = bool(
+      is_native_draft
+      and can_dev_acc
+      and is_res_ple
+      and n_pad == 0
+      and v_runner is not None
+      and bool(getattr(v_runner, "allow_chain_vpre", True))
+      and v_runner.gexec_verify_pre is not None
+      and v_runner.gexec_verify_post is not None
+      and v_runner._d_cand is not None
+      and all(int(a) >= 0 for a in padded_anchors)
+    )
+    prepacked_acc_params: np.ndarray | None = None
+    if can_chain_full:
+      assert v_runner is not None and ple_prev_arr is not None
+      gp_m, cb_i = self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
+      gdn_prep.append((gp_m, cb_i))
+      v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
+      v_runner.prepare_ple_prev(ple_prev_arr)
+      meta_preloaded = True
+      has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
+      prepacked_acc_params = self._pack_dflash2_accept_params(
+        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+        padded_acc_seeds, has_q_flags,
+        padded_alt_temps=padded_alt_temps,
+        padded_in_thinking=padded_in_thk,
+        padded_think_close_ids=padded_tc,
+        padded_think_open_ids=padded_to,
+      )
+      v_runner.prepare_accept_params(prepacked_acc_params)
+
     draft_kw: dict[str, Any] = (
-      {"max_tv": cur_tv, "on_gpu_launched": _on_draft_launched, "copy_outputs": False}
+      {"max_tv": cur_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
       if is_native_draft else {}
     )
+    if can_chain_full:
+      assert v_runner is not None and v_runner._d_cand is not None and v_runner.gexec_verify_pre is not None
+      draft_kw["chain_vpre_dst"] = (v_runner._d_cand, v_runner._hc_nb, v_runner.gexec_verify_pre)
+      draft_kw["sync_on_chain"] = False
     if any_sampled:
       if is_native_draft:
         draft_kw["top_ps"] = padded_top_ps
@@ -7038,17 +7536,25 @@ class Qwen4TinygradModel:
           or not (1 <= int(p_r.get("top_k", 0)) <= top_k_lim)
           for p_r in slot_params
         )
-      walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
-        padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True, **draft_kw,
-      )
+      if can_chain_full:
+        walks = df.draft_blocks(
+          padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=False, **draft_kw,
+        )
+      else:
+        walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
+          padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=True, **draft_kw,
+        )
     else:
       walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, **draft_kw)
-    if cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
-      cand_arr = walks
+    if can_chain_full:
+      cand_arr = np.empty((0, cur_tv), dtype=np.int32)
     else:
-      cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
-    if n_pad > 0:
-      cand_arr[n_act:, :] = 0
+      if cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
+        cand_arr = walks
+      else:
+        cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
+      if n_pad > 0:
+        cand_arr[n_act:, :] = 0
     ts1 = time.perf_counter()
 
     lg_eager: np.ndarray | None = None
@@ -7058,7 +7564,8 @@ class Qwen4TinygradModel:
       use_col0 = pend_buf if pend_ok else None
       spec_cb = None
       if (
-        self.ple_storage is not None
+        (not is_res_ple)
+        and self.ple_storage is not None
         and self.ple_meta is not None
         and ple_prev_arr is not None
         and b_eff >= 2
@@ -7079,17 +7586,22 @@ class Qwen4TinygradModel:
 
         spec_cb = _on_vpost_launched_dev
 
-      has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
-      acc_params = self._pack_dflash2_accept_params(
-        padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
-        padded_acc_seeds, has_q_flags,
-        padded_alt_temps=padded_alt_temps,
-        padded_in_thinking=padded_in_thk,
-        padded_think_close_ids=padded_tc,
-        padded_think_open_ids=padded_to,
-      )
+      if prepacked_acc_params is not None:
+        acc_params = prepacked_acc_params
+      else:
+        has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
+        acc_params = self._pack_dflash2_accept_params(
+          padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
+          padded_acc_seeds, has_q_flags,
+          padded_alt_temps=padded_alt_temps,
+          padded_in_thinking=padded_in_thk,
+          padded_think_close_ids=padded_tc,
+          padded_think_open_ids=padded_to,
+        )
       packed_np, _v_taps_buf, v_timing = v_runner.step_device_accept(
-        vpre_jit, vpost_jit, acc_graph, padded_sids, cand_arr, padded_anchors, padded_prev_slots, acc_params,
+        vpre_jit, vpost_jit, acc_graph, padded_sids,
+        (None if can_chain_full else cand_arr),
+        padded_anchors, padded_prev_slots, acc_params,
         lambda h_cand: self._lookup_ple_raw(h_cand.tolist(), slot_ids=padded_sids),
         lambda: df.run_ingest_taps_batch_dev(b_eff, cur_tv, v_runner.v_taps_bf16_buf),
         gdn_prev_meta=gpmeta,
@@ -7098,7 +7610,15 @@ class Qwen4TinygradModel:
         ),
         meta_preloaded=meta_preloaded,
         on_vpost_launched=spec_cb,
+        vpre_already_launched=can_chain_full,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_prev_arr,
+        copy_cand_back=can_chain_full,
+        acc_params_preloaded=can_chain_full,
       )
+      if can_chain_full:
+        assert v_runner._h_cand is not None
+        cand_arr = v_runner._h_cand
       if spec_cb is not None and self.ple_storage is not None:
         self.ple_storage.cancel_spec_prefetch()
       for sid in slot_ids:
@@ -7156,7 +7676,8 @@ class Qwen4TinygradModel:
       use_col0 = pend_buf if pend_ok else None
       spec_cb = None
       if (
-        self.ple_storage is not None
+        (not is_res_ple)
+        and self.ple_storage is not None
         and self.ple_meta is not None
         and ple_prev_arr is not None
         and b_eff >= 2
@@ -7187,6 +7708,8 @@ class Qwen4TinygradModel:
         copy_outputs=False,
         meta_preloaded=meta_preloaded,
         on_vpost_launched=spec_cb,
+        resident_ple=is_res_ple,
+        ple_prev_arr=ple_prev_arr,
       )
       if spec_cb is not None and self.ple_storage is not None:
         self.ple_storage.cancel_spec_prefetch()
@@ -7195,12 +7718,19 @@ class Qwen4TinygradModel:
       top_k_out = int(v_runner.top_k_out)
     else:
       t_e0 = time.perf_counter()
-      ple_raw = self._lookup_ple_raw(cand_arr.tolist(), slot_ids=padded_sids)
-      ple_t = (
-        Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-        if ple_raw is not None else Tensor.zeros((b_eff * cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-      )
       cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+      if is_res_ple:
+        assert ple_prev_arr is not None
+        ple_t = self._gather_ple_resident_t(
+          cand_t,
+          Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device).realize(),
+        )
+      else:
+        ple_raw = self._lookup_ple_raw(cand_arr.tolist(), slot_ids=padded_sids)
+        ple_t = (
+          Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+          if ple_raw is not None else Tensor.zeros((b_eff * cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+        )
       meta_np = np.zeros((b_eff, 4), dtype=np.int32)
       for r in range(b_eff):
         if padded_anchors[r] < 0:
@@ -7435,12 +7965,14 @@ class Qwen4TinygradModel:
         is_warm_step = bool(self.use_cuda_graph and (not d_cap or not v_cap or not df._ingest_blk_graph.is_captured))
 
         ts0 = time.perf_counter()
-        prefetch_fn = (lambda: self._lookup_ple_raw([[int(pending_tok)]], slot_ids=[0])) if self.ple_storage is not None else None
+        is_res_ple = self.ple_resident_gpu
+        prefetch_fn = (lambda: self._lookup_ple_raw([[int(pending_tok)]], slot_ids=[0])) if (self.ple_storage is not None and not is_res_ple) else None
         draft_kw: dict[str, Any] = {"max_tv": cur_tv, "on_gpu_launched": prefetch_fn} if is_native_draft else {}
         walks = df.draft_blocks([0], [pending_tok], [anchor], [0.0], [0], **draft_kw)
         cand_arr = np.ascontiguousarray(walks[:, :cur_tv], dtype=np.int32)
         ts1 = time.perf_counter()
 
+        ple_prev_arr = self._get_ple_prev_arr([0]) if is_res_ple else None
         gpmeta, cur_bank = self._prepare_gdn_verify_meta([0], [0], [anchor])
         if self.use_cuda_graph:
           v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
@@ -7448,17 +7980,26 @@ class Qwen4TinygradModel:
             vpre_jit, vpost_jit, [0], cand_arr, [anchor], [prev_slot],
             lambda h_cand: self._lookup_ple_raw([[int(t) for t in h_cand[0]]], slot_ids=[0]),
             gdn_prev_meta=gpmeta,
+            resident_ple=is_res_ple,
+            ple_prev_arr=ple_prev_arr,
           )
           ple_s = v_timing["ple_overlap_s"]
           vpost_s = v_timing["verify_post_s"]
         else:
           t_e0 = time.perf_counter()
-          ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[0])
-          ple_t = (
-            Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-            if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
-          )
           cand_t = Tensor(cand_arr, dtype=dtypes.int32, device=self.device).realize()
+          if is_res_ple:
+            assert ple_prev_arr is not None
+            ple_t = self._gather_ple_resident_t(
+              cand_t,
+              Tensor(ple_prev_arr, dtype=dtypes.int64, device=self.device).realize(),
+            )
+          else:
+            ple_raw = self._lookup_ple_raw([[int(t) for t in cand_arr[0]]], slot_ids=[0])
+            ple_t = (
+              Tensor(ple_raw.reshape(-1, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+              if ple_raw is not None else Tensor.zeros((cur_tv, self.ple_row_bytes), dtype=dtypes.uint8, device=self.device)
+            )
           meta_t = Tensor(np.array([[anchor, cur_tv, 0, prev_slot]], dtype=np.int32), dtype=dtypes.int32, device=self.device).realize()
           gpmeta_t = Tensor(gpmeta, dtype=dtypes.int32, device=self.device).realize()
           v_taps_buf = Tensor.zeros((1, cur_tv, df.num_taps, self.cfg.hidden_size), dtype=dtypes.bfloat16, device=self.device).realize()
@@ -7653,6 +8194,7 @@ def load_qwen4_packed(
   kv_format: str = "fp16",
   use_device_accept: bool = True,
   enable_vision: bool = True,
+  ple_resident: bool = False,
 ) -> Qwen4TinygradModel:
   """Stream-load packed Qwen4-35B-A3B safetensors + O_DIRECT PLE with page-cache eviction."""
   t0 = time.perf_counter()
@@ -7667,11 +8209,13 @@ def load_qwen4_packed(
   ple_meta = json.loads((ple_root / "ple_packed.json").read_text(encoding="utf-8"))
   ple_storage = PLEStorage.from_packed_dir(
     ple_root, max_cache_bytes=int(ple_cache_mb) * 1024 * 1024, use_o_direct=True,
+    resident_gpu=bool(ple_resident), device=device,
   )
   if verbose:
     mi = read_meminfo_gib()
     print(
       f"[load] PLE ready: fmt={ple_storage.fmt} ({ple_storage.row_bytes}B/row), "
+      f"resident_gpu={ple_storage.resident_gpu_active}, "
       f"o_direct={ple_storage.o_direct_active}, io_uring={ple_storage.io_uring_active}, "
       f"rows={ple_meta['total_rows']:,}, MemAvail={mi.get('MemAvailable', 0):.1f} GiB",
       flush=True,

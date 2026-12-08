@@ -23,6 +23,7 @@ DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
 KV_FORMAT="${KV_FORMAT:-fp16}"
 DEVICE_ACCEPT="${DEVICE_ACCEPT:-1}"
 PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
+PLE_RESIDENT="${PLE_RESIDENT:-0}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
@@ -91,6 +92,9 @@ build_cmd() {
   fi
   if [[ -n "$PREFIX_SSD_DIR" ]]; then
     SERVER_CMD+=(--prefix-ssd-dir "$PREFIX_SSD_DIR" --prefix-ssd-gb "$PREFIX_SSD_GB")
+  fi
+  if [[ "$PLE_RESIDENT" == "1" ]]; then
+    SERVER_CMD+=(--ple-resident)
   fi
   if [[ -n "$DFLASH2" ]]; then
     if [[ ! -d "$DFLASH2" ]]; then

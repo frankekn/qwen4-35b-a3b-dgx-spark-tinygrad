@@ -2952,6 +2952,69 @@ extern "C" __global__ void __launch_bounds__({row_dim}) {name}(
 """
 
 
+_PLE_RESIDENT_GATHER_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    unsigned char* __restrict__ out_ple,
+    const long long* __restrict__ table_ptr_buf,
+    const int* __restrict__ tokens,
+    const long long* __restrict__ init_prev,
+    const long long* __restrict__ ple_meta{tree_param}{pb_param}) {{
+  constexpr int B = {B};
+  constexpr int T = {T};
+  constexpr int H = {H};
+  constexpr int N_PREV = {N_PREV};
+  constexpr int HPO = H / N_PREV;
+  constexpr int RB = {RB};
+  constexpr int RB4 = RB / 4;
+  constexpr long long TOTAL_ROWS = {TOTAL_ROWS}LL;
+  constexpr int TOTAL_OUT_ROWS = B * T * H;
+
+  int warp_id = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int row_idx = blockIdx.x * 4 + warp_id;
+  if (row_idx >= TOTAL_OUT_ROWS) return;
+  int h = row_idx % H;
+  int bt = row_idx / H;
+  int b = bt / T;
+  int t = bt - b * T;
+  {pb_guard}
+
+  long long rid = 0;
+  if (lane == 0) {{
+    long long eos = ple_meta[0];
+    const long long* mult = ple_meta + 1;
+    const long long* sizes = ple_meta + 1 + (N_PREV + 1);
+    const long long* offsets = sizes + H;
+    const int* btoks = tokens + (size_t)b * (size_t)T;
+    const long long* hist_prev = init_prev + (size_t)b * (size_t)N_PREV;
+    long long tok = (long long)btoks[t];
+    unsigned long long umixed = (unsigned long long)tok * (unsigned long long)mult[0];
+    int order = h / HPO;
+    bool hit_eos = false;
+    {prev_walk_code}
+    long long s = (long long)umixed;
+    long long sz = sizes[h];
+    long long rem = s % sz;
+    if (rem < 0) rem += sz;
+    rid = offsets[h] + rem;
+    if (rid < 0 || rid >= TOTAL_ROWS) rid = 0;
+  }}
+  unsigned int rid_lo = __shfl_sync(0xffffffffu, static_cast<unsigned int>(static_cast<unsigned long long>(rid)), 0);
+  unsigned int rid_hi = __shfl_sync(0xffffffffu, static_cast<unsigned int>(static_cast<unsigned long long>(rid) >> 32), 0);
+  unsigned long long rid_u = (static_cast<unsigned long long>(rid_hi) << 32) | static_cast<unsigned long long>(rid_lo);
+  unsigned long long tbl_addr = static_cast<unsigned long long>(table_ptr_buf[0]);
+  unsigned long long base_u8 = tbl_addr + rid_u * static_cast<unsigned long long>(RB);
+  unsigned int* dst_u32 = reinterpret_cast<unsigned int*>(out_ple + (unsigned long long)row_idx * (unsigned long long)RB);
+  for (int w = lane; w < RB4; w += 32) {{
+    const unsigned int* src_ptr = reinterpret_cast<const unsigned int*>(base_u8 + (unsigned long long)w * 4ULL);
+    unsigned int val;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\\n" : "=r"(val) : "l"(src_ptr));
+    dst_u32[w] = val;
+  }}
+}}
+"""
+
+
 _PLE_GATE_AND_NORM_TMPL = """
 extern "C" __global__ void __launch_bounds__(256) {name}(
     float* __restrict__ gated_out,
@@ -4137,6 +4200,172 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
     for (int i = 0; i < S_LEN; ++i) {{
       int st_t = n_tok - S_LEN + i;
       st4[(unsigned long long)i * C4] = (st_t >= 0) ? x4[(unsigned long long)st_t * X_STRIDE4] : hist[S_LEN + st_t];
+    }}
+  }}
+  for (int t = t0; t < t1; ++t) {{
+    float4 cur = x4[(unsigned long long)t * X_STRIDE4];
+    float4 acc;
+    acc.x = fmaf(wk2.x, hist[2 * D].x, fmaf(wk1.x, hist[D].x, fmaf(wk0.x, hist[0].x, wk3.x * cur.x)));
+    acc.y = fmaf(wk2.y, hist[2 * D].y, fmaf(wk1.y, hist[D].y, fmaf(wk0.y, hist[0].y, wk3.y * cur.y)));
+    acc.z = fmaf(wk2.z, hist[2 * D].z, fmaf(wk1.z, hist[D].z, fmaf(wk0.z, hist[0].z, wk3.z * cur.z)));
+    acc.w = fmaf(wk2.w, hist[2 * D].w, fmaf(wk1.w, hist[D].w, fmaf(wk0.w, hist[0].w, wk3.w * cur.w)));
+    float4 y;
+    y.x = acc.x / (1.0f + expf(-acc.x));
+    y.y = acc.y / (1.0f + expf(-acc.y));
+    y.z = acc.z / (1.0f + expf(-acc.z));
+    y.w = acc.w / (1.0f + expf(-acc.w));
+    o4[(unsigned long long)t * C4] = y;
+    #pragma unroll
+    for (int i = 0; i < S_LEN - 1; ++i) hist[i] = hist[i + 1];
+    hist[S_LEN - 1] = cur;
+  }}
+}}
+"""
+
+
+_CAUSAL_CONV1D_SILU_RING_INPLACE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ ring_state,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int* __restrict__ pos_buf) {{
+  constexpr int B = {B};
+  constexpr int T = {T};
+  constexpr int C = {C};
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+
+  int c = blockIdx.x * 256 + threadIdx.x;
+  int b = blockIdx.y;
+  if (c >= C || b >= B) return;
+
+  {pos_setup}
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  unsigned long long ring_slot_base = (unsigned long long)b_st * R;
+  for (int t = 0; t < n_tok; ++t) {{
+    int cur_pos = sp + t;
+    float cur = x[((unsigned long long)b * T + t) * X_STRIDE + c];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      int src_pos = cur_pos - (K - 1 - j) * D;
+      float hv = (src_pos >= 0) ? ring_state[(ring_slot_base + (src_pos & R_MASK)) * C + c] : 0.0f;
+      acc = fmaf(w[j], hv, acc);
+    }}
+    out[((unsigned long long)b * T + t) * C + c] = acc / (1.0f + expf(-acc));
+    ring_state[(ring_slot_base + (cur_pos & R_MASK)) * C + c] = cur;
+  }}
+}}
+"""
+
+
+_CAUSAL_CONV1D_SILU_RING_PAR_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out,
+    float* __restrict__ ring_state,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int* __restrict__ pos_buf) {{
+  constexpr int B = {B};
+  constexpr int T = {T};
+  constexpr int C = {C};
+  constexpr int C4 = C / 4;
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int X_STRIDE4 = X_STRIDE / 4;
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int S_LEN = (K - 1) * D;
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+  constexpr int BT = 64;
+
+  int c4 = blockIdx.x * 128 + threadIdx.x;
+  int tb = blockIdx.y;
+  int b = blockIdx.z;
+  if (c4 >= C4 || b >= B) return;
+
+  int sp = pos_buf[0];
+  int n_tok = pos_buf[1];
+  if (n_tok > T) n_tok = T;
+  if (sp < 0 || n_tok <= 0) return;
+  int t0 = tb * BT;
+  if (t0 >= n_tok) return;
+  int t1 = t0 + BT;
+  if (t1 > n_tok) t1 = n_tok;
+
+  int b_st = {b_st_expr};
+  float4* ring4 = reinterpret_cast<float4*>(ring_state) + (unsigned long long)b_st * R * C4 + c4;
+
+  const float4* w4 = reinterpret_cast<const float4*>(weight);
+  int c_base = c4 * 4;
+  float4 w_c0 = w4[c_base + 0];
+  float4 w_c1 = w4[c_base + 1];
+  float4 w_c2 = w4[c_base + 2];
+  float4 w_c3 = w4[c_base + 3];
+  float4 wk0 = make_float4(w_c0.x, w_c1.x, w_c2.x, w_c3.x);
+  float4 wk1 = make_float4(w_c0.y, w_c1.y, w_c2.y, w_c3.y);
+  float4 wk2 = make_float4(w_c0.z, w_c1.z, w_c2.z, w_c3.z);
+  float4 wk3 = make_float4(w_c0.w, w_c1.w, w_c2.w, w_c3.w);
+
+  const float4* x4 = reinterpret_cast<const float4*>(x) + (unsigned long long)b * T * X_STRIDE4 + c4;
+  float4* o4 = reinterpret_cast<float4*>(out) + (unsigned long long)b * T * C4 + c4;
+
+  if constexpr (S_LEN == 3) {{
+    float4 h0 = (t0 >= 3) ? x4[(unsigned long long)(t0 - 3) * X_STRIDE4]
+      : ((sp + t0 - 3 >= 0) ? ring4[(unsigned long long)((sp + t0 - 3) & R_MASK) * C4] : make_float4(0.f, 0.f, 0.f, 0.f));
+    float4 h1 = (t0 >= 2) ? x4[(unsigned long long)(t0 - 2) * X_STRIDE4]
+      : ((sp + t0 - 2 >= 0) ? ring4[(unsigned long long)((sp + t0 - 2) & R_MASK) * C4] : make_float4(0.f, 0.f, 0.f, 0.f));
+    float4 h2 = (t0 >= 1) ? x4[(unsigned long long)(t0 - 1) * X_STRIDE4]
+      : ((sp + t0 - 1 >= 0) ? ring4[(unsigned long long)((sp + t0 - 1) & R_MASK) * C4] : make_float4(0.f, 0.f, 0.f, 0.f));
+    if (tb == 0) {{
+      #pragma unroll
+      for (int i = 0; i < 3; ++i) {{
+        int st = n_tok - 3 + i;
+        if (st >= 0) ring4[(unsigned long long)((sp + st) & R_MASK) * C4] = x4[(unsigned long long)st * X_STRIDE4];
+      }}
+    }}
+    for (int t = t0; t < t1; ++t) {{
+      float4 cur = x4[(unsigned long long)t * X_STRIDE4];
+      float4 acc;
+      acc.x = fmaf(wk2.x, h2.x, fmaf(wk1.x, h1.x, fmaf(wk0.x, h0.x, wk3.x * cur.x)));
+      acc.y = fmaf(wk2.y, h2.y, fmaf(wk1.y, h1.y, fmaf(wk0.y, h0.y, wk3.y * cur.y)));
+      acc.z = fmaf(wk2.z, h2.z, fmaf(wk1.z, h1.z, fmaf(wk0.z, h0.z, wk3.z * cur.z)));
+      acc.w = fmaf(wk2.w, h2.w, fmaf(wk1.w, h1.w, fmaf(wk0.w, h0.w, wk3.w * cur.w)));
+      float4 y;
+      y.x = acc.x / (1.0f + expf(-acc.x));
+      y.y = acc.y / (1.0f + expf(-acc.y));
+      y.z = acc.z / (1.0f + expf(-acc.z));
+      y.w = acc.w / (1.0f + expf(-acc.w));
+      o4[(unsigned long long)t * C4] = y;
+      h0 = h1; h1 = h2; h2 = cur;
+    }}
+    return;
+  }}
+
+  float4 hist[S_LEN];
+  #pragma unroll
+  for (int i = 0; i < S_LEN; ++i) {{
+    int src_t = t0 - S_LEN + i;
+    if (src_t >= 0) {{
+      hist[i] = x4[(unsigned long long)src_t * X_STRIDE4];
+    }} else {{
+      int src_p = sp + src_t;
+      hist[i] = (src_p >= 0) ? ring4[(unsigned long long)(src_p & R_MASK) * C4] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }}
+  }}
+  if (tb == 0) {{
+    #pragma unroll
+    for (int i = 0; i < S_LEN; ++i) {{
+      int st = n_tok - S_LEN + i;
+      if (st >= 0) ring4[(unsigned long long)((sp + st) & R_MASK) * C4] = x4[(unsigned long long)st * X_STRIDE4];
     }}
   }}
   for (int t = t0; t < t1; ++t) {{
@@ -9511,6 +9740,60 @@ def build_gdn_chunkwise_srcs(T: int, H_K: int, H_V: int, ba_stride: int, b_off: 
   return n1, s1, n2, s2
 
 
+def _is_conv1d_ring_par_eligible(T: int, C: int, K: int, D: int, R: int, x_stride: int,
+                                   per_slot_pos: bool, batch_meta: bool) -> bool:
+  return (not per_slot_pos) and (not batch_meta) and T >= 128 and C % 4 == 0 and x_stride % 4 == 0 and K == 4 and (K - 1) * D < 64 and R > (K - 1) * D
+
+
+def build_causal_conv1d_silu_ring_inplace_src(B: int, T: int, C: int, K: int, D: int, R: int, x_stride: int,
+                                              use_slot_id: bool = False, per_slot_pos: bool = False,
+                                              batch_meta: bool = False) -> tuple[str, str]:
+  assert sum((bool(use_slot_id), bool(per_slot_pos), bool(batch_meta))) <= 1
+  assert R > 0 and (R & (R - 1)) == 0 and R > (K - 1) * D
+  tag = "_bm" if batch_meta else ("_psp" if per_slot_pos else ("_sl" if use_slot_id else ""))
+  if _is_conv1d_ring_par_eligible(T, C, K, D, R, x_stride, per_slot_pos, batch_meta):
+    name = f"q4_conv1d_ring_par_{B}_{T}_{C}_{K}_{D}_r{R}_{x_stride}{tag}"
+    b_st_expr = "pos_buf[2]" if use_slot_id else "b"
+    src = _CAUSAL_CONV1D_SILU_RING_PAR_TMPL.format(
+      name=name, B=B, T=T, C=C, K=K, D=D, R=R, x_stride=x_stride, b_st_expr=b_st_expr,
+    )
+    return name, src
+  name = f"q4_conv1d_ring_ip_{B}_{T}_{C}_{K}_{D}_r{R}_{x_stride}{tag}"
+  if batch_meta:
+    pos_setup = (
+      "int sp = pos_buf[b * 4 + 0];\n"
+      "  if (sp < 0) {\n"
+      "    out[(unsigned long long)b * C + c] = 0.0f;\n"
+      "    return;\n"
+      "  }\n"
+      "  int n_tok = 1;\n"
+      "  int b_st = pos_buf[b * 4 + 2];"
+    )
+  elif per_slot_pos:
+    pos_setup = (
+      "int sp = pos_buf[b];\n"
+      "  if (sp < 0) {\n"
+      "    out[(unsigned long long)b * C + c] = 0.0f;\n"
+      "    return;\n"
+      "  }\n"
+      "  int n_tok = 1;\n"
+      "  int b_st = b;"
+    )
+  else:
+    b_st_expr = "pos_buf[2]" if use_slot_id else "b"
+    pos_setup = (
+      "int sp = pos_buf[0];\n"
+      "  int n_tok = pos_buf[1];\n"
+      "  if (n_tok > T) n_tok = T;\n"
+      "  if (sp < 0 || n_tok <= 0) return;\n"
+      f"  int b_st = {b_st_expr};"
+    )
+  src = _CAUSAL_CONV1D_SILU_RING_INPLACE_TMPL.format(
+    name=name, B=B, T=T, C=C, K=K, D=D, R=R, x_stride=x_stride, pos_setup=pos_setup,
+  )
+  return name, src
+
+
 def build_causal_conv1d_silu_src(B: int, T: int, C: int, K: int, D: int, reset: bool) -> tuple[str, str]:
   name = f"q38_conv1d_silu_{B}_{T}_{C}_{K}_{D}_{int(reset)}"
   src = _CAUSAL_CONV1D_SILU_TMPL.format(name=name, B=B, T=T, C=C, K=K, D=D, reset=int(reset))
@@ -11330,6 +11613,114 @@ def cuda_mxfp8_ple_decode(raw_rows_u8: Tensor, pos_buf: Tensor | None = None,
   return out.custom_kernel(r_c, *extra, fxn=fxn)[0]
 
 
+def build_ple_resident_gather_src(
+    B: int, T: int, H: int, n_prev: int, row_bytes: int, total_rows: int,
+    tree_mode: bool = False, has_pb: bool = False,
+) -> tuple[str, str]:
+  assert row_bytes > 0 and row_bytes % 4 == 0
+  assert 1 <= n_prev <= 16 and H >= n_prev and H % n_prev == 0
+  name = f"q4_ple_res_gather_b{B}_t{T}_h{H}_p{n_prev}_rb{row_bytes}_tr{int(tree_mode)}_pb{int(has_pb)}"
+  tree_param = ",\n    const int* __restrict__ tree_meta" if tree_mode else ""
+  pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
+  pb_guard = "int n_tok = pos_buf[1];\n  if (n_tok > T) n_tok = T;\n  if (t >= n_tok) return;" if has_pb else ""
+  if tree_mode:
+    prev_walk_code = (
+      "const int* bpars = tree_meta + (size_t)b * (size_t)T * 4;\n"
+      "    int p = bpars[t * 4 + 0];\n"
+      "    int hp_i = 0;\n"
+      "    #pragma unroll\n"
+      "    for (int k = 0; k < N_PREV; ++k) {\n"
+      "      long long v;\n"
+      "      if (p >= 0 && p < T) {\n"
+      "        v = (long long)btoks[p];\n"
+      "        p = bpars[p * 4 + 0];\n"
+      "      } else {\n"
+      "        v = hist_prev[hp_i++];\n"
+      "      }\n"
+      "      if (v == eos) hit_eos = true;\n"
+      "      long long p_tok = hit_eos ? eos : v;\n"
+      "      if (k <= order) {\n"
+      "        umixed ^= (unsigned long long)p_tok * (unsigned long long)mult[k + 1];\n"
+      "      }\n"
+      "    }"
+    )
+  else:
+    prev_walk_code = (
+      "int hp_i = 0;\n"
+      "    #pragma unroll\n"
+      "    for (int k = 0; k < N_PREV; ++k) {\n"
+      "      long long v = (t - (k + 1) >= 0) ? (long long)btoks[t - (k + 1)] : hist_prev[hp_i++];\n"
+      "      if (v == eos) hit_eos = true;\n"
+      "      long long p_tok = hit_eos ? eos : v;\n"
+      "      if (k <= order) {\n"
+      "        umixed ^= (unsigned long long)p_tok * (unsigned long long)mult[k + 1];\n"
+      "      }\n"
+      "    }"
+    )
+  src = _PLE_RESIDENT_GATHER_TMPL.format(
+    name=name, B=B, T=T, H=H, N_PREV=n_prev, RB=row_bytes, TOTAL_ROWS=total_rows,
+    tree_param=tree_param, pb_param=pb_param, pb_guard=pb_guard, prev_walk_code=prev_walk_code,
+  )
+  return name, src
+
+
+def cuda_ple_resident_gather(
+    table_ptr_buf: Tensor,
+    tokens_i32: Tensor,
+    init_prev_i64: Tensor,
+    ple_meta_i64: Tensor,
+    *,
+    H: int,
+    n_prev: int,
+    row_bytes: int,
+    total_rows: int,
+    tree_meta_i32: Tensor | None = None,
+    pos_buf: Tensor | None = None,
+    out_ple_raw: Tensor | None = None,
+) -> Tensor:
+  """Compute PLE N-gram hashes on GPU and gather raw rows from a resident GPU table (0-ULP vs NVMe C)."""
+  dev = tokens_i32.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T = int(tokens_i32.shape[0]), int(tokens_i32.shape[1])
+  assert int(init_prev_i64.shape[0]) == B and int(init_prev_i64.shape[1]) == n_prev
+  assert int(ple_meta_i64.numel()) >= 1 + (n_prev + 1) + 2 * H
+  is_tree = tree_meta_i32 is not None
+  has_pb = pos_buf is not None
+  if is_tree and tree_meta_i32 is not None:
+    assert tuple(int(d) for d in tree_meta_i32.shape[:3]) == (B, T, 4)
+
+  name, src = build_ple_resident_gather_src(
+    B, T, H, n_prev, row_bytes, total_rows, tree_mode=is_tree, has_pb=has_pb,
+  )
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  ptr_c = _as_contig(table_ptr_buf, dtypes.int64)
+  tok_c = _as_contig(tokens_i32, dtypes.int32)
+  prev_c = _as_contig(init_prev_i64, dtypes.int64)
+  meta_c = _as_contig(ple_meta_i64, dtypes.int64)
+  extra: list[Tensor] = []
+  if is_tree and tree_meta_i32 is not None:
+    extra.append(_as_contig(tree_meta_i32, dtypes.int32))
+  if has_pb and pos_buf is not None:
+    extra.append(_as_contig(pos_buf, dtypes.int32))
+
+  total_out_rows = B * T * H
+  out = (
+    out_ple_raw if out_ple_raw is not None
+    else Tensor.empty((total_out_rows, row_bytes), dtype=dtypes.uint8, device=dev)
+  )
+  g0 = ceildiv(total_out_rows, 4)
+  est = Estimates(ops=total_out_rows * (n_prev + 8), mem=total_out_rows * row_bytes * 2)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(ptr_c, tok_c, prev_c, meta_c, *extra, fxn=fxn)[0]
+
+
 def cuda_bf16_ple_decode(raw_rows_u8: Tensor, pos_buf: Tensor | None = None,
                          rows_per_tok: int = 16, row_dim: int = 128) -> Tensor:
   """GPU decode [N_ROWS, row_dim * 2] uint8 BF16 PLE rows to [N_ROWS, row_dim] float32."""
@@ -11672,6 +12063,62 @@ def cuda_causal_conv1d_silu_inplace(x: Tensor, weight: Tensor, state: Tensor, po
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
   return out.custom_kernel(state, x_c, w_c, pos_buf, fxn=fxn)[0]
+
+
+def cuda_causal_conv1d_silu_ring_inplace(x: Tensor, weight: Tensor, ring_state: Tensor, pos_buf: Tensor,
+                                         dilation: int = 1, x_stride: int | None = None,
+                                         use_slot_id: bool = False, per_slot_pos: bool = False,
+                                         batch_meta: bool = False) -> Tensor:
+  """In-place ring-buffer causal depthwise conv1d + SiLU (O(1) decode writes, zero state-shift copy)."""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T = int(x.shape[0]), int(x.shape[1])
+  C, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  R = int(ring_state.shape[1])
+  xs = int(x.shape[2]) if x_stride is None else int(x_stride)
+  assert R > 0 and (R & (R - 1)) == 0 and R > s_len
+  assert xs >= C and int(ring_state.shape[0]) >= B and int(ring_state.shape[2]) == C
+  if batch_meta:
+    assert T == 1 and int(pos_buf.numel()) >= B * 4
+  elif per_slot_pos:
+    assert T == 1 and int(pos_buf.numel()) >= B
+
+  name, src = build_causal_conv1d_silu_ring_inplace_src(
+    B, T, C, K, dilation, R, xs, use_slot_id=use_slot_id, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
+  )
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  out = Tensor.empty((B, T, C), dtype=dtypes.float32, device=dev)
+
+  if _is_conv1d_ring_par_eligible(T, C, K, dilation, R, xs, per_slot_pos, batch_meta):
+    g0 = ceildiv(C // 4, 128)
+    g1 = ceildiv(T, 64)
+    est = Estimates(ops=B * T * C * K * 2, mem=B * (T + s_len) * C * 8)
+
+    def fxn_par(*uops: UOp) -> UOp:
+      lidx = UOp.special(128, "lidx0")
+      gidx0 = UOp.special(g0, "gidx0")
+      gidx1 = UOp.special(g1, "gidx1")
+      gidx2 = UOp.special(B, "gidx2")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=name, estimates=est))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+    return out.custom_kernel(ring_state, x_c, w_c, pos_buf, fxn=fxn_par)[0]
+
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T * C * K * 2, mem=B * (T + s_len) * C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return out.custom_kernel(ring_state, x_c, w_c, pos_buf, fxn=fxn)[0]
 
 
 def _qsa_prep_cache_update_impl(
@@ -19022,6 +19469,116 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_CAUSAL_CONV1D_SILU_RING_VERIFY_BATCH_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ ring_state,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const int* __restrict__ meta_buf) {{
+  constexpr int T_V = {T_V};
+  constexpr int MAX_B = {MAX_B};
+  constexpr int C = {C};
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+
+  int c = blockIdx.x * 256 + threadIdx.x;
+  int r = blockIdx.y;
+  if (c >= C) return;
+
+  int sp = meta_buf[r * 4 + 0];
+  int nv = meta_buf[r * 4 + 1];
+  int slot = meta_buf[r * 4 + 2];
+  if (sp < 0 || nv <= 0 || slot >= MAX_B) {{
+    #pragma unroll
+    for (int t = 0; t < T_V; ++t) out[((unsigned long long)r * T_V + t) * C + c] = 0.0f;
+    return;
+  }}
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  float x_win[T_V];
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) x_win[t] = x[((unsigned long long)r * T_V + t) * X_STRIDE + c];
+
+  unsigned long long ring_slot_base = (unsigned long long)slot * R;
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    float cur = x_win[t];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      int m = (K - 1 - j) * D;
+      float hv;
+      if (t >= m) {{
+        hv = x_win[t - m];
+      }} else {{
+        int src_pos = sp + t - m;
+        hv = (src_pos >= 0) ? ring_state[(ring_slot_base + (src_pos & R_MASK)) * C + c] : 0.0f;
+      }}
+      acc = fmaf(w[j], hv, acc);
+    }}
+    out[((unsigned long long)r * T_V + t) * C + c] = acc / (1.0f + expf(-acc));
+  }}
+
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    ring_state[(ring_slot_base + ((sp + t) & R_MASK)) * C + c] = x_win[t];
+  }}
+}}
+"""
+
+
+def build_causal_conv1d_silu_ring_verify_batch_src(T_v: int, max_batch: int, C: int, K: int, D: int, R: int, x_stride: int) -> tuple[str, str]:
+  assert R > 0 and (R & (R - 1)) == 0 and R >= (K - 1) * D + T_v
+  name = f"q4_conv1d_ring_verb_{T_v}_b{max_batch}_{C}_{K}_{D}_r{R}_{x_stride}"
+  src = _CAUSAL_CONV1D_SILU_RING_VERIFY_BATCH_TMPL.format(
+    name=name, T_V=T_v, MAX_B=max_batch, C=C, K=K, D=D, R=R, x_stride=x_stride,
+  )
+  return name, src
+
+
+def cuda_causal_conv1d_silu_ring_verify_batch(
+    x: Tensor, weight: Tensor, ring_state: Tensor, meta_buf: Tensor,
+    max_batch: int, dilation: int = 1, x_stride: int | None = None,
+) -> tuple[Tensor, Tensor]:
+  """Multi-request zero-rollback ring conv1d+SiLU writing only T_v new inputs into ring_state."""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_v = int(x.shape[0]), int(x.shape[1])
+  C, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  R = int(ring_state.shape[1])
+  xs = int(x.shape[2]) if x_stride is None else int(x_stride)
+  assert R > 0 and (R & (R - 1)) == 0 and R >= s_len + T_v
+  assert xs >= C and int(ring_state.shape[0]) >= max_batch and int(ring_state.shape[2]) == C
+  assert int(meta_buf.numel()) >= B * 4
+
+  name, src = build_causal_conv1d_silu_ring_verify_batch_src(T_v, max_batch, C, K, dilation, R, xs)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  out = Tensor.empty((B, T_v, C), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T_v * C * K * 2, mem=B * (T_v * 2 + s_len) * C * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(ring_state, x_c, w_c, meta_buf, fxn=fxn)
+  return res[0], res[1]
+
+
 def build_causal_conv1d_silu_verify_batch_src(T_v: int, max_batch: int, C: int, K: int, D: int, x_stride: int,
                                               state_t_v: int | None = None) -> tuple[str, str]:
   stv = T_v if state_t_v is None else int(state_t_v)
@@ -22814,6 +23371,124 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_CAUSAL_CONV1D_SILU_RING_VERIFY_TREE_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ out,
+    float* __restrict__ tree_x_buf,
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ ring_state,
+    const int* __restrict__ meta_buf,
+    const int* __restrict__ tree_meta) {{
+  constexpr int T_V = {T_V};
+  constexpr int MAX_B = {MAX_B};
+  constexpr int C = {C};
+  constexpr int X_STRIDE = {x_stride};
+  constexpr int K = {K};
+  constexpr int D = {D};
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+
+  __shared__ float sh_x[T_V][256];
+
+  int tx = threadIdx.x;
+  int c = blockIdx.x * 256 + tx;
+  int r = blockIdx.y;
+  if (c >= C) return;
+
+  int sp = meta_buf[r * 4 + 0];
+  int nv = meta_buf[r * 4 + 1];
+  int slot = meta_buf[r * 4 + 2];
+  if (sp < 0 || nv <= 0 || slot >= MAX_B) {{
+    #pragma unroll
+    for (int t = 0; t < T_V; ++t) out[((unsigned long long)r * T_V + t) * C + c] = 0.0f;
+    return;
+  }}
+
+  float w[K];
+  #pragma unroll
+  for (int j = 0; j < K; ++j) w[j] = weight[(unsigned long long)c * K + j];
+
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    float cur = x[((unsigned long long)r * T_V + t) * X_STRIDE + c];
+    sh_x[t][tx] = cur;
+    tree_x_buf[((unsigned long long)r * T_V + t) * C + c] = cur;
+  }}
+
+  unsigned long long ring_slot_base = (unsigned long long)slot * R;
+  #pragma unroll
+  for (int t = 0; t < T_V; ++t) {{
+    int dep = tree_meta[(r * T_V + t) * 4 + 1];
+    int anc_pack = tree_meta[(r * T_V + t) * 4 + 3];
+    float cur = sh_x[t][tx];
+    float acc = w[K - 1] * cur;
+    #pragma unroll
+    for (int j = 0; j < K - 1; ++j) {{
+      int m = (K - 1 - j) * D;
+      float prev_v;
+      if (m <= dep) {{
+        prev_v = sh_x[(anc_pack >> (3 * (dep - m))) & 7][tx];
+      }} else {{
+        int src_pos = sp - (m - dep);
+        prev_v = (src_pos >= 0) ? ring_state[(ring_slot_base + (src_pos & R_MASK)) * C + c] : 0.0f;
+      }}
+      acc = fmaf(w[j], prev_v, acc);
+    }}
+    out[((unsigned long long)r * T_V + t) * C + c] = acc / (1.0f + expf(-acc));
+  }}
+}}
+"""
+
+
+def build_causal_conv1d_silu_ring_verify_tree_src(T_v: int, max_batch: int, C: int, K: int, D: int, R: int, x_stride: int) -> tuple[str, str]:
+  assert R > 0 and (R & (R - 1)) == 0 and R >= (K - 1) * D + T_v
+  name = f"q4_conv1d_ring_tree_{T_v}_b{max_batch}_{C}_{K}_{D}_r{R}_{x_stride}"
+  src = _CAUSAL_CONV1D_SILU_RING_VERIFY_TREE_TMPL.format(
+    name=name, T_V=T_v, MAX_B=max_batch, C=C, K=K, D=D, R=R, x_stride=x_stride,
+  )
+  return name, src
+
+
+def cuda_causal_conv1d_silu_ring_verify_tree(
+    x: Tensor, weight: Tensor, ring_state: Tensor, tree_x_buf: Tensor,
+    meta_buf: Tensor, tree_meta: Tensor,
+    max_batch: int, dilation: int = 1, x_stride: int | None = None,
+) -> tuple[Tensor, Tensor]:
+  """Tree-topology read-only ring conv1d+SiLU saving x nodes into tree_x_buf for post-accept commit."""
+  dev = x.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B, T_v = int(x.shape[0]), int(x.shape[1])
+  C, K = (int(d) for d in weight.shape)
+  s_len = (K - 1) * dilation
+  R = int(ring_state.shape[1])
+  xs = int(x.shape[2]) if x_stride is None else int(x_stride)
+  assert R > 0 and (R & (R - 1)) == 0 and R >= s_len + T_v
+  assert xs >= C and T_v in (4, 8)
+  assert int(ring_state.shape[0]) >= max_batch and int(ring_state.shape[2]) == C
+  assert int(tree_x_buf.shape[0]) >= B and int(tree_x_buf.shape[1]) >= T_v and int(tree_x_buf.shape[2]) == C
+  assert int(meta_buf.numel()) >= B * 4 and int(tree_meta.numel()) >= B * T_v * 4
+
+  name, src = build_causal_conv1d_silu_ring_verify_tree_src(T_v, max_batch, C, K, dilation, R, xs)
+  lib = _compile_cuda_fp4(dev, name, src)
+
+  x_c = _as_contig(x, dtypes.float32)
+  w_c = _as_contig(weight, dtypes.float32)
+  out = Tensor.empty((B, T_v, C), dtype=dtypes.float32, device=dev)
+  g0 = ceildiv(C, 256)
+  est = Estimates(ops=B * T_v * C * K * 2, mem=B * (T_v * 2 + s_len) * C * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out.custom_kernel(tree_x_buf, x_c, w_c, ring_state, meta_buf, tree_meta, fxn=fxn)
+  return res[0], res[1]
+
+
 def build_causal_conv1d_silu_verify_tree_src(T_v: int, max_batch: int, C: int, K: int, D: int, x_stride: int,
                                              state_t_v: int | None = None) -> tuple[str, str]:
   stv = T_v if state_t_v is None else int(state_t_v)
@@ -24810,6 +25485,105 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
+_CONV1D_RING_TREE_COMMIT_F4_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ ring_state,
+    const float* __restrict__ tree_x_buf,
+    const int* __restrict__ commit_meta) {{
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int C = {C};
+  constexpr int C4 = C / 4;
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+
+  int r = blockIdx.y;
+  int c4 = blockIdx.x * 256 + threadIdx.x;
+  if (c4 >= C4) return;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int slot = commit_meta[r * 4 + 2];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 0) return;
+
+  float4* dst4 = reinterpret_cast<float4*>(ring_state) + (unsigned long long)slot * R * C4 + c4;
+  const float4* src4 = reinterpret_cast<const float4*>(tree_x_buf) + (unsigned long long)r * T_PER_REQ * C4 + c4;
+  for (int k = 0; k < n_keep; ++k) {{
+    int src = (path_pack >= 0) ? ((path_pack >> (3 * k)) & 7) : k;
+    int rp = (sp + k) & R_MASK;
+    dst4[(unsigned long long)rp * C4] = src4[(unsigned long long)src * C4];
+  }}
+}}
+"""
+
+
+_CONV1D_RING_TREE_COMMIT_SCALAR_TMPL = """
+extern "C" __global__ void __launch_bounds__(256) {name}(
+    float* __restrict__ ring_state,
+    const float* __restrict__ tree_x_buf,
+    const int* __restrict__ commit_meta) {{
+  constexpr int T_PER_REQ = {T_PER_REQ};
+  constexpr int C = {C};
+  constexpr int R = {R};
+  constexpr int R_MASK = R - 1;
+
+  int r = blockIdx.y;
+  int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= C) return;
+  int sp = commit_meta[r * 4 + 0];
+  int n_keep = commit_meta[r * 4 + 1];
+  int slot = commit_meta[r * 4 + 2];
+  int path_pack = commit_meta[r * 4 + 3];
+  if (sp < 0 || n_keep <= 0) return;
+
+  float* dst = ring_state + (unsigned long long)slot * R * C + c;
+  const float* src_base = tree_x_buf + (unsigned long long)r * T_PER_REQ * C + c;
+  for (int k = 0; k < n_keep; ++k) {{
+    int src = (path_pack >= 0) ? ((path_pack >> (3 * k)) & 7) : k;
+    int rp = (sp + k) & R_MASK;
+    dst[(unsigned long long)rp * C] = src_base[(unsigned long long)src * C];
+  }}
+}}
+"""
+
+
+def build_conv1d_ring_tree_commit_src(T_per_req: int, C: int, R: int) -> tuple[str, str]:
+  assert R > 0 and (R & (R - 1)) == 0
+  if C % 4 == 0:
+    name = f"q4_conv1d_ring_tr_cm_f4_{T_per_req}_{C}_r{R}"
+    src = _CONV1D_RING_TREE_COMMIT_F4_TMPL.format(name=name, T_PER_REQ=T_per_req, C=C, R=R)
+  else:
+    name = f"q4_conv1d_ring_tr_cm_{T_per_req}_{C}_r{R}"
+    src = _CONV1D_RING_TREE_COMMIT_SCALAR_TMPL.format(name=name, T_PER_REQ=T_per_req, C=C, R=R)
+  return name, src
+
+
+def cuda_conv1d_ring_tree_commit(
+    ring_state: Tensor, tree_x_buf: Tensor, commit_meta: Tensor,
+    t_per_req: int | None = None,
+) -> Tensor:
+  """Copy winning tree path's saved conv1d input vectors from tree_x_buf into ring_state."""
+  dev = ring_state.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  B = int(commit_meta.shape[0])
+  R, C = int(ring_state.shape[1]), int(ring_state.shape[2])
+  T_per_req = int(tree_x_buf.shape[1]) if t_per_req is None else int(t_per_req)
+  assert R > 0 and (R & (R - 1)) == 0
+  assert 1 <= T_per_req <= int(tree_x_buf.shape[1]) and int(tree_x_buf.shape[2]) == C
+  name, src = build_conv1d_ring_tree_commit_src(T_per_req, C, R)
+  lib = _compile_cuda(dev, name, src)
+  g0 = ceildiv(C // 4, 256) if C % 4 == 0 else ceildiv(C, 256)
+  est = Estimates(ops=B * T_per_req * C, mem=B * T_per_req * C * 8)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(B, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  return ring_state.custom_kernel(tree_x_buf, commit_meta, fxn=fxn)[0]
+
+
 def build_qsa_tree_commit_kv_src(H_KV: int, HD: int, MAX_CTX: int, kv_format: str = "fp16") -> tuple[str, str, int]:
   assert kv_format in ("fp16", "nvfp4")
   if kv_format == "nvfp4":
@@ -25241,6 +26015,25 @@ def get_kernel_sources() -> dict[str, str]:
     "nvfp4_moe_t16_down_bf16in": build_nvfp4_moe_down_bf16in_src(2048, 512, tile_m=16)[1],
     "nvfp4_moe_t32_down_o128_bf16in": build_nvfp4_moe_down_bf16in_src(2048, 512, tile_m=32)[1],
     "router_topk_xbf16_256_2048": build_router_topk_src(256, 257, 8, True, True, D=2048)[1],
+    # Resident GPU PLE gather kernels (linear, tree, prefill)
+    "ple_res_gather_1x1": build_ple_resident_gather_src(1, 1, 16, 2, 132, 160003584, tree_mode=False, has_pb=False)[1],
+    "ple_res_gather_4x1": build_ple_resident_gather_src(4, 1, 16, 2, 132, 160003584, tree_mode=False, has_pb=False)[1],
+    "ple_res_gather_1x1024_pb": build_ple_resident_gather_src(1, 1024, 16, 2, 132, 160003584, tree_mode=False, has_pb=True)[1],
+    "ple_res_gather_1x4": build_ple_resident_gather_src(1, 4, 16, 2, 132, 160003584, tree_mode=False, has_pb=False)[1],
+    "ple_res_gather_4x8": build_ple_resident_gather_src(4, 8, 16, 2, 132, 160003584, tree_mode=False, has_pb=False)[1],
+    "ple_res_gather_1x8_tree": build_ple_resident_gather_src(1, 8, 16, 2, 132, 160003584, tree_mode=True, has_pb=False)[1],
+    "ple_res_gather_4x8_tree": build_ple_resident_gather_src(4, 8, 16, 2, 132, 160003584, tree_mode=True, has_pb=False)[1],
+    # Ring-buffer conv1d kernels (GDN D=1 R=16 & PLE D=3 R=32)
+    "conv1d_ring_ip_d1_r16": build_causal_conv1d_silu_ring_inplace_src(1, 1, 8192, 4, 1, 16, 12352, use_slot_id=True)[1],
+    "conv1d_ring_ip_d3_r32": build_causal_conv1d_silu_ring_inplace_src(1, 1, 8192, 4, 3, 32, 8192, use_slot_id=True)[1],
+    "conv1d_ring_par_d1_r16_1024": build_causal_conv1d_silu_ring_inplace_src(1, 1024, 8192, 4, 1, 16, 12352, use_slot_id=True)[1],
+    "conv1d_ring_par_d3_r32_1024": build_causal_conv1d_silu_ring_inplace_src(1, 1024, 8192, 4, 3, 32, 8192, use_slot_id=True)[1],
+    "conv1d_ring_verb_d1_r16_t8_b4": build_causal_conv1d_silu_ring_verify_batch_src(8, 4, 8192, 4, 1, 16, 12352)[1],
+    "conv1d_ring_verb_d3_r32_t8_b4": build_causal_conv1d_silu_ring_verify_batch_src(8, 4, 8192, 4, 3, 32, 8192)[1],
+    "conv1d_ring_tree_d1_r16_t8_b4": build_causal_conv1d_silu_ring_verify_tree_src(8, 4, 8192, 4, 1, 16, 12352)[1],
+    "conv1d_ring_tree_d3_r32_t8_b4": build_causal_conv1d_silu_ring_verify_tree_src(8, 4, 8192, 4, 3, 32, 8192)[1],
+    "conv1d_ring_tr_cm_d1_r16": build_conv1d_ring_tree_commit_src(8, 8192, 16)[1],
+    "conv1d_ring_tr_cm_d3_r32": build_conv1d_ring_tree_commit_src(8, 8192, 32)[1],
   }
   out.update(get_bf16x_kernel_sources())
   return out

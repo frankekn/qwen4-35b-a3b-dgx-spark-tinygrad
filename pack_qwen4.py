@@ -16,17 +16,19 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import itertools
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import time
 
 import numpy as np
-from tinygrad import Device, Tensor
+from tinygrad import Device, Tensor, dtypes
 
 from checkpoint import QWEN4_35B_A3B, Checkpoint, Shard, fetch_json, read_file_bytes, read_range
 from ple_nvme import ALIGN_BYTES, PLE_ROW_BYTES_BY_FMT, PLE_ROW_DIM
@@ -54,6 +56,7 @@ META_FILES = (
   "tokenizer_config.json",
   "encoding_qwen4.py",
 )
+REQUIRED_GGUF_TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
 VISION_META_FILES = (
   "config.json",
   "preprocessor_config.json",
@@ -333,21 +336,730 @@ def _pack_routed_down(
   out_tensors[tname + ".weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2d)
 
 
+def _pack_dense_mxfp8_arr(
+  w_f32: np.ndarray,
+  stem: str,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+  cos_out: list[float],
+) -> None:
+  w_f32_c = np.ascontiguousarray(w_f32, dtype=np.float32)
+  w8_t, s8_t = quantize_mxfp8_cuda(Tensor(w_f32_c, device="CUDA").realize())
+  Tensor.realize(w8_t, s8_t)
+  w8_np, s8_np = w8_t.numpy(), s8_t.numpy()
+  cos_out.append(_cos_sim(w_f32_c, dequant_mxfp8(w8_np, s8_np)))
+  out_tensors[stem + ".weight"] = np_array_to_st_dtype_and_bytes(w8_np)
+  out_tensors[stem + ".weight_scale"] = np_array_to_st_dtype_and_bytes(s8_np)
+
+
 def _pack_dense_mxfp8(
   reader: SafetensorsReader,
   tname: str,
   out_tensors: dict[str, tuple[str, list[int], bytes]],
   cos_out: list[float],
 ) -> None:
-  shape = tuple(int(x) for x in reader.meta(tname)["shape"])
   w_f32 = reader.read_f32(tname)
-  w8_t, s8_t = quantize_mxfp8_cuda(Tensor(w_f32, device="CUDA").realize())
-  Tensor.realize(w8_t, s8_t)
-  w8_np, s8_np = w8_t.numpy(), s8_t.numpy()
-  cos_out.append(_cos_sim(w_f32, dequant_mxfp8(w8_np, s8_np)))
   stem = tname[:-len(".weight")]
-  out_tensors[stem + ".weight"] = np_array_to_st_dtype_and_bytes(w8_np)
-  out_tensors[stem + ".weight_scale"] = np_array_to_st_dtype_and_bytes(s8_np)
+  _pack_dense_mxfp8_arr(w_f32, stem, out_tensors, cos_out)
+
+
+def _untile_gdn_v_heads(
+  arr: np.ndarray,
+  *,
+  axis: int,
+  h_k: int,
+  h_v: int,
+  head_dim: int = 1,
+) -> np.ndarray:
+  """Convert llama.cpp/GGUF tiled (group, h_k) GDN V-head ordering into grouped (h_k, group) layout."""
+  assert h_k > 0 and h_v % h_k == 0, f"Invalid GDN head counts h_k={h_k}, h_v={h_v}"
+  group = h_v // h_k
+  if group <= 1:
+    return arr
+  ax = axis % arr.ndim
+  assert arr.shape[ax] == h_v * head_dim, f"Expected axis {ax} size {h_v * head_dim}, got {arr.shape[ax]}"
+  new_shape = (*arr.shape[:ax], group, h_k, head_dim, *arr.shape[ax + 1 :])
+  return np.ascontiguousarray(arr.reshape(new_shape).swapaxes(ax, ax + 1).reshape(arr.shape))
+
+
+def _gguf_quant_geom(ggml_type: int) -> tuple[int, int]:
+  from tinygrad.llm.gguf import _GGML_NATIVE, _GGML_QUANT
+  if ggml_type in _GGML_NATIVE:
+    return 1, int(_GGML_NATIVE[ggml_type].itemsize)
+  if ggml_type in _GGML_QUANT:
+    blk, bsz = _GGML_QUANT[ggml_type]
+    return int(blk), int(bsz)
+  raise ValueError(f"Unsupported GGML type: {ggml_type}")
+
+
+def _read_gguf_slice_f32(
+  entry: tuple[Tensor, tuple[int, ...], int],
+  row_start: int,
+  row_count: int,
+) -> np.ndarray:
+  from tinygrad.llm.gguf import ggml_data_to_tensor
+  data_u8, shape, ggml_type = entry
+  inner = math.prod(shape[1:]) if len(shape) > 1 else 1
+  block, bsz = _gguf_quant_geom(ggml_type)
+  if inner % block == 0:
+    row_bytes = (inner // block) * bsz
+    sub_u8 = data_u8[row_start * row_bytes : (row_start + row_count) * row_bytes].contiguous()
+    dec = ggml_data_to_tensor(sub_u8.to("CUDA"), row_count * inner, ggml_type).float()
+    return np.ascontiguousarray(dec.reshape((row_count, *shape[1:])).numpy(), dtype=np.float32)
+  # Superblock spans multiple dim-0 rows (e.g. Q4_K block=256 over width=128): align slice to full blocks
+  rows_per_step = math.lcm(block, inner) // inner
+  a_row = (row_start // rows_per_step) * rows_per_step
+  b_end = min(int(shape[0]), ((row_start + row_count + rows_per_step - 1) // rows_per_step) * rows_per_step)
+  a_cnt = b_end - a_row
+  start_byte = ((a_row * inner) // block) * bsz
+  end_byte = ((b_end * inner) // block) * bsz
+  sub_u8 = data_u8[start_byte:end_byte].contiguous()
+  dec = ggml_data_to_tensor(sub_u8.to("CUDA"), a_cnt * inner, ggml_type).float().reshape((a_cnt, *shape[1:]))
+  rel0 = row_start - a_row
+  return np.ascontiguousarray(dec[rel0 : rel0 + row_count].numpy(), dtype=np.float32)
+
+
+def _read_gguf_full_f32(entry: tuple[Tensor, tuple[int, ...], int]) -> np.ndarray:
+  from tinygrad.llm.gguf import ggml_data_to_tensor
+  data_u8, shape, ggml_type = entry
+  total = math.prod(shape)
+  dec = ggml_data_to_tensor(data_u8.contiguous().to("CUDA"), total, ggml_type).float()
+  return np.ascontiguousarray(dec.reshape(shape).numpy(), dtype=np.float32)
+
+
+def _gguf_build_config(kv: dict, entries: dict[str, tuple[Tensor, tuple[int, ...], int]]) -> dict:
+  arch = str(kv["general.architecture"])
+  num_layers = int(kv[f"{arch}.block_count"]) - int(kv.get(f"{arch}.nextn_predict_layers", 0))
+  rec_key = next((k for k in (f"{arch}.attention.recurrent_layers", f"{arch}.recurrent_layers") if k in kv), None)
+  if rec_key is not None:
+    rec_val = list(kv[rec_key])
+    if len(rec_val) >= num_layers and all(isinstance(x, bool) for x in rec_val):
+      layer_types = ["linear_attention" if x else "full_attention" for x in rec_val[:num_layers]]
+    else:
+      rec_set = {int(x) for x in rec_val if 0 <= int(x) < num_layers}
+      layer_types = ["linear_attention" if i in rec_set else "full_attention" for i in range(num_layers)]
+  else:
+    fai = int(kv.get(f"{arch}.full_attention_interval", 4))
+    layer_types = ["linear_attention" if ((i + 1) % fai != 0) else "full_attention" for i in range(num_layers)]
+
+  hidden_size = int(kv[f"{arch}.embedding_length"])
+  n_heads = int(kv[f"{arch}.attention.head_count"])
+  head_dim = int(kv.get(f"{arch}.attention.key_length", hidden_size // n_heads))
+  rope_dim = int(kv.get(f"{arch}.rope.dimension_count", head_dim))
+  partial_rotary = float(rope_dim) / float(head_dim)
+  rope_theta = float(kv.get(f"{arch}.rope.freq_base", 10_000_000.0))
+  rope_params: dict[str, object] = {"partial_rotary_factor": partial_rotary, "rope_theta": rope_theta}
+  dim_sections = kv.get(f"{arch}.rope.dimension_sections")
+  if isinstance(dim_sections, (list, tuple)) and len(dim_sections) >= 3:
+    rope_params["mrope_section"] = [int(x) for x in dim_sections[:3]]
+
+  compress_ratios = kv.get(f"{arch}.attention.compress_ratios")
+  block_size = int(kv.get(f"{arch}.attention.indexer.block_size", 0))
+  cr = int(max(compress_ratios)) if compress_ratios else (block_size or int(kv.get(f"{arch}.attention.indexer.kpool", 4)))
+  idx_top_k = int(kv[f"{arch}.attention.indexer.top_k"])
+  indexer_budget = idx_top_k * (block_size if block_size > 0 else 1)
+
+  ssm_h_v = int(kv[f"{arch}.ssm.time_step_rank"])
+  ssm_inner = int(kv[f"{arch}.ssm.inner_size"])
+
+  ple_layers_0 = [int(x) for x in kv.get(f"{arch}.ple.layers", ())]
+  ple_mults = [int(x) for x in kv.get(f"{arch}.ple.layer_multipliers", ())]
+  ple_head_vs = [int(x) for x in kv.get(f"{arch}.ple.head_vocab_sizes", ())]
+  ple_entry = entries.get("per_layer_token_embd.weight")
+  ple_row_dim = int(ple_entry[1][1]) if ple_entry is not None else PLE_ROW_DIM
+  ple_embed_dim = (len(ple_head_vs) * ple_row_dim) if ple_head_vs else hidden_size
+
+  if "token_embd.weight" in entries:
+    vocab_size = int(entries["token_embd.weight"][1][0])
+  else:
+    vocab_size = len(kv["tokenizer.ggml.tokens"])
+  eos_id = int(kv.get("tokenizer.ggml.eos_token_id", kv.get(f"{arch}.ple.eos_token_id", 0)))
+
+  return {
+    "model_type": "qwen4_moe",
+    "text_config": {
+      "hidden_size": hidden_size,
+      "num_hidden_layers": num_layers,
+      "layer_types": layer_types,
+      "hc_count": int(kv[f"{arch}.hyper_connection.count"]),
+      "hc_lowrank": int(kv[f"{arch}.hyper_connection.low_rank"]),
+      "rms_norm_eps": float(kv.get(f"{arch}.attention.layer_norm_epsilon") or kv[f"{arch}.attention.layer_norm_rms_epsilon"]),
+      "num_attention_heads": n_heads,
+      "num_key_value_heads": int(kv[f"{arch}.attention.head_count_kv"]),
+      "head_dim": head_dim,
+      "partial_rotary_factor": partial_rotary,
+      "rope_theta": rope_theta,
+      "rope_parameters": rope_params,
+      "indexer_budget": indexer_budget,
+      "indexer_compress_ratio": cr,
+      "indexer_head_dim": int(kv[f"{arch}.attention.indexer.key_length"]),
+      "indexer_kv_heads": 1,
+      "indexer_n_heads": int(kv[f"{arch}.attention.indexer.head_count"]),
+      "linear_conv_kernel_dim": int(kv[f"{arch}.ssm.conv_kernel"]),
+      "linear_key_head_dim": int(kv[f"{arch}.ssm.state_size"]),
+      "linear_num_key_heads": int(kv[f"{arch}.ssm.group_count"]),
+      "linear_num_value_heads": ssm_h_v,
+      "linear_value_head_dim": ssm_inner // ssm_h_v,
+      "num_experts": int(kv.get(f"{arch}.expert_count", 0)),
+      "num_experts_per_tok": int(kv.get(f"{arch}.expert_used_count", 0)),
+      "moe_intermediate_size": int(kv.get(f"{arch}.expert_feed_forward_length", kv.get(f"{arch}.feed_forward_length", 0))),
+      "shared_expert_intermediate_size": int(kv.get(f"{arch}.expert_shared_feed_forward_length", 0)),
+      "norm_topk_prob": bool(kv.get(f"{arch}.expert_weights_norm", True)),
+      "ple_layer_ids": [x + 1 for x in ple_layers_0],
+      "ple_conv_kernel_size": int(kv.get(f"{arch}.ple.conv_kernel", 4)),
+      "ple_embed_dim": ple_embed_dim,
+      "ngram_size": max(1, len(ple_mults)),
+      "vocab_size": vocab_size,
+      "eos_token_id": eos_id,
+    },
+  }
+
+
+def _pack_gguf_nvfp4_experts_pair(
+  entries: dict[str, tuple[Tensor, tuple[int, ...], int]],
+  stem_g: str,
+  stem_h: str,
+  num_experts: int,
+  moe_inter: int,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+  cos_out: list[float],
+) -> None:
+  fused_key = f"{stem_g}.ffn_gate_up_exps.weight"
+  down_key = f"{stem_g}.ffn_down_exps.weight"
+  if fused_key in entries:
+    fe = entries[fused_key]
+    _, two_inter, d_dim = (int(x) for x in fe[1])
+    assert two_inter == 2 * moe_inter and d_dim % 16 == 0
+    wg = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
+    sg = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
+    s2g = np.empty((num_experts,), dtype=np.float32)
+    wu = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
+    su = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
+    s2u = np.empty((num_experts,), dtype=np.float32)
+    for e in range(num_experts):
+      gu_f32 = _read_gguf_slice_f32(fe, e, 1)[0]
+      g_f32 = np.ascontiguousarray(gu_f32[:moe_inter])
+      u_f32 = np.ascontiguousarray(gu_f32[moe_inter:])
+      wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(g_f32, device="CUDA").realize())
+      wu_t, su_t, s2u_t = quantize_nvfp4_cuda(Tensor(u_f32, device="CUDA").realize())
+      Tensor.realize(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t)
+      wg[e], sg[e], s2g[e] = wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0])
+      wu[e], su[e], s2u[e] = wu_t.numpy(), su_t.numpy(), float(s2u_t.numpy()[0])
+      if e == 0:
+        cos_out.append(_cos_sim(g_f32, dequant_nvfp4(wg[0], sg[0], float(s2g[0]))))
+        cos_out.append(_cos_sim(u_f32, dequant_nvfp4(wu[0], su[0], float(s2u[0]))))
+  else:
+    ge = entries[f"{stem_g}.ffn_gate_exps.weight"]
+    ue = entries[f"{stem_g}.ffn_up_exps.weight"]
+    _, g_inter, d_dim = (int(x) for x in ge[1])
+    assert g_inter == moe_inter and d_dim % 16 == 0
+    wg = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
+    sg = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
+    s2g = np.empty((num_experts,), dtype=np.float32)
+    wu = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
+    su = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
+    s2u = np.empty((num_experts,), dtype=np.float32)
+    for e in range(num_experts):
+      g_f32 = _read_gguf_slice_f32(ge, e, 1)[0]
+      u_f32 = _read_gguf_slice_f32(ue, e, 1)[0]
+      wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(g_f32, device="CUDA").realize())
+      wu_t, su_t, s2u_t = quantize_nvfp4_cuda(Tensor(u_f32, device="CUDA").realize())
+      Tensor.realize(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t)
+      wg[e], sg[e], s2g[e] = wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0])
+      wu[e], su[e], s2u[e] = wu_t.numpy(), su_t.numpy(), float(s2u_t.numpy()[0])
+      if e == 0:
+        cos_out.append(_cos_sim(g_f32, dequant_nvfp4(wg[0], sg[0], float(s2g[0]))))
+        cos_out.append(_cos_sim(u_f32, dequant_nvfp4(wu[0], su[0], float(s2u[0]))))
+
+  de = entries[down_key]
+  _, out_d, in_inter = (int(x) for x in de[1])
+  assert in_inter % 16 == 0
+  wd = np.empty((num_experts, out_d, in_inter // 2), dtype=np.uint8)
+  sd = np.empty((num_experts, out_d, in_inter // 16), dtype=np.uint8)
+  s2d = np.empty((num_experts,), dtype=np.float32)
+  for e in range(num_experts):
+    d_f32 = _read_gguf_slice_f32(de, e, 1)[0]
+    wd_t, sd_t, s2d_t = quantize_nvfp4_cuda(Tensor(d_f32, device="CUDA").realize())
+    Tensor.realize(wd_t, sd_t, s2d_t)
+    wd[e], sd[e], s2d[e] = wd_t.numpy(), sd_t.numpy(), float(s2d_t.numpy()[0])
+    if e == 0:
+      cos_out.append(_cos_sim(d_f32, dequant_nvfp4(wd[0], sd[0], float(s2d[0]))))
+
+  for proj, w_a, s_a, s2_a in (
+    ("gate_proj", wg, sg, s2g),
+    ("up_proj", wu, su, s2u),
+    ("down_proj", wd, sd, s2d),
+  ):
+    out_tensors[f"{stem_h}.{proj}.weight"] = np_array_to_st_dtype_and_bytes(w_a)
+    out_tensors[f"{stem_h}.{proj}.weight_scale"] = np_array_to_st_dtype_and_bytes(s_a)
+    out_tensors[f"{stem_h}.{proj}.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2_a)
+
+
+def _pack_gguf_ple_table(
+  ple_entry: tuple[Tensor, tuple[int, ...], int],
+  ple_fd: int,
+  ple_fmt: str,
+  row_dim: int,
+  cos_out: list[float],
+) -> tuple[int, int, float | None]:
+  total_rows, got_dim = (int(x) for x in ple_entry[1])
+  assert got_dim == row_dim, f"Unexpected GGUF PLE row_dim={got_dim}, expected {row_dim}"
+  row_bytes = PLE_ROW_BYTES_BY_FMT[ple_fmt]
+  chunk_rows = 65536
+  scale2_val: float | None = None
+  scale2_t: Tensor | None = None
+  if ple_fmt == "nvfp4":
+    amax = 0.0
+    for off in range(0, total_rows, chunk_rows):
+      cnt = min(chunk_rows, total_rows - off)
+      c_f32 = _read_gguf_slice_f32(ple_entry, off, cnt)
+      if c_f32.size:
+        amax = max(amax, float(np.max(np.abs(c_f32))))
+    scale2_val = (amax / (6.0 * 448.0)) if amax > 0.0 else 1.0
+    scale2_t = Tensor([scale2_val], dtype=dtypes.float32, device="CUDA").realize()
+
+  for off in range(0, total_rows, chunk_rows):
+    cnt = min(chunk_rows, total_rows - off)
+    f32 = _read_gguf_slice_f32(ple_entry, off, cnt)
+    if ple_fmt == "bf16":
+      out_bytes = f32_to_bf16_u16(f32).tobytes()
+    elif ple_fmt == "mxfp8":
+      w8_t, s8_t = quantize_mxfp8_cuda(Tensor(f32, device="CUDA").realize())
+      Tensor.realize(w8_t, s8_t)
+      w8_np, s8_np = w8_t.numpy(), s8_t.numpy()
+      if off == 0:
+        dq = dequant_mxfp8(w8_np[:min(cnt, 2048)], s8_np[:min(cnt, 2048)])
+        cos_out.append(_cos_sim(f32[:min(cnt, 2048)], dq))
+      packed = np.empty((cnt, row_bytes), dtype=np.uint8)
+      packed[:, :row_dim] = w8_np
+      packed[:, row_dim:] = s8_np
+      out_bytes = packed.tobytes()
+      del w8_t, s8_t, w8_np, s8_np, packed
+    elif ple_fmt == "nvfp4":
+      assert scale2_t is not None and scale2_val is not None
+      w4_t, s4_t, _ = quantize_nvfp4_cuda(Tensor(f32, device="CUDA").realize(), scale2_override=scale2_t)
+      Tensor.realize(w4_t, s4_t)
+      w4_np, s4_np = w4_t.numpy(), s4_t.numpy()
+      if off == 0:
+        n_samp = min(cnt, 2048)
+        cos_out.append(_cos_sim(f32[:n_samp], dequant_nvfp4(w4_np[:n_samp], s4_np[:n_samp], scale2_val)))
+      packed = np.empty((cnt, row_bytes), dtype=np.uint8)
+      packed[:, : row_dim // 2] = w4_np
+      packed[:, row_dim // 2 :] = s4_np
+      out_bytes = packed.tobytes()
+      del w4_t, s4_t, w4_np, s4_np, packed
+    else:
+      raise ValueError(f"Unsupported PLE fmt: {ple_fmt}")
+    _pwrite_all(ple_fd, out_bytes, off * row_bytes)
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+      if hasattr(os, "fdatasync"):
+        os.fdatasync(ple_fd)
+      try:
+        os.posix_fadvise(ple_fd, off * row_bytes, len(out_bytes), os.POSIX_FADV_DONTNEED)
+      except OSError:
+        pass
+  return total_rows, row_bytes, scale2_val
+
+
+def _gguf_pick(entries: dict[str, tuple[Tensor, tuple[int, ...], int]], *keys: str) -> str:
+  for k in keys:
+    if k in entries:
+      return k
+  raise KeyError(f"Missing GGUF tensor among {keys}")
+
+
+def _pack_gguf_hc_pair(
+  entries: dict[str, tuple[Tensor, tuple[int, ...], int]],
+  stem_g: str,
+  stem_h: str,
+  hc_count: int,
+  hc_lowrank: int,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+) -> None:
+  for g_hc, h_hc in (("hc_attn", "attn_hyper_connection"), ("hc_ffn", "mlp_hyper_connection")):
+    nk = _gguf_pick(entries, f"{stem_g}.{g_hc}_norm.weight", f"{stem_g}.{g_hc}.norm.weight")
+    out_tensors[f"{stem_h}.{h_hc}.hc_norm.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[nk]) - 1.0)
+    uk = _gguf_pick(entries, f"{stem_g}.{g_hc}_up.weight", f"{stem_g}.{g_hc}.up.weight")
+    out_tensors[f"{stem_h}.{h_hc}.input_mix_weight_up.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[uk]), "BF16")
+    fused_di = next((k for k in (f"{stem_g}.{g_hc}_down_inject.weight", f"{stem_g}.{g_hc}.down_inject.weight") if k in entries), None)
+    if fused_di is not None:
+      di_f32 = _read_gguf_full_f32(entries[fused_di])
+      down_f32 = np.ascontiguousarray(di_f32[:hc_lowrank])
+      inj_f32 = np.ascontiguousarray(di_f32[hc_lowrank : hc_lowrank + hc_count])
+    else:
+      dk = _gguf_pick(entries, f"{stem_g}.{g_hc}_down.weight", f"{stem_g}.{g_hc}.down.weight")
+      ik = _gguf_pick(entries, f"{stem_g}.{g_hc}_inject.weight", f"{stem_g}.{g_hc}.inject.weight")
+      down_f32 = _read_gguf_full_f32(entries[dk])
+      inj_f32 = _read_gguf_full_f32(entries[ik])
+    out_tensors[f"{stem_h}.{h_hc}.input_mix_weight_down.weight"] = np_array_to_st_dtype_and_bytes(down_f32, "BF16")
+    out_tensors[f"{stem_h}.{h_hc}.block_inject_weight.weight"] = np_array_to_st_dtype_and_bytes(inj_f32, "BF16")
+
+
+def _pack_gguf_qsa_block(
+  entries: dict[str, tuple[Tensor, tuple[int, ...], int]],
+  stem_g: str,
+  stem_h: str,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+  cos_dense: list[float],
+) -> None:
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.attn_q.weight"]), f"{stem_h}.self_attn.q_proj", out_tensors, cos_dense)
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.attn_k.weight"]), f"{stem_h}.self_attn.k_proj", out_tensors, cos_dense)
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.attn_v.weight"]), f"{stem_h}.self_attn.v_proj", out_tensors, cos_dense)
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.attn_output.weight"]), f"{stem_h}.self_attn.o_proj", out_tensors, cos_dense)
+  iq_k = _gguf_pick(entries, f"{stem_g}.indexer.q_proj.weight", f"{stem_g}.indexer.attn_q_b.weight")
+  ik_k = _gguf_pick(entries, f"{stem_g}.indexer.k_proj.weight", f"{stem_g}.indexer.attn_k.weight")
+  qk_idx = np.concatenate([_read_gguf_full_f32(entries[iq_k]), _read_gguf_full_f32(entries[ik_k])], axis=0)
+  _pack_dense_mxfp8_arr(qk_idx, f"{stem_h}.self_attn.indexer.index_qk_proj", out_tensors, cos_dense)
+  out_tensors[f"{stem_h}.self_attn.q_norm.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[f"{stem_g}.attn_q_norm.weight"]) - 1.0)
+  out_tensors[f"{stem_h}.self_attn.k_norm.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[f"{stem_g}.attn_k_norm.weight"]) - 1.0)
+  out_tensors[f"{stem_h}.self_attn.indexer.q_layernorm.weight"] = np_array_to_st_dtype_and_bytes(
+    _read_gguf_full_f32(entries[f"{stem_g}.indexer.q_norm.weight"]) - 1.0,
+  )
+  out_tensors[f"{stem_h}.self_attn.indexer.k_layernorm.weight"] = np_array_to_st_dtype_and_bytes(
+    _read_gguf_full_f32(entries[f"{stem_g}.indexer.k_norm.weight"]) - 1.0,
+  )
+
+
+def _pack_gguf_moe_block(
+  entries: dict[str, tuple[Tensor, tuple[int, ...], int]],
+  stem_g: str,
+  stem_h: str,
+  hidden_size: int,
+  num_experts: int,
+  moe_inter: int,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+  cos_dense: list[float],
+  cos_nvfp4: list[float],
+) -> None:
+  rt_f32 = _read_gguf_full_f32(entries[f"{stem_g}.ffn_gate_inp.weight"])
+  out_tensors[f"{stem_h}.mlp.gate.weight"] = np_array_to_st_dtype_and_bytes(rt_f32, "BF16")
+  sh_gi_f32 = _read_gguf_full_f32(entries[f"{stem_g}.ffn_gate_inp_shexp.weight"]).reshape(1, hidden_size)
+  out_tensors[f"{stem_h}.mlp.shared_expert_gate.weight"] = np_array_to_st_dtype_and_bytes(sh_gi_f32, "BF16")
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_gate_shexp.weight"]), f"{stem_h}.mlp.shared_expert.gate_proj", out_tensors, cos_dense)
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_up_shexp.weight"]), f"{stem_h}.mlp.shared_expert.up_proj", out_tensors, cos_dense)
+  _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_down_shexp.weight"]), f"{stem_h}.mlp.shared_expert.down_proj", out_tensors, cos_dense)
+  _pack_gguf_nvfp4_experts_pair(entries, stem_g, f"{stem_h}.mlp.experts", num_experts, moe_inter, out_tensors, cos_nvfp4)
+
+
+def pack_from_gguf(
+  gguf_path: Path,
+  out_dir: Path,
+  *,
+  ple_fmt: str = "mxfp8",
+  tokenizer_dir: Path | None = None,
+  require_tokenizer: bool = True,
+) -> dict[str, object]:
+  """Stream-convert a local GGUF v2/v3 file into packed Blackwell sm_121a shards + PLE binary atomically."""
+  from tinygrad.llm.gguf import gguf_parse
+
+  gguf_path = Path(gguf_path)
+  out_dir = Path(out_dir)
+  tok_copy_src: Path | None = None
+  if tokenizer_dir is not None:
+    tok_src = Path(tokenizer_dir)
+    if not tok_src.is_dir():
+      raise FileNotFoundError(f"Tokenizer directory not found: {tok_src}")
+    missing = [fn for fn in REQUIRED_GGUF_TOKENIZER_FILES if not (tok_src / fn).is_file()]
+    if missing:
+      raise FileNotFoundError(f"Missing required tokenizer files in {tok_src}: {', '.join(missing)}")
+    tok_copy_src = tok_src
+  elif all((out_dir / fn).is_file() for fn in REQUIRED_GGUF_TOKENIZER_FILES):
+    tok_copy_src = out_dir
+  elif require_tokenizer:
+    raise ValueError(
+      "--tokenizer-dir with tiktoken.model and tokenizer_config.json is required for CLI/server loading "
+      "(pass --allow-missing-tokenizer to pack weights only)"
+    )
+
+  t_all = time.perf_counter()
+  _ = Device["CUDA"]
+  kv, entries = gguf_parse(gguf_path)
+  arch = str(kv["general.architecture"])
+  cfg_obj = _gguf_build_config(kv, entries)
+
+  tc = cfg_obj["text_config"]
+  hidden_size = int(tc["hidden_size"])
+  num_layers = int(tc["num_hidden_layers"])
+  nextn_layers = int(kv.get(f"{arch}.nextn_predict_layers", 0))
+  hc_count = int(tc["hc_count"])
+  hc_lowrank = int(tc["hc_lowrank"])
+  h_k = int(tc["linear_num_key_heads"])
+  d_k = int(tc["linear_key_head_dim"])
+  h_v = int(tc["linear_num_value_heads"])
+  d_v = int(tc["linear_value_head_dim"])
+  qk_dim = h_k * d_k * 2
+  conv_dim = qk_dim + h_v * d_v
+  num_experts = int(tc["num_experts"])
+  moe_inter = int(tc["moe_intermediate_size"])
+  ple_layer_set = set(int(x) for x in tc["ple_layer_ids"])
+
+  cos: dict[str, list[float]] = {"nvfp4_experts": [], "mxfp8_dense": [], "ple": []}
+  packed_shards: list[tuple[str, list[str], int]] = []
+
+  out_dir.parent.mkdir(parents=True, exist_ok=True)
+  stage_dir = out_dir.parent / f".{out_dir.name}.staging.{os.getpid()}.{time.time_ns()}"
+  stage_dir.mkdir(parents=True, exist_ok=False)
+  has_mtp = False
+  try:
+    (stage_dir / "config.json").write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+    if tok_copy_src is not None:
+      for fn in (*META_FILES[1:], "tokenizer.json"):
+        src_p = tok_copy_src / fn
+        if src_p.is_file():
+          shutil.copy2(src_p, stage_dir / fn)
+
+    # 1. Stream PLE table into flat aligned binary + ple_packed.json
+    row_dim = PLE_ROW_DIM
+    row_bytes = PLE_ROW_BYTES_BY_FMT[ple_fmt]
+    ple_bin_name = f"ple_packed_{ple_fmt}.bin"
+    ple_bin_path = stage_dir / ple_bin_name
+    ple_entry = entries.get("per_layer_token_embd.weight")
+    total_ple_rows = int(ple_entry[1][0]) if ple_entry is not None else 0
+    ple_aligned_bytes = ((max(total_ple_rows, 1) * row_bytes + ALIGN_BYTES - 1) // ALIGN_BYTES) * ALIGN_BYTES
+    scale2_val: float | None = None
+    if ple_entry is not None:
+      ple_fd = os.open(str(ple_bin_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o664)
+      try:
+        os.ftruncate(ple_fd, ple_aligned_bytes)
+        total_ple_rows, row_bytes, scale2_val = _pack_gguf_ple_table(ple_entry, ple_fd, ple_fmt, row_dim, cos["ple"])
+        os.fsync(ple_fd)
+      finally:
+        os.close(ple_fd)
+      drop_file_cache(ple_bin_path)
+
+    sizes = [int(x) for x in kv.get(f"{arch}.ple.head_vocab_sizes", ())]
+    offsets = ([0] + list(itertools.accumulate(sizes))[:-1]) if sizes else []
+    ple_meta_out: dict[str, object] = {
+      "format": f"qwen4_ple_{ple_fmt}_v1",
+      "fmt": ple_fmt,
+      "bin_file": ple_bin_name,
+      "row_dim": row_dim,
+      "row_bytes": row_bytes,
+      "total_rows": total_ple_rows,
+      "flat_offset": 0,
+      "eos": int(kv.get(f"{arch}.ple.eos_token_id", tc["eos_token_id"])),
+      "multipliers": [int(x) for x in kv.get(f"{arch}.ple.layer_multipliers", ())],
+      "offsets": offsets,
+      "sizes": sizes,
+    }
+    if scale2_val is not None:
+      ple_meta_out["scale2"] = float(scale2_val)
+    (stage_dir / "ple_packed.json").write_text(json.dumps(ple_meta_out, indent=2) + "\n", encoding="utf-8")
+
+    # 2. Pack each decoder layer into its own safetensors shard
+    for i in range(num_layers):
+      g = f"blk.{i}"
+      p = f"model.language_model.layers.{i}"
+      ltype = str(tc["layer_types"][i])
+      layer_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+
+      _pack_gguf_hc_pair(entries, g, p, hc_count, hc_lowrank, layer_tensors)
+
+      if ltype == "linear_attention":
+        fused_qkvg = f"{g}.attn_qkv_gate.weight"
+        if fused_qkvg in entries:
+          qkvg = _read_gguf_full_f32(entries[fused_qkvg])
+          qkv_arr = np.array(qkvg[:conv_dim], copy=True)
+          z_arr = qkvg[conv_dim:]
+        else:
+          qkv_arr = _read_gguf_full_f32(entries[f"{g}.attn_qkv.weight"]).copy()
+          z_arr = _read_gguf_full_f32(entries[f"{g}.attn_gate.weight"])
+        qkv_arr[qk_dim:] = _untile_gdn_v_heads(qkv_arr[qk_dim:], axis=0, h_k=h_k, h_v=h_v, head_dim=d_v)
+        z_arr = _untile_gdn_v_heads(z_arr, axis=0, h_k=h_k, h_v=h_v, head_dim=d_v)
+        _pack_dense_mxfp8_arr(qkv_arr, f"{p}.linear_attn.in_proj_qkv", layer_tensors, cos["mxfp8_dense"])
+        _pack_dense_mxfp8_arr(z_arr, f"{p}.linear_attn.in_proj_z", layer_tensors, cos["mxfp8_dense"])
+
+        fused_ba = f"{g}.ssm_beta_alpha.weight"
+        if fused_ba in entries:
+          ba = _read_gguf_full_f32(entries[fused_ba])
+          b_arr, a_arr = ba[:h_v], ba[h_v : 2 * h_v]
+        else:
+          b_arr = _read_gguf_full_f32(entries[f"{g}.ssm_beta.weight"])
+          a_arr = _read_gguf_full_f32(entries[f"{g}.ssm_alpha.weight"])
+        _pack_dense_mxfp8_arr(
+          _untile_gdn_v_heads(b_arr, axis=0, h_k=h_k, h_v=h_v),
+          f"{p}.linear_attn.in_proj_b", layer_tensors, cos["mxfp8_dense"],
+        )
+        _pack_dense_mxfp8_arr(
+          _untile_gdn_v_heads(a_arr, axis=0, h_k=h_k, h_v=h_v),
+          f"{p}.linear_attn.in_proj_a", layer_tensors, cos["mxfp8_dense"],
+        )
+
+        out_arr = _untile_gdn_v_heads(
+          _read_gguf_full_f32(entries[f"{g}.ssm_out.weight"]),
+          axis=1, h_k=h_k, h_v=h_v, head_dim=d_v,
+        )
+        _pack_dense_mxfp8_arr(out_arr, f"{p}.linear_attn.out_proj", layer_tensors, cos["mxfp8_dense"])
+        c_f32 = _read_gguf_full_f32(entries[f"{g}.ssm_conv1d.weight"]).copy()
+        c_f32[qk_dim:] = _untile_gdn_v_heads(c_f32[qk_dim:], axis=0, h_k=h_k, h_v=h_v, head_dim=d_v)
+        layer_tensors[f"{p}.linear_attn.conv1d.weight"] = np_array_to_st_dtype_and_bytes(c_f32, "BF16")
+        a_f32 = _untile_gdn_v_heads(_read_gguf_full_f32(entries[f"{g}.ssm_a"]), axis=0, h_k=h_k, h_v=h_v)
+        layer_tensors[f"{p}.linear_attn.A_log"] = np_array_to_st_dtype_and_bytes(np.log(np.maximum(-a_f32, 1e-30)).astype(np.float32))
+        dt_f32 = _untile_gdn_v_heads(_read_gguf_full_f32(entries[f"{g}.ssm_dt.bias"]), axis=0, h_k=h_k, h_v=h_v)
+        layer_tensors[f"{p}.linear_attn.dt_bias"] = np_array_to_st_dtype_and_bytes(dt_f32)
+        layer_tensors[f"{p}.linear_attn.norm.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[f"{g}.ssm_norm.weight"]))
+      else:
+        _pack_gguf_qsa_block(entries, g, p, layer_tensors, cos["mxfp8_dense"])
+
+      if (i + 1) in ple_layer_set:
+        fused_ple_kv = next((k for k in (f"{g}.ple_kv.weight", f"{g}.ple.kv.weight") if k in entries), None)
+        if fused_ple_kv is not None:
+          kv_arr = _read_gguf_full_f32(entries[fused_ple_kv])
+          k_width = hc_count * hidden_size
+          ple_k_f32 = np.ascontiguousarray(kv_arr[:k_width])
+          ple_v_f32 = np.ascontiguousarray(kv_arr[k_width:])
+        else:
+          ple_k_f32 = _read_gguf_full_f32(entries[_gguf_pick(entries, f"{g}.ple_key.weight", f"{g}.ple.key.weight")])
+          ple_v_f32 = _read_gguf_full_f32(entries[_gguf_pick(entries, f"{g}.ple_value.weight", f"{g}.ple.value.weight")])
+        layer_tensors[f"{p}.ple.key_proj.weight"] = np_array_to_st_dtype_and_bytes(ple_k_f32, "BF16")
+        layer_tensors[f"{p}.ple.value_proj.weight"] = np_array_to_st_dtype_and_bytes(ple_v_f32, "BF16")
+        for g_nm, h_nm in (("norm_key", "norm_key"), ("norm_query", "norm_query"), ("norm_conv", "norm_conv")):
+          nk = _gguf_pick(entries, f"{g}.ple_{g_nm}.weight", f"{g}.ple.{g_nm}.weight")
+          layer_tensors[f"{p}.ple.{h_nm}.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[nk]) - 1.0)
+        ck = _gguf_pick(entries, f"{g}.ple_conv1d.weight", f"{g}.ple.conv1d.weight")
+        layer_tensors[f"{p}.ple.conv1d.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[ck]), "BF16")
+
+      _pack_gguf_moe_block(entries, g, p, hidden_size, num_experts, moe_inter, layer_tensors, cos["mxfp8_dense"], cos["nvfp4_experts"])
+
+      sh_name = f"packed-{i + 1:05d}.safetensors"
+      sh_bytes = write_safetensors(
+        stage_dir / sh_name,
+        layer_tensors,
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+      )
+      packed_shards.append((sh_name, sorted(layer_tensors.keys()), sh_bytes))
+      del layer_tensors
+      gc.collect()
+
+    # 3. Optional NextN / 1-layer Hybrid MTP block (blk.{num_layers})
+    mtp_g = f"blk.{num_layers}"
+    if nextn_layers >= 1 and f"{mtp_g}.attn_q.weight" in entries and f"{mtp_g}.nextn.enorm.weight" in entries:
+      has_mtp = True
+      mp = "mtp.layers.0"
+      mtp_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+      _pack_gguf_hc_pair(entries, mtp_g, mp, hc_count, hc_lowrank, mtp_tensors)
+      _pack_gguf_qsa_block(entries, mtp_g, mp, mtp_tensors, cos["mxfp8_dense"])
+      _pack_gguf_moe_block(entries, mtp_g, mp, hidden_size, num_experts, moe_inter, mtp_tensors, cos["mxfp8_dense"], cos["nvfp4_experts"])
+
+      mtp_tensors["mtp.pre_fc_norm_embedding.weight"] = np_array_to_st_dtype_and_bytes(
+        _read_gguf_full_f32(entries[f"{mtp_g}.nextn.enorm.weight"]) - 1.0,
+      )
+      mtp_tensors["mtp.pre_fc_norm_hidden.weight"] = np_array_to_st_dtype_and_bytes(
+        _read_gguf_full_f32(entries[f"{mtp_g}.nextn.hnorm.weight"]) - 1.0,
+      )
+      if f"{mtp_g}.nextn.eh_proj.weight" in entries:
+        eh_f32 = _read_gguf_full_f32(entries[f"{mtp_g}.nextn.eh_proj.weight"])
+        assert eh_f32.shape == (hidden_size, 2 * hidden_size), f"Unexpected nextn.eh_proj shape {eh_f32.shape}"
+        fc_e_f32 = np.ascontiguousarray(eh_f32[:, :hidden_size])
+        fc_h_f32 = np.ascontiguousarray(eh_f32[:, hidden_size : 2 * hidden_size])
+      else:
+        fc_e_f32 = _read_gguf_full_f32(entries[f"{mtp_g}.nextn.fc_embedding.weight"])
+        fc_h_f32 = _read_gguf_full_f32(entries[f"{mtp_g}.nextn.fc_hidden.weight"])
+      mtp_tensors["mtp.fc_embedding.weight"] = np_array_to_st_dtype_and_bytes(fc_e_f32, "BF16")
+      mtp_tensors["mtp.fc_hidden.weight"] = np_array_to_st_dtype_and_bytes(fc_h_f32, "BF16")
+      mtp_tensors["mtp.hyper_connection_mixer.hc_norm.weight"] = np_array_to_st_dtype_and_bytes(
+        _read_gguf_full_f32(entries[f"{mtp_g}.nextn.hc_head_norm.weight"]) - 1.0,
+      )
+      mtp_tensors["mtp.hyper_connection_mixer.input_mix_weight_down.weight"] = np_array_to_st_dtype_and_bytes(
+        _read_gguf_full_f32(entries[f"{mtp_g}.nextn.hc_head_down.weight"]), "BF16",
+      )
+      mtp_tensors["mtp.hyper_connection_mixer.input_mix_weight_up.weight"] = np_array_to_st_dtype_and_bytes(
+        _read_gguf_full_f32(entries[f"{mtp_g}.nextn.hc_head_up.weight"]), "BF16",
+      )
+
+      mtp_sh_name = f"packed-{num_layers + 1:05d}.safetensors"
+      mtp_sh_bytes = write_safetensors(
+        stage_dir / mtp_sh_name,
+        mtp_tensors,
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+      )
+      packed_shards.append((mtp_sh_name, sorted(mtp_tensors.keys()), mtp_sh_bytes))
+      del mtp_tensors
+      gc.collect()
+
+    # 4. Top-level embed, final hyper-connection mixer, and lm_head shard
+    top_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+    emb_f32 = _read_gguf_full_f32(entries["token_embd.weight"])
+    top_tensors["model.language_model.embed_tokens.weight"] = np_array_to_st_dtype_and_bytes(emb_f32, "BF16")
+    out_f32 = _read_gguf_full_f32(entries["output.weight"]) if "output.weight" in entries else emb_f32
+    top_tensors["lm_head.weight"] = np_array_to_st_dtype_and_bytes(out_f32, "BF16")
+    del emb_f32, out_f32
+    on_k = _gguf_pick(entries, "output_hc_norm.weight", "output_hc.norm.weight")
+    od_k = _gguf_pick(entries, "output_hc_down.weight", "output_hc.down.weight")
+    ou_k = _gguf_pick(entries, "output_hc_up.weight", "output_hc.up.weight")
+    top_tensors["model.language_model.hyper_connection_mixer.hc_norm.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[on_k]) - 1.0)
+    top_tensors["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[od_k]), "BF16")
+    top_tensors["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[ou_k]), "BF16")
+
+    top_idx = num_layers + (2 if has_mtp else 1)
+    top_name = f"packed-{top_idx:05d}.safetensors"
+    top_bytes = write_safetensors(
+      stage_dir / top_name,
+      top_tensors,
+      metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+    )
+    packed_shards.append((top_name, sorted(top_tensors.keys()), top_bytes))
+    del top_tensors, kv, entries
+    gc.collect()
+
+    n_out = len(packed_shards)
+    weight_map: dict[str, str] = {}
+    total_gpu_bytes = 0
+    for idx_o, (old_name, keys, nbytes) in enumerate(packed_shards, 1):
+      final_name = f"model-{idx_o:05d}-of-{n_out:05d}.safetensors"
+      old_p = stage_dir / old_name
+      new_p = stage_dir / final_name
+      if old_p.exists() and old_p != new_p:
+        old_p.replace(new_p)
+      for k in keys:
+        weight_map[k] = final_name
+      total_gpu_bytes += nbytes
+
+    index_obj = {
+      "metadata": {
+        "format": "qwen4_35b_a3b_sm121a_v1",
+        "source_model": str(gguf_path),
+        "ple_fmt": ple_fmt,
+        "total_size": total_gpu_bytes,
+      },
+      "weight_map": weight_map,
+    }
+    (stage_dir / "model.safetensors.index.json").write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
+
+    def _stats(vals: list[float]) -> dict[str, float]:
+      return {"count": len(vals), "min": min(vals), "median": median(vals), "max": max(vals)} if vals else {}
+
+    report: dict[str, object] = {
+      "source_model": str(gguf_path),
+      "out_dir": str(out_dir),
+      "ple_fmt": ple_fmt,
+      "ple_bytes": ple_aligned_bytes,
+      "ple_gib": round(ple_aligned_bytes / 1024**3, 3),
+      "has_mtp": has_mtp,
+      "gpu_shards": n_out,
+      "gpu_tensors": len(weight_map),
+      "gpu_bytes": total_gpu_bytes,
+      "gpu_gib": round(total_gpu_bytes / 1024**3, 3),
+      "quant_cos": {k: _stats(v) for k, v in cos.items()},
+      "elapsed_s": round(time.perf_counter() - t_all, 1),
+    }
+    (stage_dir / "pack_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+  except BaseException:
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    raise
+
+  if not out_dir.exists():
+    stage_dir.rename(out_dir)
+  else:
+    backup_dir = out_dir.parent / f".{out_dir.name}.old.{os.getpid()}.{time.time_ns()}"
+    out_dir.rename(backup_dir)
+    try:
+      stage_dir.rename(out_dir)
+    except BaseException:
+      backup_dir.rename(out_dir)
+      shutil.rmtree(stage_dir, ignore_errors=True)
+      raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+  return report
 
 
 def _read_range_retry(
@@ -476,16 +1188,38 @@ def main() -> None:
   ap.add_argument("--repo", default=QWEN4_35B_A3B.model, help="Hugging Face source model repo")
   ap.add_argument("--revision", default=QWEN4_35B_A3B.revision, help="Hugging Face git revision/branch")
   ap.add_argument("--out-dir", type=Path, default=Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed")))
-  ap.add_argument("--raw-dir", type=Path, default=Path(os.environ.get("QWEN4_RAW_DIR", "./models/qwen4-35b-a3b/raw")))
-  ap.add_argument("--ple-fmt", choices=("mxfp8", "bf16"), default="mxfp8")
+  ap.add_argument("--raw-dir", type=Path, default=None, help="Raw BF16 shard cache directory (mutually exclusive with --gguf)")
+  ap.add_argument("--gguf", type=Path, default=None, help="Local GGUF v2/v3 file to pack directly into sm_121a shards")
+  ap.add_argument("--tokenizer-dir", type=Path, default=None, help="Directory containing tiktoken.model and tokenizer_config.json to copy")
+  ap.add_argument(
+    "--allow-missing-tokenizer", action="store_true", default=False,
+    help="Allow --gguf conversion without tiktoken.model/tokenizer_config.json (weights-only output)",
+  )
+  ap.add_argument("--ple-fmt", choices=("mxfp8", "nvfp4", "bf16"), default="mxfp8")
   ap.add_argument("--keep-raw", action="store_true", default=False, help="Keep raw BF16 shards instead of deleting after packing")
   ap.add_argument("--include-vision", action="store_true", default=False)
   ap.add_argument("--pack-vision", action="store_true", default=False, help="Stream-pack ONLY model.visual.* tensors via HTTP Range into <out-dir>/visual.safetensors")
   args = ap.parse_args()
 
+  if args.gguf is not None:
+    if args.raw_dir is not None:
+      raise ValueError("--gguf and --raw-dir are mutually exclusive")
+    if args.pack_vision:
+      raise ValueError("--gguf and --pack-vision are mutually exclusive")
+    report = pack_from_gguf(
+      args.gguf,
+      args.out_dir,
+      ple_fmt=args.ple_fmt,
+      tokenizer_dir=args.tokenizer_dir,
+      require_tokenizer=not args.allow_missing_tokenizer,
+    )
+    print("\n=== PACK GGUF COMPLETE ===", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
+    return
+
   ckpt = Checkpoint(model=args.repo, revision=args.revision, count=QWEN4_35B_A3B.count)
   out_dir: Path = args.out_dir
-  raw_dir: Path = args.raw_dir
+  raw_dir: Path = args.raw_dir if args.raw_dir is not None else Path(os.environ.get("QWEN4_RAW_DIR", "./models/qwen4-35b-a3b/raw"))
   if args.pack_vision:
     pack_vision_only(out_dir, raw_dir=raw_dir, checkpoint=ckpt)
     return

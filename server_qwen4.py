@@ -745,6 +745,7 @@ class Qwen4ServerEngine:
       "queued_requests": queued,
       "total_requests": total,
       "mem_avail_gib": _mem_avail_gib(),
+      "ple_resident": bool(getattr(self.model, "ple_resident_gpu", False)),
       "ple_mincore_pages": ple_pages,
       "graphs_captured": self.graphs_captured(),
       "prefix_cache": self.prefix_cache.stats(),
@@ -908,7 +909,7 @@ class Qwen4ServerEngine:
     self._clear_chunk_ple_prefetch(req)
     ple_st = self.model.ple_storage
     ple_m = self.model.ple_meta
-    if ple_st is None or ple_m is None or req.prefill_suffix is None or req.slot < 0:
+    if ple_st is None or ple_m is None or getattr(ple_st, "resident_gpu_active", False) or req.prefill_suffix is None or req.slot < 0:
       return
     off = req.prefill_offset
     T = len(req.prefill_suffix)
@@ -2455,6 +2456,7 @@ def main() -> None:
   ap.add_argument("--kv-format", choices=["fp16", "nvfp4"], default="fp16")
   ap.add_argument("--no-device-accept", action="store_true", default=False)
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
+  ap.add_argument("--ple-resident", action="store_true", default=False)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
   ap.add_argument("--default-max-tokens", type=int, default=16384)
   ap.add_argument("--default-temperature", type=float, default=0.6)
@@ -2503,6 +2505,7 @@ def main() -> None:
     kv_format=args.kv_format,
     use_device_accept=(not args.no_device_accept),
     enable_vision=args.vision,
+    ple_resident=args.ple_resident,
   )
   ple_bin_path: Path | None = None
   if model.ple_meta is not None and "bin_file" in model.ple_meta:

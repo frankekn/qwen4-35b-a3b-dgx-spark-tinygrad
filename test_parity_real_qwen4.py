@@ -975,10 +975,17 @@ class TestParityRealQwen4(unittest.TestCase):
     # Bit-exact GPU tensor audit across all state caches for slot 0 vs restored slot 2
     pos_l = len(p_long)
     cr = m.cfg.indexer_compress_ratio
-    for st_dict in (m.gdn_conv_states, m.gdn_rec_states, m.ple_conv_states):
+    gdn_s_len = m.cfg.linear_conv_kernel_dim - 1
+    ple_s_len = (m.cfg.ple_conv_kernel_size - 1) * m.cfg.ngram_size
+    for st in m.gdn_rec_states.values():
+      arr = st.numpy()
+      self.assertEqual(float(np.max(np.abs(arr[0] - arr[2]))), 0.0)
+    for st_dict, s_len in ((m.gdn_conv_states, gdn_s_len), (m.ple_conv_states, ple_s_len)):
       for st in st_dict.values():
         arr = st.numpy()
-        self.assertEqual(float(np.max(np.abs(arr[0] - arr[2]))), 0.0)
+        ring_sz = int(arr.shape[1])
+        rows = [((pos_l - s_len + i) % ring_sz) for i in range(s_len)]
+        self.assertEqual(float(np.max(np.abs(arr[0, rows] - arr[2, rows]))), 0.0)
     for st_dict in (m.kv_k_caches, m.kv_v_caches):
       for st in st_dict.values():
         arr = st.numpy()

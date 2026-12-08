@@ -2334,15 +2334,22 @@ class PLEStorage:
 
   def __init__(self, *, fmt: str, row_dim: int, row_bytes: int, total_rows: int,
                scale2: float = 1.0, max_cache_bytes: int = 2 * 1024 * 1024 * 1024,
-               flat_reader: _DirectFileReader, flat_offset: int = 0):
+               flat_reader: _DirectFileReader, flat_offset: int = 0,
+               resident_gpu: bool = False, device: str = "CUDA"):
     self.fmt = fmt
     self.row_dim = int(row_dim)
     self.row_bytes = int(row_bytes)
     self.total_rows = int(total_rows)
     self.scale2 = float(scale2)
+    self._resident_gpu_req = bool(resident_gpu)
+    self._gpu_device = str(device)
+    self._gpu_table_ptr: int = 0
+    self._gpu_table_bytes: int = 0
+    self._gpu_table_ptr_t = None
     self.entry_overhead_bytes = PLE_CACHE_ENTRY_OVERHEAD_BYTES
     self.effective_entry_bytes = self.row_bytes + self.entry_overhead_bytes
-    self.max_cache_bytes = max(self.effective_entry_bytes, int(max_cache_bytes))
+    eff_cache_bytes = min(int(max_cache_bytes), 1024 * 1024) if self._resident_gpu_req else int(max_cache_bytes)
+    self.max_cache_bytes = max(self.effective_entry_bytes, eff_cache_bytes)
     self.max_entries = max(1, self.max_cache_bytes // self.effective_entry_bytes)
     self._flat_reader = flat_reader
     self._flat_offset = int(flat_offset)
@@ -2401,6 +2408,90 @@ class PLEStorage:
       if c_ptr:
         self._c_cache = c_ptr
         self._refresh_c_uring_ctx()
+
+    if self._resident_gpu_req:
+      try:
+        self._init_gpu_resident_table()
+      except BaseException:
+        self.close()
+        raise
+
+  def _init_gpu_resident_table(self) -> None:
+    total_bytes = int(self.total_rows) * int(self.row_bytes)
+    if total_bytes <= 0:
+      return
+    from tinygrad import Device, Tensor, dtypes
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    dev_obj = Device[self._gpu_device]
+    check(cuda.cuCtxSetCurrent(dev_obj.context))
+    dptr = cuda.CUdeviceptr()
+    check(cuda.cuMemAlloc_v2(ctypes.byref(dptr), total_bytes))
+    self._gpu_table_ptr = int(dptr.value)
+    self._gpu_table_bytes = total_bytes
+
+    align = int(getattr(self._flat_reader, "align", ALIGN_BYTES))
+    fd = int(self._flat_reader.fd)
+    o_dir = bool(self._flat_reader.o_direct)
+    page_sz = int(getattr(self._flat_reader, "_page_size", ALIGN_BYTES))
+    chunk_bytes = min(total_bytes, 16 * 1024 * 1024)
+    mm_cap = ((chunk_bytes + align * 2 + page_sz - 1) // page_sz) * page_sz
+    mm = mmap.mmap(-1, mm_cap)
+    c_arr = None
+    try:
+      c_arr = (ctypes.c_char * mm_cap).from_buffer(mm)
+      base_addr = ctypes.addressof(c_arr)
+      copied = 0
+      while copied < total_bytes:
+        take = min(chunk_bytes, total_bytes - copied)
+        f_off = self._flat_offset + copied
+        if o_dir:
+          a_start = (f_off // align) * align
+          rel = f_off - a_start
+          a_len = ((rel + take + align - 1) // align) * align
+          need = rel + take
+          got = 0
+          while got < need:
+            n = int(_LIBC.pread(fd, base_addr + got, a_len - got, a_start + got))
+            if n < 0:
+              err = ctypes.get_errno()
+              if err == errno.EINTR:
+                continue
+              raise OSError(err, f"Resident PLE O_DIRECT pread failed: {os.strerror(err)}")
+            if n == 0:
+              raise OSError(errno.EIO, f"Short Resident PLE O_DIRECT pread: got={got}, need={need}")
+            got += n
+          check(cuda.cuMemcpyHtoD_v2(self._gpu_table_ptr + copied, base_addr + rel, take))
+        else:
+          got = 0
+          while got < take:
+            n = int(_LIBC.pread(fd, base_addr + got, take - got, f_off + got))
+            if n < 0:
+              err = ctypes.get_errno()
+              if err == errno.EINTR:
+                continue
+              raise OSError(err, f"Resident PLE pread failed: {os.strerror(err)}")
+            if n == 0:
+              raise OSError(errno.EIO, f"Short Resident PLE pread: got={got}, need={take}")
+            got += n
+          if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+              p_start = (f_off // page_sz) * page_sz
+              p_end = ((f_off + take + page_sz - 1) // page_sz) * page_sz
+              os.posix_fadvise(fd, p_start, p_end - p_start, os.POSIX_FADV_DONTNEED)
+            except OSError:
+              pass
+          check(cuda.cuMemcpyHtoD_v2(self._gpu_table_ptr + copied, base_addr, take))
+        copied += take
+    finally:
+      c_arr = None
+      mm.close()
+
+    ptr_i64 = int(np.uint64(self._gpu_table_ptr).view(np.int64))
+    self._gpu_table_ptr_t = Tensor(
+      np.array([ptr_i64], dtype=np.int64), dtype=dtypes.int64, device=self._gpu_device,
+    ).realize()
 
   def _refresh_c_uring_ctx(self) -> None:
     if self._c_lib is None:
@@ -2468,21 +2559,27 @@ class PLEStorage:
   def from_flat_file(cls, path: str | Path, *, total_rows: int, fmt: str = "nvfp4",
                      row_dim: int = PLE_ROW_DIM, scale2: float = 1.0,
                      max_cache_bytes: int = 2 * 1024 * 1024 * 1024,
-                     use_o_direct: bool = True, flat_offset: int = 0) -> PLEStorage:
+                     use_o_direct: bool = True, flat_offset: int = 0,
+                     resident_gpu: bool = False, device: str = "CUDA") -> PLEStorage:
     row_bytes = PLE_ROW_BYTES_BY_FMT[fmt]
     reader = _DirectFileReader(Path(path), use_o_direct=use_o_direct)
     expected = flat_offset + total_rows * row_bytes
     if reader.file_size < expected:
       reader.close()
       raise ValueError(f"Flat PLE file too small: {reader.file_size} < {expected}")
-    return cls(
-      fmt=fmt, row_dim=row_dim, row_bytes=row_bytes, total_rows=total_rows,
-      scale2=scale2, max_cache_bytes=max_cache_bytes, flat_reader=reader, flat_offset=flat_offset,
-    )
+    try:
+      return cls(
+        fmt=fmt, row_dim=row_dim, row_bytes=row_bytes, total_rows=total_rows,
+        scale2=scale2, max_cache_bytes=max_cache_bytes, flat_reader=reader, flat_offset=flat_offset,
+        resident_gpu=resident_gpu, device=device,
+      )
+    except BaseException:
+      reader.close()
+      raise
 
   @classmethod
   def from_packed_dir(cls, packed_dir: str | Path, max_cache_bytes: int = 2 * 1024 * 1024 * 1024,
-                      use_o_direct: bool = True) -> PLEStorage:
+                      use_o_direct: bool = True, *, resident_gpu: bool = False, device: str = "CUDA") -> PLEStorage:
     root = Path(packed_dir)
     meta = json.loads((root / "ple_packed.json").read_text(encoding="utf-8"))
     return cls.from_flat_file(
@@ -2494,6 +2591,8 @@ class PLEStorage:
       max_cache_bytes=max_cache_bytes,
       use_o_direct=use_o_direct,
       flat_offset=int(meta.get("flat_offset", 0)),
+      resident_gpu=resident_gpu,
+      device=device,
     )
 
   @property
@@ -2503,6 +2602,14 @@ class PLEStorage:
   @property
   def io_uring_active(self) -> bool:
     return self._ring is not None and self._ring.active and not self._ring._broken
+
+  @property
+  def resident_gpu_active(self) -> bool:
+    return bool(getattr(self, "_gpu_table_ptr", 0)) and (getattr(self, "_gpu_table_ptr_t", None) is not None)
+
+  @property
+  def gpu_table_ptr_t(self):
+    return getattr(self, "_gpu_table_ptr_t", None)
 
   def _cache_put(self, rid: int, raw: bytes) -> None:
     if self._c_cache is not None and self._c_lib is not None:
@@ -3141,6 +3248,20 @@ class PLEStorage:
       reader = getattr(self, "_flat_reader", None)
       if reader is not None:
         reader.close()
+      self._gpu_table_ptr_t = None
+      g_ptr = getattr(self, "_gpu_table_ptr", 0)
+      if g_ptr:
+        self._gpu_table_ptr = 0
+        self._gpu_table_bytes = 0
+        try:
+          from tinygrad import Device
+          from tinygrad.runtime.autogen import cuda
+          dev_obj = Device[getattr(self, "_gpu_device", "CUDA")]
+          cuda.cuCtxSetCurrent(dev_obj.context)
+          cuda.cuStreamSynchronize(dev_obj.streams[0])
+          cuda.cuMemFree_v2(g_ptr)
+        except Exception:
+          pass
 
 
 class PLEPrefetcher:

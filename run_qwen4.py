@@ -30,6 +30,7 @@ def main() -> None:
   ap.add_argument("--ple-dir", type=Path, default=None)
   ap.add_argument("--max-context", type=int, default=32768)
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
+  ap.add_argument("--ple-resident", action="store_true", default=False, help="Load entire packed PLE table into GPU memory via O_DIRECT chunks")
   ap.add_argument("--prefill-chunk", type=int, default=1024)
   ap.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"), default="off")
   ap.add_argument("--max-tokens", type=int, default=128)
@@ -70,6 +71,7 @@ def main() -> None:
     batch_size=args.batch_size,
     kv_format=args.kv_format,
     use_device_accept=(not args.no_device_accept),
+    ple_resident=args.ple_resident,
     verbose=True,
   )
   try:

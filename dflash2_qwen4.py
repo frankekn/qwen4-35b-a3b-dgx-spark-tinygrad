@@ -720,6 +720,8 @@ class DFlash2Qwen4Drafter:
     on_gpu_launched: Callable[[], None] | None = None,
     copy_outputs: bool = True,
     need_chances: bool = True,
+    chain_vpre_dst: tuple[int, int, Any] | None = None,
+    sync_on_chain: bool = True,
   ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -793,6 +795,36 @@ class DFlash2Qwen4Drafter:
     check(cuda.cuMemcpyHtoDAsync_v2(d_anc, ha_p, ha_nb, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(d_keys, hk_p, hk_nb, stream))
     dgraph.run()
+    if chain_vpre_dst is not None:
+      v_d_cand, v_hc_nb, v_gexec_pre = chain_vpre_dst
+      assert int(hw_nb) == int(v_hc_nb)
+      if sync_on_chain:
+        if self._ev_draft_done is None:
+          ev = cuda.CUevent()
+          check(cuda.cuEventCreate(ctypes.byref(ev), getattr(cuda, "CU_EVENT_DISABLE_TIMING", 2)))
+          self._ev_draft_done = ev
+        check(cuda.cuMemcpyDtoHAsync_v2(hw_p, d_walks, hw_nb, stream))
+        if return_proposal:
+          if need_chances:
+            check(cuda.cuMemcpyDtoHAsync_v2(hch_p, d_chances, hch_nb, stream))
+          check(cuda.cuMemcpyDtoHAsync_v2(hci_p, d_cids, hci_nb, stream))
+          check(cuda.cuMemcpyDtoHAsync_v2(hcp_p, d_cprobs, hcp_nb, stream))
+        check(cuda.cuEventRecord(self._ev_draft_done, stream))
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_walks, v_hc_nb, stream))
+        check(cuda.cuGraphLaunch(v_gexec_pre, stream))
+        cuda.cuStreamQuery(stream)
+        if on_gpu_launched is not None:
+          on_gpu_launched()
+        check(cuda.cuEventSynchronize(self._ev_draft_done))
+      else:
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_walks, v_hc_nb, stream))
+        check(cuda.cuGraphLaunch(v_gexec_pre, stream))
+        return (h_walks, h_chances, h_cids, h_cprobs) if return_proposal else h_walks
+      if return_proposal:
+        if copy_outputs:
+          return h_walks.copy(), h_chances.copy(), h_cids.copy(), h_cprobs.copy()
+        return h_walks, h_chances, h_cids, h_cprobs
+      return h_walks.copy() if copy_outputs else h_walks
     check(cuda.cuMemcpyDtoHAsync_v2(hw_p, d_walks, hw_nb, stream))
     if return_proposal:
       if need_chances:
@@ -940,6 +972,7 @@ class DFlash2Qwen4Drafter:
     on_gpu_launched: Callable[[], None] | None = None,
     copy_outputs: bool = True,
     chain_vpre_dst: tuple[int, int, int, int, Any] | None = None,
+    sync_on_chain: bool = True,
   ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Draft probability-guided or Gumbel-Top-K T_v in {4, 8} trees in topological order."""
     from tinygrad.runtime.autogen import cuda
@@ -1008,27 +1041,38 @@ class DFlash2Qwen4Drafter:
     check(cuda.cuMemcpyHtoDAsync_v2(d_anc, ha_p, ha_nb, stream))
     check(cuda.cuMemcpyHtoDAsync_v2(d_keys, hk_p, hk_nb, stream))
     dgraph.run()
-    check(cuda.cuMemcpyDtoHAsync_v2(htt_p, d_ttoks, htt_nb, stream))
-    check(cuda.cuMemcpyDtoHAsync_v2(htm_p, d_tmeta, htm_nb, stream))
-    if return_proposal:
-      check(cuda.cuMemcpyDtoHAsync_v2(htci_p, d_tcids, htci_nb, stream))
-      check(cuda.cuMemcpyDtoHAsync_v2(htcp_p, d_tcprobs, htcp_nb, stream))
     if chain_vpre_dst is not None:
       v_d_cand, v_hc_nb, v_d_tmeta, v_ht_nb, v_gexec_pre = chain_vpre_dst
       assert int(htt_nb) == int(v_hc_nb) and int(htm_nb) == int(v_ht_nb)
-      if self._ev_draft_done is None:
-        ev = cuda.CUevent()
-        check(cuda.cuEventCreate(ctypes.byref(ev), getattr(cuda, "CU_EVENT_DISABLE_TIMING", 2)))
-        self._ev_draft_done = ev
-      check(cuda.cuEventRecord(self._ev_draft_done, stream))
-      check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_ttoks, v_hc_nb, stream))
-      check(cuda.cuMemcpyDtoDAsync_v2(v_d_tmeta, d_tmeta, v_ht_nb, stream))
-      check(cuda.cuGraphLaunch(v_gexec_pre, stream))
-      cuda.cuStreamQuery(stream)
-      if on_gpu_launched is not None:
-        on_gpu_launched()
-      check(cuda.cuEventSynchronize(self._ev_draft_done))
+      if sync_on_chain:
+        check(cuda.cuMemcpyDtoHAsync_v2(htt_p, d_ttoks, htt_nb, stream))
+        check(cuda.cuMemcpyDtoHAsync_v2(htm_p, d_tmeta, htm_nb, stream))
+        if return_proposal:
+          check(cuda.cuMemcpyDtoHAsync_v2(htci_p, d_tcids, htci_nb, stream))
+          check(cuda.cuMemcpyDtoHAsync_v2(htcp_p, d_tcprobs, htcp_nb, stream))
+        if self._ev_draft_done is None:
+          ev = cuda.CUevent()
+          check(cuda.cuEventCreate(ctypes.byref(ev), getattr(cuda, "CU_EVENT_DISABLE_TIMING", 2)))
+          self._ev_draft_done = ev
+        check(cuda.cuEventRecord(self._ev_draft_done, stream))
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_ttoks, v_hc_nb, stream))
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_tmeta, d_tmeta, v_ht_nb, stream))
+        check(cuda.cuGraphLaunch(v_gexec_pre, stream))
+        cuda.cuStreamQuery(stream)
+        if on_gpu_launched is not None:
+          on_gpu_launched()
+        check(cuda.cuEventSynchronize(self._ev_draft_done))
+      else:
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_ttoks, v_hc_nb, stream))
+        check(cuda.cuMemcpyDtoDAsync_v2(v_d_tmeta, d_tmeta, v_ht_nb, stream))
+        check(cuda.cuGraphLaunch(v_gexec_pre, stream))
+        return (h_ttoks, h_tmeta, h_tcids, h_tcprobs) if return_proposal else (h_ttoks, h_tmeta)
     else:
+      check(cuda.cuMemcpyDtoHAsync_v2(htt_p, d_ttoks, htt_nb, stream))
+      check(cuda.cuMemcpyDtoHAsync_v2(htm_p, d_tmeta, htm_nb, stream))
+      if return_proposal:
+        check(cuda.cuMemcpyDtoHAsync_v2(htci_p, d_tcids, htci_nb, stream))
+        check(cuda.cuMemcpyDtoHAsync_v2(htcp_p, d_tcprobs, htcp_nb, stream))
       if on_gpu_launched is not None:
         cuda.cuStreamQuery(stream)
         on_gpu_launched()

@@ -221,6 +221,35 @@ Measured apples-to-apples on the full 40-layer model (`dealignai/Qwen4-35B-A3B-U
 
 Verification & correctness hardening: `226/226` `sm_121a` kernels (`224` in `get_kernel_sources()` + `2` in `quant_sm121.py`) compile at `0B/0B` PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **46/46** core unit tests (`test_m0_qwen4.py`, `test_dflash2_qwen4.py`, `test_server_qwen4.py`, `test_batch_multiway_qwen4.py`) and **68/68** tests across all 8 offline/synthetic suites PASS (`0` skipped); `PLE mincore_pages = 0` (`spec_prefetched_total = 27,648`). Release correctness & service-cost fixes include: flushing buffered pre-`<think>` text under `stop` conditions before entering `in_think` + `finish()`; enforcing `min_p <= 1.0` across all 6 CPU, C (`q4_filtered_topk_probs`), and CUDA (`df2_filter_top16`, `df2_filter_row`) sampling paths; windowed/lazy per-slot mRoPE updates (`512`-row initial tail, `2048`-row lazy growth, dirty high-water mark reset); raising default prefix checkpoint cap to `6.0 GiB` with `capture_limit_bytes` SSD-tier accounting; post-decode `_slot_last_hyper_x` invalidation across all decode paths; multimodal checkpoint `rope_delta` + tail mRoPE persistence; `generate_batch_greedy` per-slot `max_context` deactivation + `generate_mtp` tail fallback; and PLE prefetch timeout isolation, mid-block thinking-temperature switching, and fatal worker exit handling (`fae90ee`).
 
+### I. `v0.8.0` Lossless DFlash2 Drafter TC Attention, Zero-Sync GPU Chaining & Small-M HC81 Acceleration
+
+Measured apples-to-apples on the full 40-layer model (`Blackfrost-AI/Cyber-Frost-35B` packed NVFP4/MXFP8 + `RadixArk/Qwen4-35B-A3B-Dflash2`, `FP16` KV, `max_context=4096`, `tinygrad 166777c`, `PLE mincore_pages = 0`) relative to `v0.7.0` (`f5fe674`), combining: (1) causal DFlash2 `blk_eff = d_eff + 1` block truncation (`dflash2_qwen4.py`), (2) Shared-KV BF16 Tensor Core DFlash2 Attention (`_DFLASH2_ATTN_TC_PART_TMPL`), (3) zero-sync GPU `draft_graph -> vpre` chaining (`chain_vpre_dst` + `_ev_draft_done` + `vpre_already_launched`, with `sync_commit` `cancel_spec_prefetch()` cleanup), (4) `17 <= M <= 32` BF16 `xn` + `up_mix w=8,tc=8` for `KT == 8` (`bf16x_qwen4.py`, keeping `M <= 16` FP32 `xn` untouched), (5) prefill fused `cuda_router_topk_xbf16`, and (6) Tree `{4, 8}` adaptive `T_v` threshold recalibration. Cold-DRAM `B=1` verify (`M <= 8`) intentionally retains `m_fp32_max = 8` / `m_tc_min = 9` so `B=1 == T_v=4 == T_v=8` preserves `0-ULP` bit-exact FP32 parity.
+
+#### 1. 40L DFlash2 5-Layer Attention (`ctx=1024`) & Interleaved Cold-DRAM CUDA Graph Microbenchmarks
+
+| Component / Shape | `v0.7.0` Latency | **`v0.8.0` Latency** | Speedup / Delta | Notes |
+|---|---:|---:|---:|---|
+| **Drafter 5L Attn `1x4`** (`blk 8->4`) | `0.262 ms` | **`0.082 ms`** | **`3.2x`** | Causal `blk_eff=4` + `_DFLASH2_ATTN_TC_PART_TMPL` (`regs=168, 0B/0B`) |
+| **Drafter 5L Attn `1x8`** (`blk=8`) | `0.258 ms` | **`0.082 ms`** | **`3.1x`** | Shared-KV BF16 TC Tensor Core attention |
+| **Drafter 5L Attn `3x4`** (`blk 8->4`) | `0.440 ms` | **`0.102 ms`** | **`4.3x`** | `S=3, blk_eff=4, ch=12` |
+| **Drafter 5L Attn `4x4`** (`blk 8->4`) | `0.594 ms` | **`0.110 ms`** | **`5.4x`** | `S=4, blk_eff=4, ch=12` |
+| **Drafter 5L Attn `4x8`** (`blk=8`) | `0.593 ms` | **`0.115 ms`** | **`5.2x`** | `S=4, blk_eff=8, ch=12` |
+| **Cold 40L `80-HC` `M=32`** (`SimpleCUDAGraph`) | `5.361 ms` | **`4.279 ms`** | **`+25.3%`** (`-1.083 ms`) | `cuda_grouped_rmsnorm_bf16` + `BF16 xn` + `up_mix w=8,tc=8` (`KT==8`) |
+| **Prefill `1024` (`chunk=1024`)** | `307.47 ms` | **`306.87 ms`** | **`+0.2%`** | `cuda_router_topk_xbf16` (`3,330.4 -> 3,336.9 tok/s`, `0-ULP`) |
+
+#### 2. Live 40L DFlash2 Tree Greedy End-to-End (`v0.7.0` vs `v0.8.0`)
+
+| Batch x `T_v` | Wall (`v0.7.0 -> v0.8.0`) | Agg Throughput (`v0.7.0 -> v0.8.0`) | Delta | Notes (`avg_acc`, `PLE mincore_pages=0`) |
+|---|---:|---:|---:|---|
+| **`1x4`** | `31.47 -> 29.09 ms` | `96.92` -> **`104.85 tok/s`** | **`+8.2%`** | `draft 5.01->3.15 ms`, `vpre+ple 3.10->1.88 ms`, `acc 2.05->2.05` (exact `B=1` parity) |
+| **`1x8`** | `34.12 -> 33.97 ms` | `111.37` -> **`111.88 tok/s`** | **`+0.5%`** | `vpre+ple 1.95->1.47 ms`, `acc 2.80->2.80` (exact `B=1` parity) |
+| **`2x4`** | `36.37 -> 35.51 ms` | `157.40` -> **`161.94 tok/s`** | **`+2.9%`** | `draft 3.96->3.30 ms`, `acc 1.863->1.875` |
+| **`3x4`** | `42.20 -> 42.33 ms` | `177.15` -> **`177.76 tok/s`** | **`+0.3%`** | `acc 1.492->1.508`, `ple_hits=5,042` |
+| **`4x4`** | `45.35 -> 45.17 ms` | `223.84` -> **`228.59 tok/s`** | **`+2.1%`** | `draft 4.70->4.51 ms`, `acc 1.538->1.581` |
+| **`4x8`** | `60.01 -> 60.10 ms` | `237.06` -> **`245.01 tok/s`** | **`+3.4%`** | `HC81 4.39->4.03 ms`, `acc 2.556->2.681`, `ple_hits=13,758` |
+
+Verification: **239/239** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **47/47** core tests and **70/70** across all 8 offline/synthetic suites PASS (`0` skipped); `PLE mincore_pages = 0`.
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep

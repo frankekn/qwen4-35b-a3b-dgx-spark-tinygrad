@@ -116,6 +116,17 @@ python pack_qwen4.py --pack-vision --out-dir "$QWEN4_MODEL_DIR"
 
 Quantization floor verified in `pack_report.json`: NVFP4 routed experts (`123/123`) `min cos = 0.995468`, MXFP8 dense (`328/328`) `min cos = 0.999611`, MXFP8 PLE `min cos = 0.999645`.
 
+#### Supported & Verified Hugging Face Checkpoints (Drop-In)
+
+This repository hosts engine and packer code only (no weights re-uploaded); all checkpoints are fetched directly from their upstream Hugging Face repositories under their original licenses, and any other `Qwen4-35B-A3B` BF16 or NVIDIA ModelOpt `NVFP4` (+ `F8_E4M3` PLE) derivative works drop in via `pack_qwen4.py --repo <owner/model>` (`--pack-vision` if vision weights are present) and `QWEN4_MODEL_DIR=<packed_dir> ./serve.sh start`:
+
+| Hugging Face Checkpoint | Source Format & Contents | Packed Footprint | Packer Flags & Notes |
+|---|---|---|---|
+| [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Official BF16 (`105.84 GiB`) + Vision + MTP | `21.347 GiB` GPU (`1,620` tensors) + `19.670 GiB` MXFP8 PLE | Default (`--repo` omitted); full 40L parity & benchmark reference |
+| [`dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) | Community ModelOpt `NVFP4` + `F8_E4M3` PLE + Vision + MTP | `21.347 GiB` GPU (`1,620` tensors) + `19.670 GiB` MXFP8 PLE | `--repo dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4` (+ `--pack-vision`); zero re-quantization on 40L routed NVFP4 experts (lossless stacking); verified E2E with Vision, `B=4`, and DFlash2 Tree |
+| [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) | Community BF16 + Vision (no MTP layer) | `20.855 GiB` GPU (`1,574` tensors) + `19.670 GiB` MXFP8 PLE | `--repo OBLITERATUS/Qwen4-35B-A3B-OBLITERATED` (+ `--pack-vision`); `nvfp4_experts min cos = 0.995468`; verified E2E with Vision & DFlash2 Tree (`mtp` auto-disabled when absent) |
+| [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Companion 5-layer DFlash2 speculative drafter | `config.json` + `model.safetensors` | Works drop-in across all target checkpoints above via `--dflash2` / `--dflash2-tree` |
+
 ### 4. Optional: Download DFlash2 Drafter Weights
 
 For block-diffusion speculative decoding (`180–187 tok/s`), download [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`config.json` + `model.safetensors`):

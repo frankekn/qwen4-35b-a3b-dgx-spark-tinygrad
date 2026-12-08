@@ -113,6 +113,17 @@ python pack_qwen4.py --pack-vision --out-dir "$QWEN4_MODEL_DIR"
 
 `pack_report.json` 中已验证的量化精度下限：NVFP4 路由专家（`123/123`）`min cos = 0.995468`、MXFP8 稠密层（`328/328`）`min cos = 0.999611`、MXFP8 PLE `min cos = 0.999645`。
 
+#### 支持且实测可无痛直上的 Hugging Face 权重
+
+本仓库仅托管推理引擎与打包代码（不重新上传任何权重）；所有检查点均按原仓库许可证直接从上游 Hugging Face 拉取。其他基于 `Qwen4-35B-A3B` 的 BF16 或 NVIDIA ModelOpt `NVFP4`（+ `F8_E4M3` PLE）衍生版本，同样可通过 `pack_qwen4.py --repo <owner/model>`（含视觉权重时加 `--pack-vision`）配合 `QWEN4_MODEL_DIR=<packed_dir> ./serve.sh start` 无痛直上：
+
+| Hugging Face 权重 | 来源格式与组成 | 打包后体积 | 打包参数与实测说明 |
+|---|---|---|---|
+| [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 官方 BF16（`105.84 GiB`）+ Vision + MTP | `21.347 GiB` GPU（`1,620` 张量）+ `19.670 GiB` MXFP8 PLE | 默认来源（可省略 `--repo`）；完整 40 层一致性与性能基准参照 |
+| [`dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) | 社区预量化 ModelOpt `NVFP4` + `F8_E4M3` PLE + Vision + MTP | `21.347 GiB` GPU（`1,620` 张量）+ `19.670 GiB` MXFP8 PLE | `--repo dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`（+ `--pack-vision`）；40 层路由 NVFP4 专家无损直接堆叠、零二次量化；实测 Vision、`B=4` 与 DFlash2 Tree 端到端通过 |
+| [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) | 社区 BF16 + Vision（无 MTP 层） | `20.855 GiB` GPU（`1,574` 张量）+ `19.670 GiB` MXFP8 PLE | `--repo OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`（+ `--pack-vision`）；`nvfp4_experts min cos = 0.995468`；实测 Vision 与 DFlash2 Tree 通过（无 MTP 层时自动禁用 `mtp`） |
+| [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 配套 5 层 DFlash2 投机解码草稿模型 | `config.json` + `model.safetensors` | 可通过 `--dflash2` / `--dflash2-tree` 跨上述所有目标权重直接复用 |
+
 ### 4. 可选：下载 DFlash2 草稿模型权重
 
 如需启用块扩散投机解码（`180–187 tok/s`），请下载 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)（`config.json` + `model.safetensors`）：

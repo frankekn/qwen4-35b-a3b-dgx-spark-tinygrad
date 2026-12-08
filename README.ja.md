@@ -106,11 +106,23 @@ python pack_qwen4.py --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/qwen4-35b-a
 # 任意：HTTP Range 経由で 851.8 MiB BF16 Vision タワー（visual.safetensors、333 テンソル）を追加パック
 python pack_qwen4.py --pack-vision --out-dir "$QWEN4_MODEL_DIR"
 
-# 任意：派生 HF リポジトリまたは事前量子化済み ModelOpt NVFP4 / FP8 PLE チェックポイントをパック
-python pack_qwen4.py --repo <hf-repo> --out-dir "$QWEN4_MODEL_DIR"
+# 任意：カスタム BF16 フォークや事前量子化済み ModelOpt `NVFP4` + `F8_E4M3` PLE チェックポイントも `--repo <hf_owner/model>`（`--revision <rev>`）でそのまま変換可能（エキスパートは再量子化なし・ロスレスで結合）：
+# python pack_qwen4.py --repo <owner/model> --out-dir "$QWEN4_MODEL_DIR" --raw-dir /path/to/raw
+# python pack_qwen4.py --repo <owner/model> --pack-vision --out-dir "$QWEN4_MODEL_DIR"
 ```
 
 `pack_report.json` で確認された量子化精度下限：NVFP4 ルーテッドエキスパート（`123/123`）`min cos = 0.995468`、MXFP8 dense（`328/328`）`min cos = 0.999611`、MXFP8 PLE `min cos = 0.999645`。
+
+#### 動作確認済みのドロップイン対応 Hugging Face チェックポイント
+
+本リポジトリは推論エンジンとパッカーのコードのみを提供し、重みの再アップロードは行いません。各チェックポイントは元のライセンスのもと上流の Hugging Face リポジトリから直接取得されます。その他の `Qwen4-35B-A3B` ベース BF16 や NVIDIA ModelOpt `NVFP4`（+ `F8_E4M3` PLE）派生モデルも、`pack_qwen4.py --repo <owner/model>`（Vision 搭載時は `--pack-vision` を併用）と `QWEN4_MODEL_DIR=<packed_dir> ./serve.sh start` によりそのまま利用できます。
+
+| Hugging Face チェックポイント | 元の形式・構成 | パック後容量 | パック引数・検証メモ |
+|---|---|---|---|
+| [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 公式 BF16（`105.84 GiB`）+ Vision + MTP | `21.347 GiB` GPU（`1,620` テンソル）+ `19.670 GiB` MXFP8 PLE | デフォルト（`--repo` 省略可）；40 層パリティ & ベンチマーク基準モデル |
+| [`dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) | コミュニティ事前量子化済み ModelOpt `NVFP4` + `F8_E4M3` PLE + Vision + MTP | `21.347 GiB` GPU（`1,620` テンソル）+ `19.670 GiB` MXFP8 PLE | `--repo dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4`（+ `--pack-vision`）；40 層ルーテッド NVFP4 エキスパートを再量子化なしでロスレス結合；Vision、`B=4`、DFlash2 Tree E2E 検証済み |
+| [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) | コミュニティ BF16 + Vision（MTP 層なし） | `20.855 GiB` GPU（`1,574` テンソル）+ `19.670 GiB` MXFP8 PLE | `--repo OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`（+ `--pack-vision`）；`nvfp4_experts min cos = 0.995468`；Vision & DFlash2 Tree E2E 検証済み（MTP 欠落時は `mtp` を自動無効化） |
+| [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 層 DFlash2 投機デコード・ドラフター | `config.json` + `model.safetensors` | 上記すべてのターゲット重みに対し `--dflash2` / `--dflash2-tree` で共通利用可能 |
 
 ### 4. 任意：DFlash2 ドラフター重みのダウンロード
 

@@ -20,13 +20,17 @@ from tinygrad import Device, Tensor, dtypes
 from cuda_kernels_qwen4 import cuda_dflash2_accept_block, cuda_dflash2_accept_tree
 from encoding_qwen4 import IM_END, IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O
 from model_qwen4 import (
+  PrefixCheckpointCache,
   Qwen4TinygradModel,
+  _filtered_distribution,
   _filtered_distribution_from_topk,
+  _filtered_lists_from_topk,
   _verify_dflash2_penalized_or_full_block,
   _verify_dflash2_topk_block,
   _verify_dflash2_tree_step,
 )
-from ple_nvme import count_resident_pages
+from ple_nvme import _load_ple_fast_lib, count_resident_pages
+from prefix_radix import RadixPrefixCache
 from server_qwen4 import (
   Qwen4ServerEngine,
   Qwen4TokenStreamParser,
@@ -161,6 +165,26 @@ class TestQwen4ServerUnit(unittest.TestCase):
         out2.append(v)
     self.assertTrue(parser2.hit_stop)
     self.assertEqual("".join(out2), "alpha ")
+
+    # Stop sequence held tail must be flushed before entering <think> (and not dropped if finish() in think)
+    p_thk = Qwen4TokenStreamParser(tok, expect_think=False, stop_strs=["STOP"], parse_protocol=True)
+    ev_thk: list[tuple[str, object]] = []
+    for tid in tok.encode(f"abc{THINK_O}reason", allow_special=True):
+      ev_thk.extend(p_thk.feed_token(tid))
+    ev_thk.extend(p_thk.finish())
+    self.assertEqual("".join(v for k, v in ev_thk if k == "content"), "abc")
+    self.assertEqual("".join(v for k, v in ev_thk if k == "reasoning_content"), "reason")
+
+    # Stop matched right across <think> boundary stops instead of entering think
+    p_thk2 = Qwen4TokenStreamParser(tok, expect_think=False, stop_strs=["STOP"], parse_protocol=True)
+    ev_thk2: list[tuple[str, object]] = []
+    for piece in ("alpha STOP", THINK_O, "ignored"):
+      for tid in tok.encode(piece, allow_special=True):
+        ev_thk2.extend(p_thk2.feed_token(tid))
+    ev_thk2.extend(p_thk2.finish())
+    self.assertTrue(p_thk2.hit_stop)
+    self.assertEqual("".join(v for k, v in ev_thk2 if k == "content"), "alpha ")
+    self.assertEqual("".join(v for k, v in ev_thk2 if k == "reasoning_content"), "")
 
 
 class TestQwen4ServerHTTP(unittest.TestCase):
@@ -1890,6 +1914,52 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       engine.close()
       model.close()
       ple_bin.unlink(missing_ok=True)
+
+  def test_10_min_p_one_and_prefix_cache_default_cap(self):
+    import math
+
+    logits = np.array([math.log(0.8), math.log(0.2)], dtype=np.float32)
+    idx_f, probs_f = _filtered_distribution(logits, temperature=1.0, top_p=1.0, top_k=0, min_p=1.0)
+    self.assertEqual(idx_f.tolist(), [0])
+    self.assertAlmostEqual(float(probs_f[0]), 1.0, places=6)
+
+    top_v = np.array([math.log(0.8), math.log(0.2)], dtype=np.float32)
+    top_i = np.array([10, 20], dtype=np.int32)
+    idx_tk, probs_tk = _filtered_distribution_from_topk(top_v, top_i, temperature=1.0, top_p=1.0, top_k=2, min_p=1.0)
+    self.assertEqual(idx_tk.tolist(), [10])
+    self.assertAlmostEqual(float(probs_tk[0]), 1.0, places=6)
+
+    l_i, l_p = _filtered_lists_from_topk(top_v, top_i, temperature=1.0, top_p=1.0, top_k=2, min_p=1.0)
+    self.assertEqual(l_i, [10])
+    self.assertAlmostEqual(l_p[0], 1.0, places=6)
+
+    lib = _load_ple_fast_lib()
+    c_ids = np.empty((2,), dtype=np.int64)
+    c_probs = np.empty((2,), dtype=np.float64)
+    n_c = int(lib.q4_filtered_topk_probs(
+      top_v.ctypes.data, top_i.ctypes.data, 2,
+      1.0, 1.0, 1.0, c_ids.ctypes.data, c_probs.ctypes.data,
+    ))
+    self.assertEqual(n_c, 1)
+    self.assertEqual(int(c_ids[0]), 10)
+
+    # Exact tie keeps both tokens even at min_p=1.0
+    tie_v = np.array([1.0, 1.0], dtype=np.float32)
+    tie_l_i, tie_l_p = _filtered_lists_from_topk(tie_v, top_i, temperature=1.0, top_p=1.0, top_k=2, min_p=1.0)
+    self.assertEqual(tie_l_i, [10, 20])
+    self.assertAlmostEqual(sum(tie_l_p), 1.0, places=6)
+
+    # Default prefix cache cap raised to 6 GiB (covers 256K FP16 KV + DFlash2 ~5.23 GiB)
+    self.assertEqual(PrefixCheckpointCache(max_checkpoints=1).max_bytes, 6 * 1024**3)
+    self.assertEqual(RadixPrefixCache(max_checkpoints=1).max_bytes, 6 * 1024**3)
+    ssd_dir = Path(__file__).resolve().parent / ".test_scratch" / "test_server_ssd_cap"
+    shutil.rmtree(ssd_dir, ignore_errors=True)
+    pc_ssd = PrefixCheckpointCache(max_checkpoints=4, max_bytes=4 * 1024**3, ssd_dir=ssd_dir, ssd_max_bytes=8 * 1024**3)
+    try:
+      self.assertEqual(pc_ssd.capture_limit_bytes, 12 * 1024**3)
+    finally:
+      pc_ssd.close()
+      shutil.rmtree(ssd_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

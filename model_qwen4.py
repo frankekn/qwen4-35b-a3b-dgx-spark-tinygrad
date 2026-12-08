@@ -46,6 +46,7 @@ from cuda_kernels_qwen4 import (
   cuda_bf16_linear,
   cuda_bf16_ple_decode,
   cuda_bf16_router_bm4,
+  cuda_bf16_router_tc,
   cuda_causal_conv1d_silu_inplace,
   cuda_causal_conv1d_silu_verify_batch,
   cuda_causal_conv1d_silu_verify_tree,
@@ -110,6 +111,8 @@ from cuda_kernels_qwen4 import (
   cuda_rmsnorm_1d,
   cuda_rmsnorm_gated_sigmoid,
   cuda_router_topk,
+  cuda_router_topk_group_sort_compact,
+  cuda_router_topk_group_sort_tiles_xbf16,
   cuda_taps_tree_commit,
   cuda_topk_batch_f32,
   cuda_write_tap_slice_bf16,
@@ -218,7 +221,7 @@ def _filtered_distribution(
     return np.array([int(np.argmax(x))], dtype=np.int64), np.array([1.0], dtype=np.float64)
   probs /= s
 
-  if 0.0 < min_p < 1.0:
+  if 0.0 < min_p <= 1.0:
     p_max = float(np.max(probs))
     mask = probs >= (float(min_p) * p_max)
     if np.any(mask):
@@ -290,7 +293,7 @@ def _filtered_distribution_from_topk(
   if not math.isfinite(s) or s <= 0.0:
     return np.array([int(idx[0])], dtype=np.int64), np.array([1.0], dtype=np.float64)
   probs /= s
-  if 0.0 < min_p < 1.0:
+  if 0.0 < min_p <= 1.0:
     mask = probs >= (float(min_p) * float(probs[0]))
     if mask.any():
       idx = idx[mask]
@@ -336,7 +339,7 @@ def _filtered_lists_from_topk(
     return [int(i_list[0])], [1.0]
   inv_s = 1.0 / s
   probs = [e * inv_s for e in exps]
-  if 0.0 < min_p < 1.0:
+  if 0.0 < min_p <= 1.0:
     thresh = float(min_p) * probs[0]
     filt = [(idx_v, p_v) for idx_v, p_v in zip(i_list, probs) if p_v >= thresh]
     if filt:
@@ -1049,6 +1052,9 @@ class PrefixCheckpoint:
   dflash2_ring_from: int = 0
   dflash2_ring_end: int = 0
   last_hyper_x: np.ndarray | None = None
+  rope_delta: int = 0
+  rope_tail_cos: np.ndarray | None = None
+  rope_tail_sin: np.ndarray | None = None
   nbytes: int = 0
   kv_format: str = "fp16"
   kv_k_scales: dict[int, np.ndarray] | None = None
@@ -1071,7 +1077,7 @@ class PrefixCheckpointCache(RadixPrefixCache):
   def __init__(
     self,
     max_checkpoints: int = 48,
-    max_bytes: int = 4 * 1024**3,
+    max_bytes: int = 6 * 1024**3,
     ssd_dir: str | Path | None = None,
     ssd_max_bytes: int = 0,
   ):
@@ -1204,10 +1210,11 @@ def _u8_tensor_from_bytes(raw: bytes, shape: tuple[int, ...], device: str = "CUD
   return Tensor(arr, dtype=dtypes.uint8, device=device).realize()
 
 
-def _mxfp8_linear(x: Tensor, w_u8: Tensor, s_u8: Tensor, pos_buf: Tensor | None = None) -> Tensor:
+def _mxfp8_linear(x: Tensor, w_u8: Tensor, s_u8: Tensor, pos_buf: Tensor | None = None,
+                  prefer_bf16tc: bool = False) -> Tensor:
   orig = x.shape[:-1]
   x2 = x.reshape(-1, int(x.shape[-1]))
-  y = cuda_mxfp8_dense_gemm(w_u8, s_u8, x2, pos_buf=pos_buf)
+  y = cuda_mxfp8_dense_gemm(w_u8, s_u8, x2, pos_buf=pos_buf, prefer_bf16tc=prefer_bf16tc)
   return y.reshape(*orig, int(w_u8.shape[0]))
 
 
@@ -1519,6 +1526,8 @@ class Qwen4TinygradModel:
     self.rope_sin: Tensor = Tensor.zeros((1,), dtype=dtypes.float32, device=device).realize()
     self._slot_rope_dirty: list[bool] = []
     self._slot_rope_deltas: list[int] = []
+    self._slot_rope_written_end: list[int] = []
+    self._slot_rope_dirty_end: list[int] = []
 
     self._decode_runner: Qwen4DecodeGraphRunner | None = None
     self._decode_jit: TinyJit | None = None
@@ -1822,9 +1831,11 @@ class Qwen4TinygradModel:
     else:
       for s in range(min(batch_size, len(self._slot_rope_dirty))):
         if self._slot_rope_dirty[s]:
-          self._write_rope_segment(s, 0, self._base_rope_cos_np, self._base_rope_sin_np)
+          self._reset_slot_rope(s)
     self._slot_rope_dirty = [False for _ in range(batch_size)]
     self._slot_rope_deltas = [0 for _ in range(batch_size)]
+    self._slot_rope_written_end = [0 for _ in range(batch_size)]
+    self._slot_rope_dirty_end = [0 for _ in range(batch_size)]
 
   def attach_vision(self, vision: Qwen4VisionModel) -> Qwen4VisionModel:
     """Attach a loaded `Qwen4VisionModel` and ensure per-slot RoPE tables when `batch_size > 1`."""
@@ -1853,7 +1864,6 @@ class Qwen4TinygradModel:
       dev = Device[self.device]
       stream = dev.streams[0]
       _cuda_check(_cuda.cuCtxSetCurrent(dev.context))
-      _cuda_check(_cuda.cuStreamSynchronize(stream))
       _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(int(self.rope_cos.uop.buffer._buf) + byte_off, cos_c.ctypes.data, int(cos_c.nbytes), stream))
       _cuda_check(_cuda.cuMemcpyHtoDAsync_v2(int(self.rope_sin.uop.buffer._buf) + byte_off, sin_c.ctypes.data, int(sin_c.nbytes), stream))
       _cuda_check(_cuda.cuStreamSynchronize(stream))
@@ -1870,12 +1880,48 @@ class Qwen4TinygradModel:
     self.rope_cos.assign(Tensor(cos_full, dtype=dtypes.float32, device=self.device)).realize()
     self.rope_sin.assign(Tensor(sin_full, dtype=dtypes.float32, device=self.device)).realize()
 
+  def _compute_shifted_base_rope(self, start_rope_pos: int, length: int) -> tuple[np.ndarray, np.ndarray]:
+    if length <= 0:
+      rdim = int(self.cfg.rope_dim)
+      return np.empty((0, rdim), dtype=np.float32), np.empty((0, rdim), dtype=np.float32)
+    s = int(start_rope_pos)
+    e = s + int(length)
+    if s >= 0 and e <= self.cfg.max_context:
+      return self._base_rope_cos_np[s:e], self._base_rope_sin_np[s:e]
+    pos_tail = np.arange(s, e, dtype=np.float64)
+    freqs = np.outer(pos_tail, self._inv_freq_f64)
+    return (
+      np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32),
+      np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32),
+    )
+
+  def _ensure_slot_rope_ready(self, slot: int, needed_end: int) -> None:
+    dirty = getattr(self, "_slot_rope_dirty", None)
+    if not dirty or slot >= len(dirty) or not dirty[slot]:
+      return
+    need = min(int(needed_end), self.cfg.max_context)
+    cur = int(self._slot_rope_written_end[slot])
+    if need <= cur:
+      return
+    new_end = min(self.cfg.max_context, max(need, cur + 2048))
+    delta = int(self._slot_rope_deltas[slot])
+    tail_cos, tail_sin = self._compute_shifted_base_rope(cur + delta, new_end - cur)
+    self._write_rope_segment(slot, cur, tail_cos, tail_sin)
+    self._slot_rope_written_end[slot] = new_end
+    if new_end > self._slot_rope_dirty_end[slot]:
+      self._slot_rope_dirty_end[slot] = new_end
+
   def _reset_slot_rope(self, slot: int) -> None:
     if not self._slot_rope_dirty[slot]:
       return
-    self._write_rope_segment(slot, 0, self._base_rope_cos_np, self._base_rope_sin_np)
+    dirty_end = int(self._slot_rope_dirty_end[slot])
+    if dirty_end <= 0 or dirty_end > self.cfg.max_context:
+      dirty_end = self.cfg.max_context
+    self._write_rope_segment(slot, 0, self._base_rope_cos_np[:dirty_end], self._base_rope_sin_np[:dirty_end])
     self._slot_rope_dirty[slot] = False
     self._slot_rope_deltas[slot] = 0
+    self._slot_rope_written_end[slot] = 0
+    self._slot_rope_dirty_end[slot] = 0
 
   def _set_slot_mrope(
     self,
@@ -1891,20 +1937,35 @@ class Qwen4TinygradModel:
     assert 0 <= start_pos and end_pos <= self.cfg.max_context
     if next_rope_pos is None:
       next_rope_pos = end_pos
-    self._write_rope_segment(slot, int(start_pos), mrope_cos, mrope_sin)
+    delta = int(next_rope_pos) - end_pos
     rem = self.cfg.max_context - end_pos
-    if rem > 0 and (int(next_rope_pos) != end_pos or self._slot_rope_dirty[slot]):
-      if int(next_rope_pos) >= 0 and int(next_rope_pos) + rem <= self.cfg.max_context:
-        tail_cos = self._base_rope_cos_np[int(next_rope_pos):int(next_rope_pos) + rem]
-        tail_sin = self._base_rope_sin_np[int(next_rope_pos):int(next_rope_pos) + rem]
+    if delta == 0 and not self._slot_rope_dirty[slot]:
+      self._write_rope_segment(slot, int(start_pos), mrope_cos, mrope_sin)
+      self._slot_rope_written_end[slot] = self.cfg.max_context
+      if end_pos > self._slot_rope_dirty_end[slot]:
+        self._slot_rope_dirty_end[slot] = end_pos
+    else:
+      tail_n = min(rem, 512)
+      if tail_n > 0:
+        tail_cos, tail_sin = self._compute_shifted_base_rope(int(next_rope_pos), tail_n)
+        cos_comb = np.concatenate([np.ascontiguousarray(mrope_cos, dtype=np.float32), tail_cos], axis=0)
+        sin_comb = np.concatenate([np.ascontiguousarray(mrope_sin, dtype=np.float32), tail_sin], axis=0)
+        self._write_rope_segment(slot, int(start_pos), cos_comb, sin_comb)
       else:
-        pos_tail = np.arange(int(next_rope_pos), int(next_rope_pos) + rem, dtype=np.float64)
-        freqs = np.outer(pos_tail, self._inv_freq_f64)
-        tail_cos = np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32)
-        tail_sin = np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32)
-      self._write_rope_segment(slot, end_pos, tail_cos, tail_sin)
+        self._write_rope_segment(slot, int(start_pos), mrope_cos, mrope_sin)
+      written_end = end_pos + tail_n
+      self._slot_rope_written_end[slot] = written_end
+      if written_end > self._slot_rope_dirty_end[slot]:
+        self._slot_rope_dirty_end[slot] = written_end
     self._slot_rope_dirty[slot] = True
-    self._slot_rope_deltas[slot] = int(next_rope_pos) - end_pos
+    self._slot_rope_deltas[slot] = delta
+
+  def _invalidate_slot_last_hx(self, slot: int) -> None:
+    slot_hx = getattr(self, "_slot_last_hyper_x", None)
+    if slot_hx is not None and slot < len(slot_hx):
+      slot_hx[slot] = None
+    if slot == 0 and hasattr(self, "_last_hyper_x"):
+      self._last_hyper_x = None
 
   def encode_images_np(self, pixel_values: np.ndarray, image_grid_thw: np.ndarray) -> np.ndarray:
     """Run the loaded `Qwen4VisionModel` on preprocessed patches and return `(N_tokens, hidden_size)` float32."""
@@ -2424,7 +2485,8 @@ class Qwen4TinygradModel:
   def _qsa_forward(self, layer_idx: int, x: Tensor, w: QSAWeights, pos_buf: Tensor,
                    is_prefill_graph: bool = False, per_slot_pos: bool = False,
                    use_slot_id: bool | None = None, batch_meta: bool = False,
-                   tree_meta_buf: Tensor | None = None) -> Tensor:
+                   tree_meta_buf: Tensor | None = None,
+                   prefer_bf16tc: bool = False) -> Tensor:
     assert w.qkvi_fused is not None and w.o_proj is not None
     assert w.q_norm is not None and w.k_norm is not None and w.idx_q_norm is not None and w.idx_k_norm is not None
     cfg = self.cfg
@@ -2435,7 +2497,8 @@ class Qwen4TinygradModel:
       if use_slot_id is None else bool(use_slot_id)
     )
 
-    fused_qkvi = _mxfp8_linear(x, w.qkvi_fused.w, w.qkvi_fused.s, pos_buf=(pos_buf if is_prefill_graph else None))
+    fused_qkvi = _mxfp8_linear(x, w.qkvi_fused.w, w.qkvi_fused.s, pos_buf=(pos_buf if is_prefill_graph else None),
+                               prefer_bf16tc=prefer_bf16tc)
     if tree_meta_buf is not None:
       assert batch_meta and not is_prefill_graph and not per_slot_pos and layer_idx in self._tree_ikv_bufs
       q, gate, iq, kv_k_after, kv_v_after, tikv_after, k_sc_after, v_sc_after = cuda_qsa_prep_and_cache_update_fused_tree(
@@ -2468,7 +2531,7 @@ class Qwen4TinygradModel:
         block_topk=cfg.indexer_budget // cfg.indexer_compress_ratio,
         kv_k_scales=k_sc_after, kv_v_scales=v_sc_after,
       )
-      return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=None)
+      return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
     if self.kv_format == "nvfp4":
       q, gate, iq, kv_k_after, kv_v_after, idx_k_ring_after, k_sc_after, v_sc_after = cuda_qsa_prep_and_cache_update_fused_nvfp4(
         fused_qkvi, w.q_norm, w.k_norm, w.idx_q_norm,
@@ -2520,7 +2583,8 @@ class Qwen4TinygradModel:
       use_slot_id=use_slot_id_eff, per_slot_pos=per_slot_pos, batch_meta=batch_meta,
       kv_k_scales=k_sc_after, kv_v_scales=v_sc_after,
     )
-    return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=(pos_buf if is_prefill_graph else None))
+    return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=(pos_buf if is_prefill_graph else None),
+                         prefer_bf16tc=prefer_bf16tc)
 
   def _moe_forward(self, layer_idx: int, x: Tensor, w: MoEWeights, pos_buf: Tensor,
                    is_prefill_graph: bool = False) -> Tensor:
@@ -2915,7 +2979,7 @@ class Qwen4TinygradModel:
       self._sync_cuda_safe()
 
   def _moe_forward_verify(self, layer_idx: int, x: Tensor, w: MoEWeights, pos_buf: Tensor,
-                          batch_meta: bool = False) -> Tensor:
+                          batch_meta: bool = False, prefer_bf16tc: bool = False) -> Tensor:
     assert w.sh_gu_fused is not None and w.sh_down is not None and w.router_sh_w is not None
     assert w.gate_exps is not None and w.up_exps is not None and w.down_exps is not None
     cfg = self.cfg
@@ -2925,19 +2989,23 @@ class Qwen4TinygradModel:
     K = cfg.num_experts_per_tok
     x2 = x.reshape(M, D)
 
-    sh_mid = cuda_mxfp8_gate_up_silu(w.sh_gu_fused.w, w.sh_gu_fused.s, x2, pos_buf=None)
-    sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=None)
-    if 13 <= M <= 16 and D % 256 == 0:
+    m_tc_min = 9 if prefer_bf16tc else 13
+    sh_mid = cuda_mxfp8_gate_up_silu(w.sh_gu_fused.w, w.sh_gu_fused.s, x2, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
+    sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
+    if max(m_tc_min, 12) <= M <= 32 and D % 256 == 0:
+      router_sh_logits = cuda_bf16_router_tc(w.router_sh_w, x2)
+    elif m_tc_min <= M <= 11 and D % 256 == 0:
       router_sh_logits = cuda_bf16_router_bm4(w.router_sh_w, x2)
     else:
       router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
-    sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
 
-    if M >= 13 and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
-      pb_sort = None if batch_meta else pos_buf
+    pb_sort = None if batch_meta else pos_buf
+    if M >= m_tc_min and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
       tile_m = 16 if M <= 16 else (32 if M <= 32 else 64)
-      if pb_sort is None and tile_m in (16, 32) and E == 256 and D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
-        sp_t, tm_t, tc_t, x_bf16 = cuda_moe_group_sort_tiles_xbf16(sel_t, x2, E=E, K=K, M=M, tile_m=tile_m)
+      if pb_sort is None and tile_m in (16, 32) and E == 256 and K == 8 and D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
+        weights_t, sp_t, tm_t, tc_t, x_bf16 = cuda_router_topk_group_sort_tiles_xbf16(
+          router_sh_logits, x2, E=E, K=K, M=M, tile_m=tile_m, norm_topk=cfg.norm_topk_prob,
+        )
         mid = cuda_nvfp4_moe_splitgu_bf16tc(
           w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
           w.up_exps.w, w.up_exps.s, w.up_exps.s2,
@@ -2948,6 +3016,7 @@ class Qwen4TinygradModel:
           mid, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
         )
       else:
+        sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
         sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
         mid = cuda_nvfp4_moe_tiled_bf16tc_gu(
           w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -2958,8 +3027,21 @@ class Qwen4TinygradModel:
           w.down_exps.w, w.down_exps.s, w.down_exps.s2,
           mid, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
         )
+    elif 2 <= M <= 32 and (pb_sort is None or not self.verify_moe_grouped) and E == 256 and K == 8:
+      weights_t, act_e, act_off, sorted_a = cuda_router_topk_group_sort_compact(
+        router_sh_logits, E=E, K=K, M=M, norm_topk=cfg.norm_topk_prob,
+      )
+      mid = cuda_nvfp4_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
+        w.up_exps.w, w.up_exps.s, w.up_exps.s2,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_nvfp4_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, w.down_exps.s2,
+        mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
     elif self.verify_moe_grouped:
-      pb_sort = None if batch_meta else pos_buf
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
       act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, pb_sort, E=E, K=K, M=M)
       mid = cuda_nvfp4_moe_compact_gu_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -2971,6 +3053,7 @@ class Qwen4TinygradModel:
         mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
       )
     elif 2 <= M <= 32:
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
       act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, None, E=E, K=K, M=M)
       mid = cuda_nvfp4_moe_compact_gu_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
@@ -2982,6 +3065,7 @@ class Qwen4TinygradModel:
         mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
       )
     else:
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
       mid = cuda_nvfp4_moe_gate_up_silu(
         w.gate_exps.w, w.gate_exps.s, w.gate_exps.s2,
         w.up_exps.w, w.up_exps.s, w.up_exps.s2,
@@ -3053,7 +3137,7 @@ class Qwen4TinygradModel:
     h_v = cfg.linear_num_value_heads
     total_dim = conv_dim + v_dim + 2 * h_v
 
-    fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=None)
+    fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=None, prefer_bf16tc=use_ro_gdn)
     rec_base_after: Tensor | None = None
     if tree_meta_buf is not None:
       assert use_ro_gdn and gdn_prev_meta_buf is not None
@@ -3095,7 +3179,7 @@ class Qwen4TinygradModel:
     gated = cuda_rmsnorm_gated_sigmoid(
       core, fused, w.norm_w, eps=cfg.rms_norm_eps, z_stride=total_dim, z_offset=conv_dim, pos_buf=None,
     )
-    return _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, pos_buf=None), conv_st_after, rec_st_after, rec_base_after
+    return _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, pos_buf=None, prefer_bf16tc=use_ro_gdn), conv_st_after, rec_st_after, rec_base_after
 
   def _run_layers_verify_batch(
     self,
@@ -3154,12 +3238,13 @@ class Qwen4TinygradModel:
         assert layer.qsa is not None
         sub = self._qsa_forward(
           i, mixed, layer.qsa, meta_buf, is_prefill_graph=False, batch_meta=True, tree_meta_buf=tree_meta_buf,
+          prefer_bf16tc=use_ro_gdn,
         )
       hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w)
 
       mixed_m, inj_m = self._gated_residual_pre(hyper_x, layer.mlp_hc, pos_buf=None, pre_normed_xn=mlp_xn)
       assert inj_m is not None
-      moe_out = self._moe_forward_verify(i, mixed_m, layer.moe, meta_buf, batch_meta=True)
+      moe_out = self._moe_forward_verify(i, mixed_m, layer.moe, meta_buf, batch_meta=True, prefer_bf16tc=use_ro_gdn)
       if i + 1 < end_layer:
         next_norm_w = None if (self.layers[i + 1].ple is not None) else self.layers[i + 1].attn_hc.hc_norm_w
       else:
@@ -4084,6 +4169,7 @@ class Qwen4TinygradModel:
     )
     tok_i = int(token_id)
     pos_i = int(self.seq_positions[slot])
+    self._ensure_slot_rope_ready(slot, pos_i + 1)
     emb_np = self._embed_np(np.asarray([[tok_i]], dtype=np.int64))
     logits_np: np.ndarray | None = None
 
@@ -4139,6 +4225,7 @@ class Qwen4TinygradModel:
       self.seq_pos = self.seq_positions[0]
     self.token_histories[slot].append(tok_i)
     self._slot_mtp_synced_pos[slot] = -1
+    self._invalidate_slot_last_hx(slot)
     return next_tok, (logits_np.reshape(-1) if logits_np is not None else None)
 
   def decode_slots_batch_step(
@@ -4164,6 +4251,7 @@ class Qwen4TinygradModel:
       assert self.seq_positions[sid] < self.cfg.max_context, (
         f"Slot {sid} exceeded max_context={self.cfg.max_context}"
       )
+      self._ensure_slot_rope_ready(sid, int(self.seq_positions[sid]) + 1)
 
     b_eff = 2 if (n_act <= 2 and self.batch_size >= 2) else self.batch_size
     padded_sids = [int(s) for s in slot_ids] + [0] * (b_eff - n_act)
@@ -4241,6 +4329,7 @@ class Qwen4TinygradModel:
       self.seq_positions[sid] += 1
       self.token_histories[sid].append(int(tok))
       self._slot_mtp_synced_pos[sid] = -1
+      self._invalidate_slot_last_hx(sid)
     self.seq_pos = self.seq_positions[0]
     return next_toks, topk_pair, logits_out
 
@@ -4361,6 +4450,8 @@ class Qwen4TinygradModel:
         self._set_slot_mrope(slot, mrope_cos, mrope_sin, next_rope_pos=next_rope_pos, start_pos=base_pos)
       elif reset_slot and self._slot_rope_dirty[slot]:
         self._reset_slot_rope(slot)
+    elif (not reset_slot) and mrope_cos is None:
+      self._ensure_slot_rope_ready(slot, base_pos + T)
 
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
@@ -4624,6 +4715,8 @@ class Qwen4TinygradModel:
           self._set_slot_mrope(slot, mrope_cos, mrope_sin, next_rope_pos=next_rope_pos, start_pos=base_pos)
         elif reset_slot and self._slot_rope_dirty[slot]:
           self._reset_slot_rope(slot)
+      elif mrope_cos is None and (not reset_slot):
+        self._ensure_slot_rope_ready(slot, base_pos + T)
 
     do_mtp_sync = bool(sync_mtp and self.mtp is not None)
     do_df2_sync = bool(sync_dflash2 and self.dflash2 is not None)
@@ -4762,6 +4855,7 @@ class Qwen4TinygradModel:
     for b in range(B):
       if active[b]:
         assert self.seq_positions[b] < self.cfg.max_context, f"Slot {b} exceeded max_context={self.cfg.max_context}"
+        self._ensure_slot_rope_ready(b, int(self.seq_positions[b]) + 1)
         slot_positions.append(int(self.seq_positions[b]))
         safe_toks.append(int(token_ids[b]))
       else:
@@ -4829,6 +4923,7 @@ class Qwen4TinygradModel:
         self.seq_positions[b] += 1
         self.token_histories[b].append(int(token_ids[b]))
         self._slot_mtp_synced_pos[b] = -1
+        self._invalidate_slot_last_hx(b)
     self.seq_pos = self.seq_positions[0]
     return next_toks, logits_np
 
@@ -4853,7 +4948,7 @@ class Qwen4TinygradModel:
     t_pf1 = time.perf_counter()
 
     generated: list[list[int]] = [[t] for t in cur_toks]
-    active: list[bool] = [t not in stop for t in cur_toks]
+    active: list[bool] = [(t not in stop) and (self.seq_positions[b] < self.cfg.max_context) for b, t in enumerate(cur_toks)]
     step_times: list[float] = []
     step_active_counts: list[int] = []
     ple_times: list[float] = []
@@ -4875,7 +4970,7 @@ class Qwen4TinygradModel:
           nt = int(next_toks[b])
           generated[b].append(nt)
           cur_toks[b] = nt
-          if nt in stop:
+          if nt in stop or self.seq_positions[b] >= self.cfg.max_context:
             active[b] = False
 
     pf_s = t_pf1 - t_pf0
@@ -4924,6 +5019,7 @@ class Qwen4TinygradModel:
       self.reset(B)
     else:
       self.sync_state_slot_to_zero()
+      self._ensure_slot_rope_ready(0, base_pos + T)
 
     if T == 1 and self.use_cuda_graph and self.mtp is None:
       runner = self._ensure_decode_runner()
@@ -4943,6 +5039,7 @@ class Qwen4TinygradModel:
       self.seq_pos += 1
       self.seq_positions[0] = self.seq_pos
       self.token_histories[0].append(tok)
+      self._invalidate_slot_last_hx(0)
       return runner.logits_buf
 
     if self.use_cuda_graph:
@@ -5181,6 +5278,7 @@ class Qwen4TinygradModel:
       assert self.seq_positions[sid] + self.t_v <= self.cfg.max_context, (
         f"Slot {sid} exceeded max_context={self.cfg.max_context}"
       )
+      self._ensure_slot_rope_ready(sid, int(self.seq_positions[sid]) + self.t_v)
 
     if n_act == 1:
       b_eff = 1
@@ -5356,6 +5454,7 @@ class Qwen4TinygradModel:
       self._mtp_base_positions[sid] = prev_seq_pos
       self._mtp_prev_emitted_slots[sid] = emitted
       self._slot_mtp_synced_pos[sid] = -1
+      self._invalidate_slot_last_hx(sid)
       if sid == 0:
         self.seq_pos = self.seq_positions[0]
       emitted_by_slot[sid] = emitted
@@ -5442,6 +5541,9 @@ class Qwen4TinygradModel:
       df = self.dflash2
       ring_rows = pos if (pos < df.win and df.ring_from[slot] == 0) else df.win
       nbytes += df.n_layers * 2 * ring_rows * df.kv_heads * df.head_dim * 2
+
+    if slot < len(self._slot_rope_dirty) and self._slot_rope_dirty[slot]:
+      nbytes += 2 * min(pos, max(tail, 1)) * cfg.rope_dim * 4
 
     return nbytes
 
@@ -5535,6 +5637,10 @@ class Qwen4TinygradModel:
     df2_ring_arr: np.ndarray | None = None
     df2_ring_from = 0
     df2_ring_end = 0
+    rope_dirty = bool(slot < len(self._slot_rope_dirty) and self._slot_rope_dirty[slot])
+    rope_delta = int(self._slot_rope_deltas[slot]) if rope_dirty else 0
+    rope_tail_cos: np.ndarray | None = None
+    rope_tail_sin: np.ndarray | None = None
 
     try:
       for li, st in self.gdn_conv_states.items():
@@ -5677,6 +5783,19 @@ class Qwen4TinygradModel:
         df2_ring_end = int(df.ring_end[slot])
         nbytes += df2_ring_arr.nbytes
 
+      if rope_dirty:
+        r_tail_n = min(pos, max(tail, 1))
+        rdim = int(cfg.rope_dim)
+        rope_tail_cos = np.empty((r_tail_n, rdim), dtype=np.float32)
+        rope_tail_sin = np.empty((r_tail_n, rdim), dtype=np.float32)
+        rc_base = int(self.rope_cos.uop.buffer._buf)
+        rs_base = int(self.rope_sin.uop.buffer._buf)
+        row_base = (slot * max_ctx + (pos - r_tail_n)) if self.rope_cos.ndim == 3 else (pos - r_tail_n)
+        rope_off_b = row_base * rdim * 4
+        _enqueue_d2h(rc_base + rope_off_b, rope_tail_cos)
+        _enqueue_d2h(rs_base + rope_off_b, rope_tail_sin)
+        nbytes += rope_tail_cos.nbytes + rope_tail_sin.nbytes
+
       _flush_d2h()
     finally:
       if dma_in_flight:
@@ -5708,6 +5827,9 @@ class Qwen4TinygradModel:
       kv_v_scales=kv_v_scales,
       mtp_kv_k_scales=mtp_kv_ks_arr,
       mtp_kv_v_scales=mtp_kv_vs_arr,
+      rope_delta=rope_delta,
+      rope_tail_cos=rope_tail_cos,
+      rope_tail_sin=rope_tail_sin,
     )
 
   def restore_slot_checkpoint(
@@ -5737,6 +5859,28 @@ class Qwen4TinygradModel:
     self._dflash2_active_slots[slot] = False
     if self._slot_rope_dirty[slot]:
       self._reset_slot_rope(slot)
+    ckpt_rdelta = int(getattr(ckpt, "rope_delta", 0))
+    ckpt_rcos = getattr(ckpt, "rope_tail_cos", None)
+    ckpt_rsin = getattr(ckpt, "rope_tail_sin", None)
+    if ckpt_rdelta != 0 or ckpt_rcos is not None:
+      win_n = min(self.cfg.max_context - pos, 512)
+      r_tail_n = int(ckpt_rcos.shape[0]) if (ckpt_rcos is not None and ckpt_rsin is not None) else 0
+      if win_n > 0:
+        t_cos, t_sin = self._compute_shifted_base_rope(pos + ckpt_rdelta, win_n)
+        if r_tail_n > 0:
+          cos_c = np.concatenate([np.ascontiguousarray(ckpt_rcos, dtype=np.float32), t_cos], axis=0)
+          sin_c = np.concatenate([np.ascontiguousarray(ckpt_rsin, dtype=np.float32), t_sin], axis=0)
+          self._write_rope_segment(slot, pos - r_tail_n, cos_c, sin_c)
+        else:
+          self._write_rope_segment(slot, pos, t_cos, t_sin)
+      elif r_tail_n > 0:
+        assert ckpt_rcos is not None and ckpt_rsin is not None
+        self._write_rope_segment(slot, pos - r_tail_n, ckpt_rcos, ckpt_rsin)
+      written_end = pos + win_n
+      self._slot_rope_dirty[slot] = True
+      self._slot_rope_deltas[slot] = ckpt_rdelta
+      self._slot_rope_written_end[slot] = written_end
+      self._slot_rope_dirty_end[slot] = max(int(self._slot_rope_dirty_end[slot]), written_end)
 
     dev = Device[self.device]
     stream = dev.streams[0]
@@ -5946,21 +6090,37 @@ class Qwen4TinygradModel:
     acc_counts: list[int] = []
     emit_counts: list[int] = []
 
+    hit_stop = False
     if first_tok not in stop and max_new_tokens > 1:
-      self.seed_mtp(first_tok)
-      while len(generated) < max_new_tokens:
-        if self.seq_pos + self.t_v > self.cfg.max_context:
-          break
-        emitted, n_acc, timing = self.mtp_decode_step()
-        step_times.append(timing["step_s"])
-        draft_times.append(timing["draft_s"])
-        ple_times.append(timing["ple_overlap_s"])
-        vpost_times.append(timing["verify_post_s"])
-        acc_counts.append(n_acc)
+      if self.seq_pos + self.t_v <= self.cfg.max_context:
+        self.seed_mtp(first_tok)
+        while len(generated) < max_new_tokens:
+          if self.seq_pos + self.t_v > self.cfg.max_context:
+            break
+          emitted, n_acc, timing = self.mtp_decode_step()
+          step_times.append(timing["step_s"])
+          draft_times.append(timing["draft_s"])
+          ple_times.append(timing["ple_overlap_s"])
+          vpost_times.append(timing["verify_post_s"])
+          acc_counts.append(n_acc)
 
-        added, hit_stop = _append_step_tokens(generated, emitted, stop, max_new_tokens)
-        emit_counts.append(added)
-        if hit_stop:
+          added, hit_stop = _append_step_tokens(generated, emitted, stop, max_new_tokens)
+          emit_counts.append(added)
+          if hit_stop:
+            break
+      while (not hit_stop) and len(generated) < max_new_tokens and self.seq_pos < self.cfg.max_context:
+        ts0 = time.perf_counter()
+        nt, _ = self.decode_slot_step(0, generated[-1], return_logits=False)
+        ts1 = time.perf_counter()
+        step_times.append(ts1 - ts0)
+        draft_times.append(0.0)
+        ple_times.append(self._last_ple_wall_s)
+        vpost_times.append(self._last_post_ple_s)
+        acc_counts.append(0)
+        generated.append(nt)
+        emit_counts.append(1)
+        if nt in stop:
+          hit_stop = True
           break
 
     pf_s = t_pf1 - t_pf0
@@ -6019,6 +6179,8 @@ class Qwen4TinygradModel:
   ) -> tuple[dict[int, list[int]], dict[int, int], dict[str, float]]:
     cur_tv_i = int(cur_tv)
     assert self.dflash2 is not None and self.dflash2.block_size == 8 and cur_tv_i in (4, 8) and self.t_v >= cur_tv_i
+    for r_i, sid in enumerate(slot_ids):
+      self._ensure_slot_rope_ready(sid, int(padded_anchors[r_i]) + cur_tv_i)
     df = self.dflash2
     b_eff = len(padded_sids)
     n_act = len(slot_ids)
@@ -6100,7 +6262,14 @@ class Qwen4TinygradModel:
         self.ple_storage.cancel_spec_prefetch()
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
-    need_prop_host = bool(is_native_tree and (not can_dev_acc) and any_sampled)
+    want_ple_spec = bool(
+      is_native_tree
+      and self.use_cuda_graph
+      and self.ple_storage is not None
+      and self.ple_meta is not None
+      and ple_prev_arr is not None
+    )
+    need_prop_host = bool(is_native_tree and (((not can_dev_acc) and any_sampled) or want_ple_spec))
     draft_kw: dict[str, Any] = {}
     if is_native_tree:
       draft_kw["on_gpu_launched"] = _on_draft_launched
@@ -6139,6 +6308,21 @@ class Qwen4TinygradModel:
 
     gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
     use_col0 = pend_buf if pend_ok else None
+    spec_cb = None
+    if want_ple_spec and cids_np is not None and cprobs_np is not None:
+      assert self.ple_storage is not None and self.ple_meta is not None and ple_prev_arr is not None
+      spec_budget = (1024 if cur_tv_i >= 6 else 768) if b_eff >= 4 else (384 if b_eff >= 2 else 256)
+      ple_st = self.ple_storage
+      ple_m = self.ple_meta
+
+      def _on_vpost_launched_tree() -> None:
+        ple_st.submit_spec_prefetch(
+          cand_arr, cids_np, cprobs_np, ple_prev_arr,
+          ple_m["eos"], ple_m["multipliers"], ple_m["sizes"], ple_m["offsets"],
+          budget=spec_budget, parents_arr=parents_arr,
+        )
+
+      spec_cb = _on_vpost_launched_tree
 
     if can_dev_acc:
       assert v_runner is not None and vpre_jit is not None and vpost_jit is not None
@@ -6162,10 +6346,12 @@ class Qwen4TinygradModel:
           h_cand, parents_arr, out_ple, slot_ids=padded_sids, col0_buf=use_col0, prev_arr=ple_prev_arr,
         ),
         meta_preloaded=meta_preloaded,
-        on_vpost_launched=None,
+        on_vpost_launched=spec_cb,
         tree_meta=tmeta_arr,
         run_tree_commit_dev_fn=tcommit_dev_graph.run,
       )
+      if spec_cb is not None and self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
       for sid in slot_ids:
         self._gdn_pending.pop(sid, None)
       self._gdn_cache_bank = 1 - cur_bank
@@ -6194,6 +6380,7 @@ class Qwen4TinygradModel:
         self._mtp_base_positions[sid] = anchor
         self._mtp_prev_emitted_slots[sid] = emitted
         self._slot_mtp_synced_pos[sid] = -1
+        self._invalidate_slot_last_hx(sid)
         emitted_by_slot[sid] = emitted
         acc_by_slot[sid] = n_acc
 
@@ -6229,8 +6416,11 @@ class Qwen4TinygradModel:
         ),
         copy_outputs=False,
         meta_preloaded=meta_preloaded,
+        on_vpost_launched=spec_cb,
         tree_meta=tmeta_arr,
       )
+      if spec_cb is not None and self.ple_storage is not None:
+        self.ple_storage.cancel_spec_prefetch()
       ple_s = v_timing["ple_overlap_s"]
       vpost_s = v_timing["verify_post_s"]
       top_k_out = int(v_runner.top_k_out)
@@ -6380,6 +6570,7 @@ class Qwen4TinygradModel:
       f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={anchor}, cur_tv={cur_tv})"
     )
     prev_slot = int(self._mtp_slots[slot]) if self._mtp_active_slots[slot] else 0
+    self._ensure_slot_rope_ready(slot, anchor + cur_tv)
     if tree_mode:
       em_map, acc_map, t_info = self._dflash2_tree_step_common(
         [slot], [slot], [int(pending_tok)], [anchor], [prev_slot],
@@ -6501,6 +6692,7 @@ class Qwen4TinygradModel:
       self._mtp_base_positions[slot] = anchor
       self._mtp_prev_emitted_slots[slot] = emitted
       self._slot_mtp_synced_pos[slot] = -1
+      self._invalidate_slot_last_hx(slot)
 
       ti0 = time.perf_counter()
       df.record_ring_update([slot], [anchor], [n_keep])
@@ -6646,7 +6838,7 @@ class Qwen4TinygradModel:
     sync_commit: bool = False,
     tree_mode: bool = False,
   ) -> tuple[dict[int, list[int]], dict[int, int], dict[str, float]]:
-    """Run one lossless Multi-Way Batched DFlash2 draft + verify + commit step across active slots (B_eff in {1, 2, batch_size})."""
+    """Run one lossless Multi-Way Batched DFlash2 draft + verify + commit step across active slots (B_eff in {1, 2, 3, batch_size})."""
     assert self.dflash2 is not None
     df = self.dflash2
     n_act = len(slot_ids)
@@ -6662,11 +6854,15 @@ class Qwen4TinygradModel:
       assert int(self.seq_positions[sid]) + cur_tv <= self.cfg.max_context, (
         f"Slot {sid} exceeded max_context={self.cfg.max_context} (pos={self.seq_positions[sid]}, cur_tv={cur_tv})"
       )
+      if not tree_mode:
+        self._ensure_slot_rope_ready(sid, int(self.seq_positions[sid]) + cur_tv)
 
     if n_act == 1:
       b_eff = 1
     elif n_act == 2 and self.batch_size >= 2:
       b_eff = 2
+    elif n_act == 3 and self.batch_size >= 3:
+      b_eff = 3
     else:
       b_eff = self.batch_size
 
@@ -6865,6 +7061,7 @@ class Qwen4TinygradModel:
         self._mtp_base_positions[sid] = anchor
         self._mtp_prev_emitted_slots[sid] = emitted
         self._slot_mtp_synced_pos[sid] = -1
+        self._invalidate_slot_last_hx(sid)
         emitted_by_slot[sid] = emitted
         acc_by_slot[sid] = n_acc
 

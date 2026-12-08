@@ -252,8 +252,10 @@ class Qwen4TokenStreamParser:
         rem = self._dec(None)
         if rem:
           out.extend(self._emit_content_with_stop(rem, final=False))
-        self._dec = self.tok.stream_decoder()
-        self.in_think = True
+        if not self.hit_stop:
+          out.extend(self._emit_content_with_stop("", final=True))
+          self._dec = self.tok.stream_decoder()
+          self.in_think = True
         return out
 
     txt = self._dec(tid_i)
@@ -265,6 +267,8 @@ class Qwen4TokenStreamParser:
     out: list[tuple[str, typing.Any]] = []
     rem = self._dec(None)
     if self.in_think:
+      if self._stop_buf and not self.hit_stop:
+        out.extend(self._emit_content_with_stop("", final=True))
       if rem:
         out.append(("reasoning_content", rem))
     elif self.in_tool_call:
@@ -373,7 +377,7 @@ class Qwen4ServerEngine:
     default_top_k: int = 20,
     draft_lm_head_mode: str = "nvfp4",
     max_checkpoints: int = 48,
-    max_checkpoint_gb: float = 4.0,
+    max_checkpoint_gb: float = 6.0,
     min_prefix_cache_tokens: int = 64,
     prefix_ssd_dir: Path | None = None,
     prefix_ssd_gb: float = 0.0,
@@ -534,7 +538,7 @@ class Qwen4ServerEngine:
             tok_df = emitted[-1]
           self.model.sync_state_slot_to_base(0)
         if self.max_batch >= 2:
-          df2_bs = sorted({2, self.max_batch})
+          df2_bs = sorted({b for b in (2, 3, self.max_batch) if 2 <= b <= self.max_batch})
           b_tr_list = ((True, 4), (True, 8), (False, 4)) if self.dflash2_adaptive_tv else ((True, 8), (False, 4))
           for b_eff in df2_bs:
             sids = list(range(b_eff))
@@ -563,7 +567,7 @@ class Qwen4ServerEngine:
             tok_df = emitted[-1]
           self.model.sync_state_slot_to_base(0)
         if self.max_batch >= 2:
-          df2_bs = sorted({2, self.max_batch})
+          df2_bs = sorted({b for b in (2, 3, self.max_batch) if 2 <= b <= self.max_batch})
           batch_tvs = [4, 6, 8] if (self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8) else [4]
           for b_eff in df2_bs:
             sids = list(range(b_eff))
@@ -1080,7 +1084,7 @@ class Qwen4ServerEngine:
     if not self.prefix_cache.enabled:
       return
     try:
-      ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.max_bytes)
+      ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.capture_limit_bytes)
       if ckpt is not None:
         self.prefix_cache.put(ckpt, is_split=True)
     except Exception as e:
@@ -1107,7 +1111,7 @@ class Qwen4ServerEngine:
       and req.cached_tokens < len(req.prompt_ids)
     ):
       try:
-        ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.max_bytes)
+        ckpt = self.model.capture_slot_checkpoint(slot, max_bytes=self.prefix_cache.capture_limit_bytes)
         if ckpt is not None:
           self.prefix_cache.put(ckpt)
       except Exception as e:
@@ -1452,7 +1456,7 @@ class Qwen4ServerEngine:
           for s in df2_slots:
             req = self._active[s]
             params_by_slot[s] = self._spec_params_for(req)
-          b_key = 2 if len(df2_slots) == 2 else self.max_batch
+          b_key = len(df2_slots) if (len(df2_slots) in (2, 3) and self.max_batch >= len(df2_slots)) else self.max_batch
           use_tree_b = bool(
             self.dflash2_tree
             and all(int(self.model.seq_positions[s]) + 4 <= self.model.cfg.max_context for s in df2_slots)
@@ -2458,7 +2462,7 @@ def main() -> None:
   ap.add_argument("--default-top-p", type=float, default=0.95)
   ap.add_argument("--default-top-k", type=int, default=20)
   ap.add_argument("--max-checkpoints", type=int, default=48)
-  ap.add_argument("--max-checkpoint-gb", type=float, default=4.0)
+  ap.add_argument("--max-checkpoint-gb", type=float, default=6.0)
   ap.add_argument("--min-prefix-cache-tokens", type=int, default=64)
   ap.add_argument("--prefix-ssd-dir", type=Path, default=None)
   ap.add_argument("--prefix-ssd-gb", type=float, default=0.0)

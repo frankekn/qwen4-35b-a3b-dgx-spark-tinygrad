@@ -1210,6 +1210,117 @@ class TestHibanaIdeasQwen4(unittest.TestCase):
   def test_07_gpu_moe_striped_down_wsum_exact(self) -> None:
     test_gpu_moe_striped_down_wsum_exact()
 
+  def test_08_tree_spec_ple_prefetch_and_mincore(self) -> None:
+    test_tree_spec_ple_prefetch_and_mincore()
+
+
+def test_tree_spec_ple_prefetch_and_mincore() -> None:
+  import mmap
+  from ple_nvme import _DirectFileReader, PLEStorage, _load_ple_fast_lib, batch_tree_row_ids, count_resident_pages
+
+  lib = _load_ple_fast_lib()
+  assert hasattr(lib, "q4_ple_spec_build_rids_tree")
+
+  mult = np.array([1315423911, 2654435761, 2246822519], dtype=np.int64)
+  sizes = np.array([4096, 4096, 4096, 4096], dtype=np.int64)
+  offsets = np.array([0, 4096, 8192, 12288], dtype=np.int64)
+  eos = 999999
+  H = len(sizes)
+  n_prev = 2
+
+  for B, tv in ((2, 4), (4, 8)):
+    d_eff = tv - 1
+    if tv == 4:
+      parents = np.array([[-1, 0, 0, 1], [-1, -1, -1, -1]], dtype=np.int32)
+      walks = np.array([[10, eos, 30, 40], [0, 0, 0, 0]], dtype=np.int32)
+    else:
+      parents = np.array([
+        [-1, 0, 0, 1, 1, 2, 3, 4],
+        [-1, 0, 1, 1, 2, 0, 3, 5],
+        [-1, 0, 1, 2, 0, 4, 5, 6],
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+      ], dtype=np.int32)
+      walks = np.array([
+        [11, 22, eos, 44, 55, 66, 77, 88],
+        [101, eos, 103, 104, 105, 106, 107, 108],
+        [201, 202, 203, 204, 205, 206, 207, 208],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+      ], dtype=np.int32)
+    cids = np.zeros((B, d_eff, 16), dtype=np.int32)
+    cprobs = np.zeros((B, d_eff, 16), dtype=np.float32)
+    for s in range(B - 1):
+      for u in range(d_eff):
+        cids[s, u, :] = 1000 + s * 200 + u * 20 + np.arange(16, dtype=np.int32)
+        cprobs[s, u, :] = 0.05 / (1 + np.arange(16, dtype=np.float32))
+    prev_arr = np.array([[500 + s, 600 + s] for s in range(B)], dtype=np.int64)
+    if B >= 4:
+      prev_arr[1, 0] = eos
+    for s in range(B - 1):
+      for u in range(d_eff):
+        for j in (0, 3, 15):
+          tok_1 = int(cids[s, u, j])
+          test_cp = np.zeros_like(cprobs)
+          test_cp[s, u, j] = 0.9
+          raw_out = np.full(16, -1, dtype=np.int64)
+          n_raw = lib.q4_ple_spec_build_rids_tree(
+            B, tv, d_eff, n_prev, H, eos,
+            walks.ctypes.data, parents.ctypes.data, cids.ctypes.data, test_cp.ctypes.data,
+            prev_arr.ctypes.data, mult.ctypes.data, sizes.ctypes.data, offsets.ctypes.data,
+            16, raw_out.ctypes.data,
+          )
+          assert n_raw == H, f"expected {H}, got {n_raw}"
+          ref = batch_tree_row_ids(
+            [list(walks[s]) + [tok_1]], [list(parents[s]) + [u]], [list(reversed(prev_arr[s].tolist()))],
+            eos, mult.tolist(), sizes.tolist(), offsets.tolist(),
+          )[0][-1]
+          assert list(raw_out[:H]) == list(ref)
+
+  d = _scratch_root() / f"tree_spec_ple_{os.getpid()}"
+  shutil.rmtree(d, ignore_errors=True)
+  d.mkdir(parents=True)
+  ple_bin = d / "ple.bin"
+  row_bytes = 132
+  total_rows = 16384
+  nbytes_aligned = ((total_rows * row_bytes + 4095) // 4096) * 4096
+  rng = np.random.default_rng(7)
+  raw_data = rng.integers(0, 255, size=(nbytes_aligned,), dtype=np.uint8)
+  mm = mmap.mmap(-1, nbytes_aligned, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, mmap.PROT_READ | mmap.PROT_WRITE)
+  fd = os.open(str(ple_bin), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_DIRECT, 0o644)
+  try:
+    np.frombuffer(mm, dtype=np.uint8)[:] = raw_data
+    os.write(fd, mm)
+  finally:
+    os.close(fd)
+    mm.close()
+  assert count_resident_pages(ple_bin) == 0
+
+  reader = _DirectFileReader(ple_bin, use_o_direct=True)
+  st = PLEStorage(fmt="mxfp8", row_dim=128, row_bytes=row_bytes, total_rows=total_rows, flat_reader=reader, max_cache_bytes=64 * 1024 * 1024)
+  try:
+    st.submit_spec_prefetch(walks, cids, cprobs, prev_arr, eos, mult.tolist(), sizes.tolist(), offsets.tolist(), budget=256, parents_arr=parents)
+    t0 = time.time()
+    while st.spec_prefetched == 0 and time.time() - t0 < 3.0:
+      time.sleep(0.01)
+    assert st.spec_prefetched > 0
+    sample_rid = np.array(
+      batch_tree_row_ids(
+        [list(walks[0]) + [int(cids[0, 3, 0])]], [list(parents[0]) + [3]], [list(reversed(prev_arr[0].tolist()))],
+        eos, mult.tolist(), sizes.tolist(), offsets.tolist(),
+      )[0][-1],
+      dtype=np.int64,
+    )
+    misses_before = st.misses
+    got = st.lookup_rows_raw(sample_rid)
+    assert st.misses == misses_before
+    for idx, rid in enumerate(sample_rid):
+      np.testing.assert_array_equal(got[idx], raw_data[rid * row_bytes : (rid + 1) * row_bytes])
+    assert count_resident_pages(ple_bin) == 0
+  finally:
+    st.close()
+    reader.close()
+    shutil.rmtree(d, ignore_errors=True)
+  print("[CPU] test_tree_spec_ple_prefetch_and_mincore PASS (0 resident pages)")
+
 
 def main() -> int:
   ap = argparse.ArgumentParser(description="Verify Hibana-inspired optimizations on CPU and/or GPU.")
@@ -1232,6 +1343,7 @@ def main() -> int:
     test_radix_prefix_dedup_split_and_eviction()
     test_radix_split_checkpoint_discovery()
     test_ssd_tier_odirect_crc_and_mincore()
+    test_tree_spec_ple_prefetch_and_mincore()
 
   if run_gpu:
     test_gpu_nvfp4_kv_exact_roundtrip()

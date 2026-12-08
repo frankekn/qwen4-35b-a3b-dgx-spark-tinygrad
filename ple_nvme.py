@@ -910,7 +910,7 @@ int32_t q4_filtered_topk_probs(
   for (int32_t i = 0; i < k_use; i++) probs_out[i] *= inv_s;
 
   int32_t n = k_use;
-  if (min_p > 0.0 && min_p < 1.0) {
+  if (min_p > 0.0 && min_p <= 1.0) {
     double thresh = min_p * probs_out[0];
     int32_t w = 0;
     double ms = 0.0;
@@ -966,6 +966,60 @@ static int cmp_i64_asc(const void *a, const void *b) {
   return (va > vb) - (va < vb);
 }
 
+static int32_t q4_spec_dedup_cands(
+  q4_spec_cand_t *cands,
+  int32_t nc,
+  int32_t n_prev,
+  int32_t H,
+  const int64_t *multipliers,
+  const int64_t *sizes,
+  const int64_t *offsets,
+  int32_t max_raw,
+  int64_t *raw_rids_out
+) {
+  if (nc == 0) return 0;
+  qsort(cands, (size_t)nc, sizeof(q4_spec_cand_t), cmp_spec_cand_desc);
+
+  /* Dedup set on stack (pow2 >= 8192) */
+  int64_t seen_k[8192];
+  memset(seen_k, 0xFF, sizeof(seen_k));
+  const uint32_t smask = 8191U;
+  int32_t hpo = H / n_prev;
+  int32_t n_out = 0;
+
+  for (int32_t i = 0; i < nc && n_out < max_raw; i++) {
+    int64_t tok = cands[i].tok;
+    int64_t prevs[2] = { cands[i].p1, cands[i].p2 };
+    uint64_t umixed = (uint64_t)tok * (uint64_t)multipliers[0];
+    int32_t lim_orders = (cands[i].head_limit <= hpo) ? 1 : n_prev;
+    if (lim_orders > 2) lim_orders = 2;
+    for (int32_t order = 0; order < lim_orders; order++) {
+      umixed ^= (uint64_t)prevs[order] * (uint64_t)multipliers[order + 1];
+      int64_t s = (int64_t)umixed;
+      int32_t base_h = order * hpo;
+      for (int32_t h = base_h; h < base_h + hpo; h++) {
+        int64_t sz = sizes[h];
+        int64_t rem = s % sz;
+        if (rem < 0) rem += sz;
+        int64_t rid = offsets[h] + rem;
+        uint32_t sp = (uint32_t)q4_hash_i64(rid) & smask;
+        int dup = 0;
+        while (1) {
+          int64_t sk = seen_k[sp];
+          if (sk == rid) { dup = 1; break; }
+          if (sk == -1) { seen_k[sp] = rid; break; }
+          sp = (sp + 1U) & smask;
+        }
+        if (dup) continue;
+        raw_rids_out[n_out++] = rid;
+        if (n_out >= max_raw) break;
+      }
+      if (n_out >= max_raw) break;
+    }
+  }
+  return n_out;
+}
+
 int32_t q4_ple_spec_build_rids(
   int32_t B, int32_t tv, int32_t d_eff, int32_t n_prev, int32_t H, int64_t eos,
   const int32_t *walks, const int32_t *cids, const float *cprobs,
@@ -980,7 +1034,6 @@ int32_t q4_ple_spec_build_rids(
 
   q4_spec_cand_t cands[4096];
   int32_t nc = 0;
-  int32_t hpo = H / n_prev;
 
   for (int32_t s = 0; s < B; s++) {
     int64_t bh[16];
@@ -1037,46 +1090,112 @@ int32_t q4_ple_spec_build_rids(
     }
   }
 
-  if (nc == 0) return 0;
-  qsort(cands, (size_t)nc, sizeof(q4_spec_cand_t), cmp_spec_cand_desc);
+  return q4_spec_dedup_cands(cands, nc, n_prev, H, multipliers, sizes, offsets, max_raw, raw_rids_out);
+}
 
-  /* Dedup set on stack (pow2 >= 8192) */
-  int64_t seen_k[8192];
-  memset(seen_k, 0xFF, sizeof(seen_k));
-  const uint32_t smask = 8191U;
-  int32_t n_out = 0;
+int32_t q4_ple_spec_build_rids_tree(
+  int32_t B, int32_t tv, int32_t d_eff, int32_t n_prev, int32_t H, int64_t eos,
+  const int32_t *walks, const int32_t *parents, const int32_t *cids, const float *cprobs,
+  const int64_t *init_prev,
+  const int64_t *multipliers, const int64_t *sizes, const int64_t *offsets,
+  int32_t max_raw,
+  int64_t *raw_rids_out
+) {
+  if (max_raw <= 0 || B <= 0 || tv <= 0 || tv > 32 || d_eff <= 0 || n_prev < 1 || n_prev > 16) return 0;
+  if (max_raw > 4096) max_raw = 4096;
+  int32_t k_lim = (d_eff < tv) ? d_eff : tv;
 
-  for (int32_t i = 0; i < nc && n_out < max_raw; i++) {
-    int64_t tok = cands[i].tok;
-    int64_t prevs[2] = { cands[i].p1, cands[i].p2 };
-    uint64_t umixed = (uint64_t)tok * (uint64_t)multipliers[0];
-    int32_t lim_orders = (cands[i].head_limit <= hpo) ? 1 : n_prev;
-    if (lim_orders > 2) lim_orders = 2;
-    for (int32_t order = 0; order < lim_orders; order++) {
-      umixed ^= (uint64_t)prevs[order] * (uint64_t)multipliers[order + 1];
-      int64_t s = (int64_t)umixed;
-      int32_t base_h = order * hpo;
-      for (int32_t h = base_h; h < base_h + hpo; h++) {
-        int64_t sz = sizes[h];
-        int64_t rem = s % sz;
-        if (rem < 0) rem += sz;
-        int64_t rid = offsets[h] + rem;
-        uint32_t sp = (uint32_t)q4_hash_i64(rid) & smask;
-        int dup = 0;
-        while (1) {
-          int64_t sk = seen_k[sp];
-          if (sk == rid) { dup = 1; break; }
-          if (sk == -1) { seen_k[sp] = rid; break; }
-          sp = (sp + 1U) & smask;
-        }
-        if (dup) continue;
-        raw_rids_out[n_out++] = rid;
-        if (n_out >= max_raw) break;
+  q4_spec_cand_t cands[4096];
+  int32_t nc = 0;
+
+  for (int32_t s = 0; s < B; s++) {
+    const int32_t *w_s = walks + (size_t)s * (size_t)tv;
+    const int32_t *p_s = parents + (size_t)s * (size_t)tv;
+    const int32_t *ci_s = cids + (size_t)s * (size_t)d_eff * 16;
+    const float *cp_s = cprobs + (size_t)s * (size_t)d_eff * 16;
+    const int64_t *hist_prev = init_prev + (size_t)s * (size_t)n_prev;
+
+    int32_t first_child[32];
+    for (int32_t nd = 0; nd < 32; nd++) first_child[nd] = -1;
+    for (int32_t nd = 1; nd < k_lim; nd++) {
+      int32_t par = p_s[nd];
+      if (par >= 0 && par < k_lim && first_child[par] < 0) first_child[par] = nd;
+    }
+
+    for (int32_t u = 0; u < k_lim; u++) {
+      int64_t anc[16];
+      int32_t na = 0;
+      int32_t cur = u;
+      while (cur >= 0 && cur < tv && na < n_prev) {
+        anc[na++] = (int64_t)w_s[cur];
+        cur = p_s[cur];
       }
-      if (n_out >= max_raw) break;
+      int64_t bh[16];
+      for (int32_t k = 0; k < n_prev; k++) bh[k] = eos;
+      int32_t hp_i = 0;
+      for (int32_t order = 0; order < n_prev; order++) {
+        int64_t v = (order < na) ? anc[order] : hist_prev[hp_i++];
+        if (v == eos) break;
+        bh[order] = v;
+      }
+      int64_t bh0 = bh[0];
+      int64_t bh1 = (n_prev >= 2) ? bh[1] : eos;
+
+      int32_t v1 = first_child[u];
+      int32_t v2 = (v1 >= 0) ? first_child[v1] : -1;
+      int32_t v3 = (v2 >= 0) ? first_child[v2] : -1;
+
+      for (int32_t j = 0; j < 16; j++) {
+        int64_t t1 = (int64_t)ci_s[u * 16 + j];
+        float p1 = cp_s[u * 16 + j];
+        if (p1 <= 0.0f) continue;
+        if (nc < 4096) {
+          cands[nc++] = (q4_spec_cand_t){ p1 * 1.5f, t1, bh0, bh1, H };
+        }
+        int64_t t1_p1 = (t1 == eos) ? eos : t1;
+        int64_t t1_p2 = (t1 == eos) ? eos : bh0;
+        if (v1 >= 0 && j < 8) {
+          for (int32_t j2 = 0; j2 < 8; j2++) {
+            float p2_raw = cp_s[v1 * 16 + j2];
+            if (p2_raw <= 0.0f) continue;
+            int64_t t2 = (int64_t)ci_s[v1 * 16 + j2];
+            float p2 = p1 * p2_raw;
+            if (nc < 4096) {
+              cands[nc++] = (q4_spec_cand_t){ p2, t2, t1_p1, t1_p2, H };
+            }
+            int64_t t2_p1 = (t2 == eos) ? eos : t2;
+            int64_t t2_p2 = (t2 == eos) ? eos : t1_p1;
+            if (v2 >= 0 && j < 4 && j2 < 4) {
+              for (int32_t j3 = 0; j3 < 4; j3++) {
+                float p3_raw = cp_s[v2 * 16 + j3];
+                if (p3_raw <= 0.0f) continue;
+                int64_t t3 = (int64_t)ci_s[v2 * 16 + j3];
+                float p3 = p2 * p3_raw;
+                if (nc < 4096) {
+                  cands[nc++] = (q4_spec_cand_t){ p3, t3, t2_p1, t2_p2, H };
+                }
+                int64_t t3_p1 = (t3 == eos) ? eos : t3;
+                int64_t t3_p2 = (t3 == eos) ? eos : t2_p1;
+                if (v3 >= 0 && j < 2 && j2 < 2 && j3 < 2) {
+                  for (int32_t j4 = 0; j4 < 2; j4++) {
+                    float p4_raw = cp_s[v3 * 16 + j4];
+                    if (p4_raw <= 0.0f) continue;
+                    int64_t t4 = (int64_t)ci_s[v3 * 16 + j4];
+                    float p4 = p3 * p4_raw;
+                    if (nc < 4096) {
+                      cands[nc++] = (q4_spec_cand_t){ p4, t4, t3_p1, t3_p2, H };
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
-  return n_out;
+
+  return q4_spec_dedup_cands(cands, nc, n_prev, H, multipliers, sizes, offsets, max_raw, raw_rids_out);
 }
 
 int32_t q4_ple_spec_filter_uncached(
@@ -1473,6 +1592,15 @@ def _load_ple_fast_lib() -> ctypes.CDLL | None:
         ctypes.c_void_p,
       ]
       lib.q4_ple_spec_build_rids.restype = ctypes.c_int32
+      lib.q4_ple_spec_build_rids_tree.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+      ]
+      lib.q4_ple_spec_build_rids_tree.restype = ctypes.c_int32
       lib.q4_ple_spec_filter_uncached.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
       ]
@@ -2566,8 +2694,10 @@ class PLEStorage:
       if job is None:
         continue
       try:
-        walks_arr, cids_arr, cprobs_arr, prev_arr, eos, mult, sizes, offsets, budget = job
-        self._run_spec_prefetch(walks_arr, cids_arr, cprobs_arr, prev_arr, eos, mult, sizes, offsets, budget)
+        walks_arr, parents_arr, cids_arr, cprobs_arr, prev_arr, eos, mult, sizes, offsets, budget = job
+        self._run_spec_prefetch(
+          walks_arr, cids_arr, cprobs_arr, prev_arr, eos, mult, sizes, offsets, budget, parents_arr=parents_arr,
+        )
       except Exception:
         pass
 
@@ -2588,6 +2718,7 @@ class PLEStorage:
     sizes: Sequence[int],
     offsets: Sequence[int],
     budget: int,
+    parents_arr: np.ndarray | None = None,
   ) -> None:
     if self._closed or self._c_lib is None or self._c_cache is None or self._bg_uring_ctx is None:
       return
@@ -2613,13 +2744,22 @@ class PLEStorage:
     sizes_np = self._meta_sizes_np
     off_np = self._meta_off_np
     assert mult_np is not None and sizes_np is not None and off_np is not None
-    n_raw = int(self._c_lib.q4_ple_spec_build_rids(
-      B, tv, d_eff, n_prev, H, int(eos),
-      walks_arr.ctypes.data, cids_arr.ctypes.data, cprobs_arr.ctypes.data,
-      prev_arr.ctypes.data,
-      mult_np.ctypes.data, sizes_np.ctypes.data, off_np.ctypes.data,
-      max_raw, self._bg_raw_rids_buf.ctypes.data,
-    ))
+    if parents_arr is not None:
+      n_raw = int(self._c_lib.q4_ple_spec_build_rids_tree(
+        B, tv, d_eff, n_prev, H, int(eos),
+        walks_arr.ctypes.data, parents_arr.ctypes.data, cids_arr.ctypes.data, cprobs_arr.ctypes.data,
+        prev_arr.ctypes.data,
+        mult_np.ctypes.data, sizes_np.ctypes.data, off_np.ctypes.data,
+        max_raw, self._bg_raw_rids_buf.ctypes.data,
+      ))
+    else:
+      n_raw = int(self._c_lib.q4_ple_spec_build_rids(
+        B, tv, d_eff, n_prev, H, int(eos),
+        walks_arr.ctypes.data, cids_arr.ctypes.data, cprobs_arr.ctypes.data,
+        prev_arr.ctypes.data,
+        mult_np.ctypes.data, sizes_np.ctypes.data, off_np.ctypes.data,
+        max_raw, self._bg_raw_rids_buf.ctypes.data,
+      ))
     if n_raw <= 0 or self._closed or int(self._bg_cancel[0]) != 0:
       return
     with self._lock:
@@ -2667,6 +2807,7 @@ class PLEStorage:
     sizes: Sequence[int],
     offsets: Sequence[int],
     budget: int = 768,
+    parents_arr: np.ndarray | None = None,
   ) -> None:
     if self._closed or budget <= 0 or not self._ensure_bg_ring():
       return
@@ -2681,10 +2822,11 @@ class PLEStorage:
         self._bg_thread = threading.Thread(target=self._bg_worker, name="q4-ple-spec", daemon=True)
         self._bg_thread.start()
       self._bg_job = (
-        np.array(walks_arr, dtype=np.int32, copy=True),
-        np.array(cids_arr, dtype=np.int32, copy=True),
-        np.array(cprobs_arr, dtype=np.float32, copy=True),
-        np.array(prev_arr, dtype=np.int64, copy=True),
+        np.array(walks_arr, dtype=np.int32, order="C", copy=True),
+        np.array(parents_arr, dtype=np.int32, order="C", copy=True) if parents_arr is not None else None,
+        np.array(cids_arr, dtype=np.int32, order="C", copy=True),
+        np.array(cprobs_arr, dtype=np.float32, order="C", copy=True),
+        np.array(prev_arr, dtype=np.int64, order="C", copy=True),
         int(eos), mult, sizes, offsets, int(budget),
       )
       self._bg_cond.notify()

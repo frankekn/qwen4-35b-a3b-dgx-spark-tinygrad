@@ -16,7 +16,9 @@ from tinygrad import Device, Tensor, dtypes
 from bf16x_qwen4 import cuda_bf16x_hc_down_inj, pack_bf16_to_bf16x
 from cuda_kernels_qwen4 import (
   cuda_bf16_linear,
+  cuda_bf16_router_tc,
   cuda_causal_conv1d_silu_verify_tree,
+  cuda_dflash2_accept_block,
   cuda_dflash2_accept_tree,
   cuda_dflash2_attn,
   cuda_dflash2_block_qkv,
@@ -32,6 +34,7 @@ from cuda_kernels_qwen4 import (
   cuda_gdn_recurrence_verify_ro_fused_tree,
   cuda_moe_group_sort_compact,
   cuda_moe_group_sort_tiles,
+  cuda_moe_group_sort_tiles_xbf16,
   cuda_moe_weighted_sum_add,
   cuda_mxfp8_dense_gemm,
   cuda_mxfp8_dense_gemm_smallm_fp32,
@@ -57,6 +60,8 @@ from cuda_kernels_qwen4 import (
   cuda_qsa_tree_commit_kv,
   cuda_qsa_update_idx_blocks,
   cuda_router_topk,
+  cuda_router_topk_group_sort_compact,
+  cuda_router_topk_group_sort_tiles_xbf16,
   cuda_taps_tree_commit,
   cuda_write_tap_slice_bf16,
 )
@@ -2678,6 +2683,7 @@ class TestDFlash2Qwen4(unittest.TestCase):
             cur_p[idx_s] = em_map[s_i][-1]
         if 1 not in act_slots:
           self.assertEqual(int(m_df.seq_positions[1]), pos_slot1_before)
+          self.assertIn((3, 4), m_df._dflash2_tree_verify_runners)
         for s_i in act_slots:
           self.assertEqual(em_hist[s_i], b1_refs[s_i][:len(em_hist[s_i])], f"4L {kv_format} batch {act_slots} slot {s_i} tree mismatch")
           m_df.sync_state_slot_to_base(s_i)
@@ -3208,6 +3214,235 @@ class TestDFlash2Qwen4(unittest.TestCase):
       Tensor.realize(got_sb, got_sm, res_r[0], res_r[1])
       self.assertTrue(np.array_equal(got_sm.numpy(), res_r[1].numpy()), f"tree T={T_tr}: sel_meta mismatch")
       self.assertTrue(np.array_equal(got_sb.numpy(), res_r[0].numpy()), f"tree T={T_tr}: sel_blocks mismatch")
+
+  def test_18_step3_6_kernel_parity(self):
+    rng = np.random.default_rng(20261208)
+
+    # 1. QSA 128t TC Split-K Union: boundary/overlap/early-exit across B in (1, 3, 4), T in (4, 8)
+    H_Q, H_KV, HD, CR, BTOPK, MAX_CTX = 16, 2, 256, 4, 64, 512
+    kv_g = H_Q // H_KV
+    kk_np = (rng.standard_normal((4, H_KV, MAX_CTX, HD)) * 0.25).astype(np.float16)
+    kv_np = (rng.standard_normal((4, H_KV, MAX_CTX, HD)) * 0.25).astype(np.float16)
+    kk_t = Tensor(kk_np, device="CUDA").realize()
+    kv_t = Tensor(kv_np, device="CUDA").realize()
+    for B, T in ((1, 4), (3, 8), (4, 8)):
+      q_np = (rng.standard_normal((B, T, H_Q, HD)) * 0.25).astype(np.float32)
+      g_np = (rng.standard_normal((B, T, H_Q, HD)) * 0.5).astype(np.float32)
+      sb_np = np.zeros((B * T, BTOPK), dtype=np.int32)
+      sm_np = np.zeros((B * T, 2), dtype=np.int32)
+      tm_np = np.zeros((B, T, 4), dtype=np.int32)
+      # Test overlapping blocks, disjoint blocks, tail overlap, nv<=4 early-exit (r=1 when B>=3), padded sp=-1 (r=3 when B=4)
+      pos_rows = []
+      for r in range(B):
+        if B == 4 and r == 3:
+          pos_rows.append([-1, 0, r, 0])
+          continue
+        nv_r = 2 if (T == 8 and B >= 3 and r == 1) else (min(3, T) if (T == 8 and r == 2) else T)
+        sp_r = 128 + r * 19 + (1 if r % 2 == 0 else 0)  # test aligned & unaligned sp boundary
+        sp_full = sp_r // CR
+        pos_rows.append([sp_r, nv_r, r, 0])
+        pars = [-1] + [max(0, t // 2 - (1 if t % 2 == 0 else 0)) for t in range(1, T)]
+        for t in range(T):
+          path = [0]
+          if t > 0:
+            cur = t
+            chain = []
+            while cur >= 0:
+              chain.append(cur)
+              cur = pars[cur]
+            path = list(reversed(chain))
+          pck = sum((nd & 7) << (3 * d) for d, nd in enumerate(path))
+          tm_np[r, t] = [pars[t], len(path) - 1, 0, pck]
+          b = r * T + t
+          if T == 8 and r == 0 and t == 5:
+            sm_np[b] = [-1, sp_r]  # mixed dense + sparse within same slot
+            continue
+          if t % 2 == 0:
+            blks = [1, 2, 5 + (t % 3), 10] + ([sp_full] if sp_r % CR != 0 else [])
+          else:
+            blks = [2, 3, 7 + t, 10]
+          blks = sorted(set(blk for blk in blks if blk < (sp_r + CR - 1) // CR))
+          sb_np[b, : len(blks)] = blks
+          sm_np[b] = [len(blks), sp_r]
+      got = cuda_qsa_flash_attn_tree(
+        Tensor(q_np, device="CUDA").realize(), Tensor(g_np, device="CUDA").realize(),
+        kk_t, kv_t, Tensor(sb_np, device="CUDA").realize(), Tensor(sm_np, device="CUDA").realize(),
+        Tensor(np.array(pos_rows, dtype=np.int32), device="CUDA").realize(),
+        Tensor(tm_np, dtype=dtypes.int32, device="CUDA").realize(),
+        H_Q, H_KV, HD, CR, BTOPK,
+      ).numpy().reshape(B, T, H_Q, HD)
+      for r, (sp_r, nv_r, slot_r, _) in enumerate(pos_rows):
+        if sp_r < 0:
+          continue
+        sp_full = sp_r // CR
+        sp_floor = sp_full * CR
+        for t in range(nv_r):
+          b = r * T + t
+          ns, ts = int(sm_np[b, 0]), int(sm_np[b, 1])
+          dep, ap = int(tm_np[r, t, 1]), int(tm_np[r, t, 3])
+          blk_set = set(range(sp_full)) if ns < 0 else set(int(blk) for blk in sb_np[b, :ns])
+          p_list = [blk * CR + j for blk in sorted(b_i for b_i in blk_set if b_i < sp_full) for j in range(CR)]
+          for p_log in range(sp_floor, sp_r + dep + 1):
+            if (ns < 0) or (p_log >= ts) or ((p_log // CR) in blk_set):
+              p_list.append(p_log if p_log < sp_r else sp_r + ((ap >> (3 * (p_log - sp_r))) & 7))
+          p_arr = np.array(p_list, dtype=np.int32)
+          for h in range(H_Q):
+            hkv = h // kv_g
+            kf = kk_np[slot_r, hkv, p_arr, :].astype(np.float64)
+            vf = kv_np[slot_r, hkv, p_arr, :].astype(np.float64)
+            qf = q_np[r, t, h, :].astype(np.float64) / (HD ** 0.5)
+            sc = kf @ qf
+            sc -= np.max(sc)
+            w = np.exp(sc)
+            w /= np.sum(w)
+            sig = 1.0 / (1.0 + np.exp(-g_np[r, t, h, :].astype(np.float64)))
+            ref = (w @ vf) * sig
+            np.testing.assert_allclose(got[r, t, h], ref, rtol=2e-3, atol=2e-3, err_msg=f"QSA union B={B} T={T} r={r} t={t} h={h}")
+
+    # 2. Fused Router TopK + Group Sort (0-ULP vs unfused, incl. tied logits) & cuda_bf16_router_tc
+    E_m, K_m, D_x = 256, 8, 2048
+    for M_r in (2, 4, 8, 9, 12, 16, 24, 32):
+      lg_np = rng.standard_normal((M_r, E_m + 1)).astype(np.float32) * 1.5
+      lg_np[0, 10:16] = lg_np[0, 10]  # exact tie-breaking check (lowest index wins)
+      lg_t = Tensor(np.ascontiguousarray(lg_np[:, :E_m]), device="CUDA").realize()
+      lg_strided = Tensor(lg_np, device="CUDA").realize()
+      sel_ref, wt_ref = cuda_router_topk(lg_t, k=K_m, norm_topk=True, num_experts=E_m)
+      ae_ref, ao_ref, sp_ref = cuda_moe_group_sort_compact(sel_ref, None, E=E_m, K=K_m, M=M_r)
+      wt_fus, ae_fus, ao_fus, sp_fus = cuda_router_topk_group_sort_compact(lg_strided, E=E_m, K=K_m, M=M_r, norm_topk=True)
+      Tensor.realize(wt_ref, ae_ref, ao_ref, sp_ref, wt_fus, ae_fus, ao_fus, sp_fus)
+      ae_n, ao_n = ae_fus.numpy(), ao_fus.numpy()
+      spf_n, spr_n = sp_fus.numpy(), sp_ref.numpy()
+      np.testing.assert_array_equal(wt_fus.numpy(), wt_ref.numpy())
+      np.testing.assert_array_equal(ae_n, ae_ref.numpy())
+      np.testing.assert_array_equal(ao_n, ao_ref.numpy())
+      for ei in range(len(ae_n)):
+        if ae_n[ei] < 0 or ao_n[ei + 1] <= ao_n[ei]:
+          break
+        np.testing.assert_array_equal(np.sort(spf_n[ao_n[ei] : ao_n[ei + 1]]), np.sort(spr_n[ao_n[ei] : ao_n[ei + 1]]))
+
+      if M_r >= 9:
+        xr_np = rng.standard_normal((M_r, D_x)).astype(np.float32) * 0.3
+        xr_t = Tensor(xr_np, device="CUDA").realize()
+        sp_tr, tm_tr, tc_tr, xb_tr = cuda_moe_group_sort_tiles_xbf16(sel_ref, xr_t, E=E_m, K=K_m, M=M_r, tile_m=16)
+        wt_tf, sp_tf, tm_tf, tc_tf, xb_tf = cuda_router_topk_group_sort_tiles_xbf16(lg_strided, xr_t, E=E_m, K=K_m, M=M_r, tile_m=16, norm_topk=True)
+        Tensor.realize(sp_tr, tm_tr, tc_tr, xb_tr, wt_tf, sp_tf, tm_tf, tc_tf, xb_tf)
+        tc_val = int(tc_tr.numpy()[0])
+        tmf_n = tm_tf.numpy()[:tc_val]
+        sptf_n, sptr_n = sp_tf.numpy(), sp_tr.numpy()
+        np.testing.assert_array_equal(wt_tf.numpy(), wt_ref.numpy())
+        np.testing.assert_array_equal(tc_tf.numpy(), tc_tr.numpy())
+        np.testing.assert_array_equal(tmf_n, tm_tr.numpy()[:tc_val])
+        for _eid, off, cnt in tmf_n:
+          np.testing.assert_array_equal(np.sort(sptf_n[off : off + cnt]), np.sort(sptr_n[off : off + cnt]))
+        np.testing.assert_array_equal(xb_tf.numpy(), xb_tr.numpy())
+
+    w_rtr = (rng.standard_normal((257, 2048)) * 0.05).astype(np.float32)
+    w_rtr_u16 = (w_rtr.view(np.uint32) >> 16).astype(np.uint16)
+    w_rtr_f64 = ((w_rtr_u16.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+    w_rtr_t = Tensor(w_rtr_u16, dtype=dtypes.uint16, device="CUDA").bitcast(dtypes.bfloat16).realize()
+    for M_rt in (12, 16, 24, 32):
+      xr_np = (rng.standard_normal((M_rt, 2048)) * 0.3).astype(np.float32)
+      got_rt = cuda_bf16_router_tc(w_rtr_t, Tensor(xr_np, device="CUDA").realize()).numpy()
+      ref_rt = xr_np.astype(np.float64) @ w_rtr_f64.T
+      cos_rt = float(np.dot(got_rt.ravel(), ref_rt.ravel()) / (np.linalg.norm(got_rt) * np.linalg.norm(ref_rt) + 1e-12))
+      self.assertGreaterEqual(cos_rt, 0.999999)
+      self.assertLessEqual(float(np.max(np.abs(got_rt - ref_rt))), 1e-3)
+
+    # 3. bf16x_hc_down_inj K-split (real I=8192, M=16, 24, 32) & MXFP8 SHX (M=12, 24, 32, pos_buf, prefer_bf16tc)
+    LR, HC, I_hc = 144, 4, 8192
+    w_hc = (rng.standard_normal((LR + HC, I_hc)) * 0.05).astype(np.float32)
+    w_hc_u16 = (w_hc.view(np.uint32) >> 16).astype(np.uint16)
+    w_hc_ex = ((w_hc_u16.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+    sm_hc, ex_hc, hd_hc, rw_hc, _, _ = pack_bf16_to_bf16x(Tensor(w_hc_u16, dtype=dtypes.uint16, device="CUDA").realize(), LR + HC, I_hc)
+    for M_hc in (16, 24, 32):
+      x_hc = (rng.standard_normal((M_hc, I_hc)) * 0.2).astype(np.float32)
+      mid_t, inj_t = cuda_bf16x_hc_down_inj(sm_hc, ex_hc, hd_hc, rw_hc, Tensor(x_hc, device="CUDA").realize(), M=M_hc, LR=LR, HC=HC, I=I_hc, has_inject=True)
+      Tensor.realize(mid_t, inj_t)
+      ref_hc = (x_hc.astype(np.float64) @ w_hc_ex.T) / float(HC)
+      ref_mid = ref_hc[:, :LR] / (1.0 + np.exp(-ref_hc[:, :LR]))
+      ref_inj = 2.0 / (1.0 + np.exp(-ref_hc[:, LR:]))
+      mid_g, inj_g = mid_t.numpy(), inj_t.numpy()
+      self.assertGreaterEqual(float(np.dot(mid_g.ravel(), ref_mid.ravel()) / (np.linalg.norm(mid_g) * np.linalg.norm(ref_mid))), 0.9999)
+      self.assertGreaterEqual(float(np.dot(inj_g.ravel(), ref_inj.ravel()) / (np.linalg.norm(inj_g) * np.linalg.norm(ref_inj))), 0.9999)
+
+    for O_m, I_m in ((8192, 2048), (2048, 4096)):
+      w_f = (rng.standard_normal((O_m, I_m)) * 0.05).astype(np.float32)
+      w_u8, s_u8 = quantize_mxfp8_np(w_f)
+      w_dq = dequant_mxfp8(w_u8, s_u8).astype(np.float64)
+      wt, st = Tensor(w_u8, device="CUDA").realize(), Tensor(s_u8, device="CUDA").realize()
+      for M_m in (12, 24, 32):
+        x_np = (rng.standard_normal((M_m, I_m)) * 0.3).astype(np.float32)
+        xt = Tensor(x_np, device="CUDA").realize()
+        ref = x_np.astype(np.float64) @ w_dq.T
+        for pbf in (True, False) if M_m == 12 else (False,):
+          got = cuda_mxfp8_dense_gemm(wt, st, xt, prefer_bf16tc=pbf).numpy()
+          self.assertGreaterEqual(float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12)), 0.9999)
+        m_act = M_m - 3
+        pb = Tensor(np.array([0, m_act, 0, 0], dtype=np.int32), device="CUDA").realize()
+        got_pb = cuda_mxfp8_dense_gemm(wt, st, xt, pos_buf=pb).numpy()[:m_act]
+        self.assertGreaterEqual(float(np.dot(got_pb.ravel(), ref[:m_act].ravel()) / (np.linalg.norm(got_pb) * np.linalg.norm(ref[:m_act]) + 1e-12)), 0.9999)
+
+    # 4. CUDA min_p=1.0 filtering parity (df2_filter_top16 & df2_filter_row across draft + accept kernels)
+    vocab_mp, rank_mp = 64, 256
+    zero_g = Tensor.zeros((1, rank_mp), dtype=dtypes.float32, device="CUDA").realize()
+    zero_pred = Tensor.zeros((vocab_mp, rank_mp), dtype=dtypes.bfloat16, device="CUDA").realize()
+    zero_succ = Tensor.zeros((vocab_mp, rank_mp), dtype=dtypes.bfloat16, device="CUDA").realize()
+    logits_8020 = np.full((1, vocab_mp), -40.0, dtype=np.float32)
+    logits_8020[0, 5] = float(np.log(0.8))
+    logits_8020[0, 6] = float(np.log(0.2))
+    anc_mp = Tensor(np.array([1], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    keys_mp = np.array([[1234567, 0, np.float32(1.0).view(np.int32), 1, np.float32(1.0).view(np.int32), np.float32(1.0).view(np.int32), 0]], dtype=np.int32)
+    _, _, cid_s, cpr_s = cuda_dflash2_top16_select(
+      Tensor(logits_8020, device="CUDA").realize(), zero_g, anc_mp, zero_pred, zero_succ,
+      Tensor(keys_mp, dtype=dtypes.int32, device="CUDA").realize(), vocab_size=vocab_mp, cap=0.0, depth=1,
+    )
+    _, _, cid_t, cpr_t = cuda_dflash2_top16_tree_select(
+      Tensor(logits_8020.repeat(7, axis=0), device="CUDA").realize(), Tensor.zeros((7, rank_mp), dtype=dtypes.float32, device="CUDA").realize(),
+      anc_mp, zero_pred, zero_succ, Tensor(keys_mp, dtype=dtypes.int32, device="CUDA").realize(),
+      vocab_size=vocab_mp, cap=0.0, block=8,
+    )
+    Tensor.realize(cid_s, cpr_s, cid_t, cpr_t)
+    cid_sn, cpr_sn = cid_s.numpy()[0, 0], cpr_s.numpy()[0, 0]
+    self.assertAlmostEqual(float(cpr_sn[cid_sn == 5][0]), 1.0, places=5)
+    self.assertEqual(float(cpr_sn[cid_sn == 6][0]), 0.0)
+    cid_tn, cpr_tn = cid_t.numpy()[0, 0], cpr_t.numpy()[0, 0]
+    self.assertAlmostEqual(float(cpr_tn[cid_tn == 5][0]), 1.0, places=5)
+    self.assertEqual(float(cpr_tn[cid_tn == 6][0]), 0.0)
+
+    # Verification accept kernels (block & tree): draft [5] (100% after min_p=1) vs target [0.8 on tok 7, 0.2 on tok 5] -> bonus MUST always be 7!
+    tv_mp = np.full((1, 2, 16), -40.0, dtype=np.float32)
+    ti_mp = np.broadcast_to(np.arange(16, dtype=np.int32)[None, None, :], (1, 2, 16)).copy()
+    tv_mp[0, :, 7] = float(np.log(0.8))
+    tv_mp[0, :, 5] = float(np.log(0.2))
+    ci_ab = np.zeros((1, 1, 16), dtype=np.int32)
+    cp_ab = np.zeros((1, 1, 16), dtype=np.float32)
+    ci_ab[0, 0, 0] = 6  # filtered draft proposes token 6 (miss) so position 0 resamples bonus from filtered target
+    cp_ab[0, 0, 0] = 1.0
+    ap_mp = Qwen4TinygradModel._pack_dflash2_accept_params([0], [1], [1.0], [1.0], [1.0], [0], [123456], [1])
+    pk_ab, im_ab = cuda_dflash2_accept_block(
+      Tensor(np.array([[1, 6]], dtype=np.int32), device="CUDA").realize(),
+      Tensor(tv_mp, device="CUDA").realize(), Tensor(ti_mp, dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor(ci_ab, dtype=dtypes.int32, device="CUDA").realize(), Tensor(cp_ab, device="CUDA").realize(),
+      Tensor(ap_mp, dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor.zeros((1, 3), dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor.zeros((1, 4), dtype=dtypes.int32, device="CUDA").realize(),
+    )
+    tv_tr_mp = Tensor(np.broadcast_to(tv_mp[:, :1, :], (1, 4, 16)).copy(), device="CUDA").realize()
+    ti_tr_mp = Tensor(np.broadcast_to(ti_mp[:, :1, :], (1, 4, 16)).copy(), dtype=dtypes.int32, device="CUDA").realize()
+    ci_tr_mp = Tensor(np.broadcast_to(ci_ab, (1, 3, 16)).copy(), dtype=dtypes.int32, device="CUDA").realize()
+    cp_tr_mp = Tensor(np.broadcast_to(cp_ab, (1, 3, 16)).copy(), device="CUDA").realize()
+    tmeta_mp = Tensor(np.array([[[-1, 0, 1, 0], [0, 1, 3, 1 << 3], [0, 1, 5, 2 << 3], [0, 1, 9, 3 << 3]]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    ttok_mp = Tensor(np.array([[1, 6, 6, 6]], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    pk_tr, _, _ = cuda_dflash2_accept_tree(
+      ttok_mp, tmeta_mp, tv_tr_mp, ti_tr_mp, ci_tr_mp, cp_tr_mp,
+      Tensor(ap_mp, dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor.zeros((1, 7), dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor.zeros((1, 4), dtype=dtypes.int32, device="CUDA").realize(),
+      Tensor.zeros((1, 4), dtype=dtypes.int32, device="CUDA").realize(),
+    )
+    Tensor.realize(pk_ab, pk_tr)
+    self.assertEqual(int(pk_ab.numpy()[0, 1]), 7)
+    self.assertEqual(int(pk_tr.numpy()[0, 3]), 7)
 
 
 if __name__ == "__main__":

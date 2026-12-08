@@ -464,6 +464,9 @@ class _RecurrentSnapshot:
   dflash2_ring_from: int
   dflash2_ring_end: int
   last_hyper_x: np.ndarray | None
+  rope_delta: int = 0
+  rope_tail_cos: np.ndarray | None = None
+  rope_tail_sin: np.ndarray | None = None
   payload_nbytes: int = 0
   ram_nbytes: int = 0
   in_ram: bool = True
@@ -488,9 +491,10 @@ def _chunk_hash(parent_key: str, kv_format: str, has_mtp: bool, block_tokens: tu
   return h.hexdigest()[:32]
 
 
-def _snap_hash(tokens: tuple[int, ...], kv_format: str, has_mtp: bool, has_dflash2: bool) -> str:
+def _snap_hash(tokens: tuple[int, ...], kv_format: str, has_mtp: bool, has_dflash2: bool, rope_delta: int = 0) -> str:
   h = hashlib.sha256()
-  h.update(f"{kv_format}|{int(has_mtp)}|{int(has_dflash2)}|".encode("utf-8"))
+  rd_tag = f"rd{int(rope_delta)}|" if int(rope_delta) != 0 else ""
+  h.update(f"{kv_format}|{int(has_mtp)}|{int(has_dflash2)}|{rd_tag}".encode("utf-8"))
   h.update(np.asarray(tokens, dtype=np.int32).tobytes())
   return h.hexdigest()[:32]
 
@@ -565,6 +569,9 @@ def _pack_snap_arrays(sn: _RecurrentSnapshot) -> tuple[dict[str, Any], dict[str,
       arrs[f"tvs_{li}"] = sn.tail_kv_v_scales[li]
   if sn.last_hyper_x is not None:
     arrs["lhx"] = sn.last_hyper_x
+  if sn.rope_tail_cos is not None and sn.rope_tail_sin is not None:
+    arrs["rtc"] = sn.rope_tail_cos
+    arrs["rts"] = sn.rope_tail_sin
   if sn.dflash2_ring_u16 is not None:
     arrs["df2"] = sn.dflash2_ring_u16
   if sn.has_mtp and sn.mtp_tail_kv_k is not None and sn.mtp_tail_kv_v is not None and sn.mtp_tail_idx_k_blk is not None and sn.mtp_idx_k_ring_tail is not None:
@@ -589,6 +596,7 @@ def _pack_snap_arrays(sn: _RecurrentSnapshot) -> tuple[dict[str, Any], dict[str,
     "mtp_start_pos": sn.mtp_start_pos,
     "dflash2_ring_from": sn.dflash2_ring_from,
     "dflash2_ring_end": sn.dflash2_ring_end,
+    "rope_delta": int(sn.rope_delta),
     "payload_nbytes": sn.payload_nbytes,
     "snap_ram_nbytes": sn.ram_nbytes,
   }
@@ -616,7 +624,7 @@ class RadixPrefixCache:
   def __init__(
     self,
     max_checkpoints: int = 48,
-    max_bytes: int = 4 * 1024**3,
+    max_bytes: int = 6 * 1024**3,
     ssd_dir: str | Path | None = None,
     ssd_max_bytes: int = 0,
     ckpt_cls: type[Any] | None = None,
@@ -649,6 +657,12 @@ class RadixPrefixCache:
   @property
   def total_bytes(self) -> int:
     return self.chunks_ram_bytes + self.snaps_ram_bytes
+
+  @property
+  def capture_limit_bytes(self) -> int:
+    if self._ssd is not None and self._ssd.enabled:
+      return self.max_bytes + self._ssd.max_bytes
+    return self.max_bytes
 
   @property
   def ssd_store(self) -> SsdPrefixStore | None:
@@ -1004,6 +1018,11 @@ class RadixPrefixCache:
       mt_vs = ckpt.mtp_kv_v_scales[:, mtp_s0:, :].copy() if (has_mtp and kv_fmt == "nvfp4" and getattr(ckpt, "mtp_kv_v_scales", None) is not None) else None
       df2_arr = ckpt.dflash2_ring_u16.copy() if ckpt.dflash2_ring_u16 is not None else None
       last_hx = ckpt.last_hyper_x.copy() if ckpt.last_hyper_x is not None else None
+      r_delta = int(getattr(ckpt, "rope_delta", 0))
+      r_tcos_src = getattr(ckpt, "rope_tail_cos", None)
+      r_tsin_src = getattr(ckpt, "rope_tail_sin", None)
+      r_tcos = r_tcos_src.copy() if r_tcos_src is not None else None
+      r_tsin = r_tsin_src.copy() if r_tsin_src is not None else None
 
       s_nb = (
         sum(a.nbytes for a in g_conv.values()) + sum(a.nbytes for a in g_rec.values())
@@ -1012,7 +1031,7 @@ class RadixPrefixCache:
       )
       if tail_ks is not None and tail_vs is not None:
         s_nb += sum(a.nbytes for a in tail_ks.values()) + sum(a.nbytes for a in tail_vs.values())
-      for opt in (mt_k, mt_v, mt_ib, mt_r, mt_ks, mt_vs, df2_arr, last_hx):
+      for opt in (mt_k, mt_v, mt_ib, mt_r, mt_ks, mt_vs, df2_arr, last_hx, r_tcos, r_tsin):
         if opt is not None:
           s_nb += opt.nbytes
 
@@ -1023,7 +1042,7 @@ class RadixPrefixCache:
       for bk in reused_keys:
         self._chunks[bk].ref_count += 1
 
-      sn_key = _snap_hash(tokens, kv_fmt, has_mtp, has_df2)
+      sn_key = _snap_hash(tokens, kv_fmt, has_mtp, has_df2, rope_delta=r_delta)
       if sn_key in self._snaps:
         self._drop_snap_key(sn_key)
 
@@ -1046,6 +1065,7 @@ class RadixPrefixCache:
         mtp_idx_k_ring_tail=mt_r, mtp_start_pos=mtp_s0,
         dflash2_ring_u16=df2_arr, dflash2_ring_from=int(ckpt.dflash2_ring_from),
         dflash2_ring_end=int(ckpt.dflash2_ring_end), last_hyper_x=last_hx,
+        rope_delta=r_delta, rope_tail_cos=r_tcos, rope_tail_sin=r_tsin,
         payload_nbytes=int(ckpt.nbytes), ram_nbytes=s_nb, in_ram=True,
       )
       self._snaps[sn_key] = sn
@@ -1119,6 +1139,9 @@ class RadixPrefixCache:
           dflash2_ring_from=cur.dflash2_ring_from,
           dflash2_ring_end=cur.dflash2_ring_end,
           last_hyper_x=cur.last_hyper_x,
+          rope_delta=cur.rope_delta,
+          rope_tail_cos=cur.rope_tail_cos,
+          rope_tail_sin=cur.rope_tail_sin,
           payload_nbytes=cur.payload_nbytes, ram_nbytes=cur.ram_nbytes, in_ram=True, on_ssd=cur.on_ssd,
         )
       snap_key = cur.key
@@ -1163,6 +1186,9 @@ class RadixPrefixCache:
       dflash2_ring_from=int(meta["dflash2_ring_from"]),
       dflash2_ring_end=int(meta["dflash2_ring_end"]),
       last_hyper_x=arrs.get("lhx"),
+      rope_delta=int(meta.get("rope_delta", 0)),
+      rope_tail_cos=arrs.get("rtc"),
+      rope_tail_sin=arrs.get("rts"),
       payload_nbytes=int(meta["payload_nbytes"]),
       ram_nbytes=int(meta["snap_ram_nbytes"]),
       in_ram=True,
@@ -1235,6 +1261,9 @@ class RadixPrefixCache:
       dflash2_ring_from=sn.dflash2_ring_from,
       dflash2_ring_end=sn.dflash2_ring_end,
       last_hyper_x=sn.last_hyper_x.copy() if sn.last_hyper_x is not None else None,
+      rope_delta=int(sn.rope_delta),
+      rope_tail_cos=sn.rope_tail_cos.copy() if sn.rope_tail_cos is not None else None,
+      rope_tail_sin=sn.rope_tail_sin.copy() if sn.rope_tail_sin is not None else None,
       nbytes=sn.payload_nbytes,
       kv_format=sn.kv_format,
       kv_k_scales=kv_ks,

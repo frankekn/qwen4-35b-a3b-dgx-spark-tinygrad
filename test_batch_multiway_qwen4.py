@@ -837,6 +837,105 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
       self.assertIsNone(model._ckpt_pin_ptr)
       ple_bin.unlink(missing_ok=True)
 
+  def test_08_mrope_window_ckpt_decode_and_max_context_edges(self):
+    """Verify windowed mRoPE, post-decode ckpt invalidation, mRoPE ckpt roundtrip, and batch/MTP max_context bounds."""
+    from model_qwen4 import PrefixCheckpointCache
+
+    # 1. Windowed mRoPE + lazy expansion + dirty HWM reset + multimodal checkpoint + post-decode invalidation
+    model, ple_bin = _build_synthetic_4l(seed=2088, max_context=1024, prefill_chunk=64, with_mtp=True, mtp_k=2)
+    try:
+      model.reset(batch_size=1)
+      writes: list[tuple[int, int]] = []
+      orig_write = model._write_rope_segment
+
+      def _spy_write(slot: int, start_pos: int, cos_seg: np.ndarray, sin_seg: np.ndarray) -> None:
+        writes.append((int(start_pos), int(cos_seg.shape[0])))
+        orig_write(slot, start_pos, cos_seg, sin_seg)
+
+      model._write_rope_segment = _spy_write  # type: ignore[method-assign]
+      try:
+        prompt_mm = [5 + (i * 7) % 150 for i in range(64)]
+        pos_custom = np.arange(64, dtype=np.float64)
+        pos_custom[10:20] = 5.0  # image tokens reduce next_rope_pos from 64 to 62 (delta=-2)
+        freqs = np.outer(pos_custom, model._inv_freq_f64)
+        m_cos = np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32)
+        m_sin = np.concatenate([np.sin(freqs), np.sin(freqs)], axis=-1).astype(np.float32)
+        model.prefill_slot(0, prompt_mm, reset_slot=True, sync_mtp=True, mrope_cos=m_cos, mrope_sin=m_sin, next_rope_pos=62)
+        # Single initial window write (64 + 512 = 576 rows << max_context=1024)
+        self.assertEqual(writes, [(0, 576)])
+        self.assertEqual(model._slot_rope_deltas[0], -2)
+        rc_now = model.rope_cos.numpy()
+        np.testing.assert_allclose(rc_now[64], model._base_rope_cos_np[62], rtol=0, atol=0)
+
+        # Multimodal checkpoint preserves rope_delta + tail mRoPE rows across PrefixCheckpointCache
+        ckpt_mm = model.capture_slot_checkpoint(0)
+        self.assertEqual(ckpt_mm.rope_delta, -2)
+        cache_mm = PrefixCheckpointCache(max_checkpoints=4, max_bytes=256 * 1024 * 1024)
+        cache_mm.put(ckpt_mm)
+        hit_mm = cache_mm.match(prompt_mm, min_prefix=8, allow_exact=True)
+        self.assertIsNotNone(hit_mm)
+        assert hit_mm is not None
+        self.assertEqual(hit_mm.rope_delta, -2)
+
+        # Continuous decode vs restored checkpoint decode match bit-for-bit
+        tok_cont, _ = model.decode_slot_step(0, 42, return_logits=True)
+        model.reset(batch_size=1)
+        # Reset only wrote dirty HWM rows (576), not full 1024
+        self.assertEqual(writes[-1], (0, 576))
+        self.assertIsNotNone(model.restore_slot_checkpoint(0, hit_mm, next_token=None, sync_mtp=True))
+        np.testing.assert_allclose(model.rope_cos.numpy()[64], model._base_rope_cos_np[62], rtol=0, atol=0)
+        tok_rest, _ = model.decode_slot_step(0, 42, return_logits=True)
+        self.assertEqual(tok_rest, tok_cont)
+
+        # Post-decode capture invalidates stale last_hyper_x
+        ckpt_post_dec = model.capture_slot_checkpoint(0)
+        self.assertIsNone(ckpt_post_dec.last_hyper_x)
+        # Extending past 576 triggers lazy window growth with delta=-2 shift
+        writes.clear()
+        model._ensure_slot_rope_ready(0, 600)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][0], 576)
+        self.assertGreaterEqual(writes[0][0] + writes[0][1], 600)
+        np.testing.assert_allclose(model.rope_cos.numpy()[599], model._base_rope_cos_np[597], rtol=0, atol=0)
+        model.reset(batch_size=1)
+        # Restoring post-decode checkpoint sets state cleanly without stale logits
+        self.assertIsNone(model.restore_slot_checkpoint(0, ckpt_post_dec, next_token=None, sync_mtp=True))
+        nxt_direct, _ = model.decode_slot_step(0, 77, return_logits=True)
+        model.reset(batch_size=1)
+        model.prefill_slot(0, prompt_mm, reset_slot=True, sync_mtp=True, mrope_cos=m_cos, mrope_sin=m_sin, next_rope_pos=62)
+        model.decode_slot_step(0, 42, return_logits=False)
+        nxt_oracle, _ = model.decode_slot_step(0, 77, return_logits=True)
+        self.assertEqual(nxt_direct, nxt_oracle)
+      finally:
+        model._write_rope_segment = orig_write  # type: ignore[method-assign]
+    finally:
+      model.close()
+      ple_bin.unlink(missing_ok=True)
+
+    # 2. generate_batch_greedy handles full slot alongside short slot without max_context AssertionError
+    m_bg, p_bg = _build_synthetic_4l(seed=2089, max_context=128, prefill_chunk=64, with_mtp=False)
+    try:
+      p_full = [10 + (i * 3) % 100 for i in range(128)]
+      p_short = [10, 20, 30, 40, 50, 60, 70, 80]
+      ref_short = m_bg.generate_greedy(p_short, max_new_tokens=2, stop_ids=set())["tokens"]
+      res_bg = m_bg.generate_batch_greedy([p_full, p_short], max_new_tokens=2, stop_ids=set())
+      self.assertEqual(len(res_bg["tokens"][0]), 1)
+      self.assertEqual(res_bg["tokens"][1], ref_short)
+    finally:
+      m_bg.close()
+      p_bg.unlink(missing_ok=True)
+
+    # 3. generate_mtp falls back to single-token decode when remaining space < t_v
+    m_mtp, p_mtp = _build_synthetic_4l(seed=2090, max_context=16, prefill_chunk=16, with_mtp=True, mtp_k=2)
+    try:
+      prompt_14 = [4 + (i * 5) % 90 for i in range(14)]
+      ref_greedy = m_mtp.generate_greedy(prompt_14, max_new_tokens=2, stop_ids=set())["tokens"]
+      res_mtp = m_mtp.generate_mtp(prompt_14, max_new_tokens=2, stop_ids=set())
+      self.assertEqual(res_mtp["tokens"], ref_greedy)
+    finally:
+      m_mtp.close()
+      p_mtp.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

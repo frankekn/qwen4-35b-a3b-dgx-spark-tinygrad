@@ -3098,6 +3098,10 @@ class PLEStorage:
     return np.frombuffer(out, dtype=np.uint8).reshape(*row_indices.shape, rb).copy()
 
   def close(self) -> None:
+    try:
+      self.cancel_spec_prefetch()
+    except Exception:
+      pass
     bg_cond = getattr(self, "_bg_cond", None)
     if bg_cond is not None:
       with bg_cond:

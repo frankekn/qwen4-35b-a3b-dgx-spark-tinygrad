@@ -2542,21 +2542,20 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
 """
 
 
-_ROUTER_TOPK_TMPL = """
-extern "C" __global__ void __launch_bounds__(256) {name}(
+_ROUTER_TOPK_TMPL = """{extra_inc}extern "C" __global__ void __launch_bounds__(256) {name}(
     int* __restrict__ out_sel,
-    float* __restrict__ out_w,
-    const float* __restrict__ logits{pb_param}) {{
+    float* __restrict__ out_w{xbf16_param},
+    const float* __restrict__ logits{x_param}{pb_param}) {{
   constexpr int E = {E};
   constexpr int STRIDE = {stride};
   constexpr int K = {K};
-  constexpr int NORM = {norm};
+  constexpr int NORM = {norm};{extra_ce}
 
   int r = blockIdx.x;
   {pb_guard}
   int tid = threadIdx.x;
   int warp = tid >> 5;
-  int lane = tid & 31;
+  int lane = tid & 31;{xbf16_work}
 
   const float* row = logits + (unsigned long long)r * STRIDE;
   __shared__ float sh_prob[E];
@@ -9567,11 +9566,45 @@ def build_causal_conv1d_silu_inplace_src(B: int, T: int, C: int, K: int, D: int,
   return name, src
 
 
-def build_router_topk_src(E: int, stride: int, K: int, norm_topk: bool, has_pb: bool) -> tuple[str, str]:
-  name = f"q38_router_topk_{E}_{stride}_{K}_{int(norm_topk)}_{int(has_pb)}"
+def build_router_topk_src(E: int, stride: int, K: int, norm_topk: bool, has_pb: bool, D: int = 0) -> tuple[str, str]:
+  """Build 0-ULP softmax + Top-K source, optionally fused with rowwise FP32->BF16 conversion (D > 0)."""
   pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
   pb_guard = "if (r >= pos_buf[1]) return;" if has_pb else ""
-  src = _ROUTER_TOPK_TMPL.format(name=name, E=E, stride=stride, K=K, norm=int(norm_topk), pb_param=pb_param, pb_guard=pb_guard)
+  if D > 0:
+    assert D % 8 == 0
+    name = f"q4_router_topk_xbf16_{E}_{stride}_{K}_{D}_{int(norm_topk)}_{int(has_pb)}"
+    extra_inc = "#include <cuda_bf16.h>\n"
+    xbf16_param = ",\n    unsigned short* __restrict__ x_bf16"
+    x_param = ",\n    const float* __restrict__ x"
+    extra_ce = f"\n  constexpr int D8 = {D // 8};"
+    xbf16_work = (
+      "\n  for (int col8 = tid; col8 < D8; col8 += 256) {\n"
+      "    unsigned long long off4 = (unsigned long long)r * (D8 * 2ULL) + col8 * 2;\n"
+      "    const float4* x4 = reinterpret_cast<const float4*>(x) + off4;\n"
+      "    float4 v0 = x4[0], v1 = x4[1];\n"
+      "    __nv_bfloat162 b0 = __floats2bfloat162_rn(v0.x, v0.y);\n"
+      "    __nv_bfloat162 b1 = __floats2bfloat162_rn(v0.z, v0.w);\n"
+      "    __nv_bfloat162 b2 = __floats2bfloat162_rn(v1.x, v1.y);\n"
+      "    __nv_bfloat162 b3 = __floats2bfloat162_rn(v1.z, v1.w);\n"
+      "    uint4* out4 = reinterpret_cast<uint4*>(x_bf16);\n"
+      "    out4[(unsigned long long)r * D8 + col8] = make_uint4(\n"
+      "      *reinterpret_cast<unsigned int*>(&b0),\n"
+      "      *reinterpret_cast<unsigned int*>(&b1),\n"
+      "      *reinterpret_cast<unsigned int*>(&b2),\n"
+      "      *reinterpret_cast<unsigned int*>(&b3));\n"
+      "  }"
+    )
+  else:
+    name = f"q38_router_topk_{E}_{stride}_{K}_{int(norm_topk)}_{int(has_pb)}"
+    extra_inc = ""
+    xbf16_param = ""
+    x_param = ""
+    extra_ce = ""
+    xbf16_work = ""
+  src = _ROUTER_TOPK_TMPL.format(
+    name=name, E=E, stride=stride, K=K, norm=int(norm_topk), pb_param=pb_param, pb_guard=pb_guard,
+    extra_inc=extra_inc, xbf16_param=xbf16_param, x_param=x_param, extra_ce=extra_ce, xbf16_work=xbf16_work,
+  )
   return name, src
 
 
@@ -11026,6 +11059,38 @@ def cuda_router_topk(logits: Tensor, k: int = 10, norm_topk: bool = True,
 
   res = out_sel.custom_kernel(out_w, l_c, *extra, fxn=fxn)
   return res[0], res[1]
+
+
+def cuda_router_topk_xbf16(logits: Tensor, x: Tensor, k: int = 8, norm_topk: bool = True,
+                           num_experts: int | None = None, pos_buf: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
+  """GPU 0-ULP Softmax + Top-K fused with FP32->BF16 conversion for prefill M >= 128 (pos_buf[1]-aware)."""
+  dev = logits.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  M, stride = int(logits.shape[0]), int(logits.shape[1])
+  D = int(x.shape[-1])
+  E = stride if num_experts is None else int(num_experts)
+  assert E <= 1024 and k <= 32 and k <= E and E <= stride and int(x.shape[0]) == M and D % 8 == 0
+  has_pb = pos_buf is not None
+
+  name, src = build_router_topk_src(E, stride, k, norm_topk, has_pb, D=D)
+  lib = _compile_cuda(dev, name, src)
+
+  l_c = _as_contig(logits, dtypes.float32)
+  x_c = _as_contig(x, dtypes.float32)
+  out_sel = Tensor.empty((M * k,), dtype=dtypes.int32, device=dev)
+  out_w = Tensor.empty((M, k), dtype=dtypes.float32, device=dev)
+  x_bf16 = Tensor.empty((M, D), dtype=dtypes.uint16, device=dev)
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+  est = Estimates(ops=M * (E * (k + 4) + D), mem=M * (E * 4 + k * 8 + D * 6))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(M, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = out_sel.custom_kernel(out_w, x_bf16, l_c, x_c, *extra, fxn=fxn)
+  return res[0], res[1], res[2]
 
 
 def cuda_silu_mul(g: Tensor, u: Tensor) -> Tensor:
@@ -20484,7 +20549,7 @@ _DFLASH2_ATTN_PART_TMPL = """
 #include <cuda_bf16.h>
 __device__ __forceinline__ float df2_bf(__nv_bfloat16 x) {{ return __bfloat162float(x); }}
 
-extern "C" __global__ void __launch_bounds__(256) {name}(
+extern "C" __global__ void __launch_bounds__({threads}, 2) {name}(
     float* __restrict__ pm,
     float* __restrict__ pl,
     float* __restrict__ pacc,
@@ -20641,10 +20706,12 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 def build_dflash2_attn_srcs(layer_idx: int, q_heads: int = 16, kv_heads: int = 2, win: int = 2048,
                             n_layers: int = 5, block_size: int = 8, is_causal: bool = True,
                             ch: int = 12) -> tuple[str, str, str, str]:
-  assert q_heads % (kv_heads * 4) == 0 and block_size == 8
-  np_name = f"q4_df2_attn_p_l{layer_idx}_{q_heads}q{kv_heads}kv_c{ch}_cau{int(is_causal)}"
+  assert q_heads % (kv_heads * 4) == 0 and 2 <= block_size <= 8
+  threads = block_size * 32
+  b_tag = f"_b{block_size}" if block_size != 8 else ""
+  np_name = f"q4_df2_attn_p_l{layer_idx}_{q_heads}q{kv_heads}kv_c{ch}_cau{int(is_causal)}{b_tag}"
   sp = _DFLASH2_ATTN_PART_TMPL.format(
-    name=np_name, qh=q_heads, kvh=kv_heads, win=win, block_size=block_size, ch=ch,
+    name=np_name, threads=threads, qh=q_heads, kvh=kv_heads, win=win, block_size=block_size, ch=ch,
     nlayers=n_layers, layer=layer_idx, is_causal=int(is_causal), scale=repr(1.0 / math.sqrt(128.0)),
   )
   nm_name = f"q4_df2_attn_m_{q_heads}q_c{ch}"
@@ -20652,38 +20719,322 @@ def build_dflash2_attn_srcs(layer_idx: int, q_heads: int = 16, kv_heads: int = 2
   return np_name, sp, nm_name, sm
 
 
+_DFLASH2_ATTN_TC_PART_TMPL = """
+extern "C" __global__ void __launch_bounds__({threads}, 2) {name}(
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    float* __restrict__ pacc,
+    const __nv_bfloat16* __restrict__ q_ptr,
+    const __nv_bfloat16* __restrict__ kb_ptr,
+    const __nv_bfloat16* __restrict__ vb_ptr,
+    const __nv_bfloat16* __restrict__ ring_ptr,
+    const int* __restrict__ slot_meta) {{
+  constexpr int QH = {qh};
+  constexpr int KVH = {kvh};
+  constexpr int GQA = QH / KVH;
+  constexpr int HD = 128;
+  constexpr int KVW = KVH * HD;
+  constexpr int WIN = {win};
+  constexpr int BLOCK = {block_size};
+  constexpr int CH = {ch};
+  constexpr int NLAYERS = {nlayers};
+  constexpr int LAYER = {layer};
+  constexpr int IS_CAUSAL = {is_causal};
+  constexpr float SCALE = {scale}f;
+  constexpr int M_Q = GQA * BLOCK;
+  constexpr int WARPS = M_Q / 16;
+  constexpr int THREADS = WARPS * 32;
+
+  const int s = blockIdx.x;
+  const int kh = blockIdx.y;
+  const int c = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int lt = lane & 3;
+  const float NEG_INF = __uint_as_float(0xFF800000u);
+
+  const int slot_id = slot_meta[s * 3 + 0];
+  const long long start = (long long)slot_meta[s * 3 + 1];
+  const long long from_p = (long long)slot_meta[s * 3 + 2];
+
+  if (start < 0) {{
+    for (int qi = tid; qi < M_Q * 16; qi += THREADS) {{
+      int row = qi >> 4;
+      int d8 = (qi & 15) * 8;
+      int j = row / GQA;
+      int h = kh * GQA + (row - j * GQA);
+      int r = s * BLOCK + j;
+      unsigned long long at = ((unsigned long long)r * QH + h) * CH + c;
+      uint4* pz = reinterpret_cast<uint4*>(pacc + at * HD + d8);
+      pz[0] = make_uint4(0u, 0u, 0u, 0u);
+      pz[1] = make_uint4(0u, 0u, 0u, 0u);
+      if (d8 == 0) {{ pm[at] = NEG_INF; pl[at] = 0.0f; }}
+    }}
+    return;
+  }}
+
+  __shared__ __align__(16) __nv_bfloat16 sh_q[M_Q][136];
+  __shared__ __align__(16) __nv_bfloat16 sh_k[32][136];
+  __shared__ __align__(16) __nv_bfloat16 sh_vt[128][34];
+
+  for (int qi = tid; qi < M_Q * 16; qi += THREADS) {{
+    int row = qi >> 4;
+    int d8 = (qi & 15) * 8;
+    int j = row / GQA;
+    int h = kh * GQA + (row - j * GQA);
+    int r = s * BLOCK + j;
+    *reinterpret_cast<uint4*>(&sh_q[row][d8]) =
+      *reinterpret_cast<const uint4*>(q_ptr + ((unsigned long long)r * QH + h) * HD + d8);
+  }}
+
+  long long lo_min = start - (WIN - 1);
+  if (lo_min < from_p) lo_min = from_p;
+  if (lo_min < 0) lo_min = 0;
+  const long long n_ctx_all = (start > lo_min) ? (start - lo_min) : 0;
+  const long long T_all = n_ctx_all + BLOCK;
+  const long long L = (T_all + CH - 1) / CH;
+  const long long n0 = (long long)c * L;
+  const long long n1 = (n0 + L < T_all) ? (n0 + L) : T_all;
+
+  const int row_a = warp * 16 + gq;
+  const int row_b = row_a + 8;
+  const int j_a = row_a / GQA;
+  const int j_b = row_b / GQA;
+  const long long p_a = start + j_a;
+  const long long p_b = start + j_b;
+  long long lo_a = p_a - (WIN - 1);
+  if (lo_a < from_p) lo_a = from_p;
+  if (lo_a < 0) lo_a = 0;
+  long long lo_b = p_b - (WIN - 1);
+  if (lo_b < from_p) lo_b = from_p;
+  if (lo_b < 0) lo_b = 0;
+
+  float acc_o[16][4];
+  #pragma unroll
+  for (int d8 = 0; d8 < 16; ++d8) acc_o[d8][0] = acc_o[d8][1] = acc_o[d8][2] = acc_o[d8][3] = 0.0f;
+  float m_a = NEG_INF, m_b = NEG_INF, l_a = 0.0f, l_b = 0.0f;
+
+  __syncthreads();
+
+  const unsigned long long ring_base = (((unsigned long long)slot_id * NLAYERS + LAYER) * 2) * WIN * KVW;
+  const __nv_bfloat16* K = ring_ptr + ring_base;
+  const __nv_bfloat16* V = K + (unsigned long long)WIN * KVW;
+
+  for (long long n = n0; n < n1; n += 32) {{
+    int tile_n = (n + 32 <= n1) ? 32 : (int)(n1 - n);
+    for (int qi = tid; qi < 512; qi += THREADS) {{
+      int t = qi >> 4;
+      int d8 = (qi & 15) * 8;
+      if (t < tile_n) {{
+        long long nn = n + t;
+        const __nv_bfloat16 *kr, *vr;
+        if (nn < n_ctx_all) {{
+          int rslot = (int)((lo_min + nn) % WIN);
+          kr = K + (unsigned long long)rslot * KVW + kh * HD + d8;
+          vr = V + (unsigned long long)rslot * KVW + kh * HD + d8;
+        }} else {{
+          unsigned long long rb = (unsigned long long)s * BLOCK + (unsigned long long)(nn - n_ctx_all);
+          kr = kb_ptr + rb * KVW + kh * HD + d8;
+          vr = vb_ptr + rb * KVW + kh * HD + d8;
+        }}
+        *reinterpret_cast<uint4*>(&sh_k[t][d8]) = *reinterpret_cast<const uint4*>(kr);
+        uint4 vv = *reinterpret_cast<const uint4*>(vr);
+        const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) sh_vt[d8 + u][t] = vp[u];
+      }} else {{
+        *reinterpret_cast<uint4*>(&sh_k[t][d8]) = make_uint4(0u, 0u, 0u, 0u);
+        __nv_bfloat16 z0 = __float2bfloat16_rn(0.0f);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) sh_vt[d8 + u][t] = z0;
+      }}
+    }}
+    __syncthreads();
+
+    float s_tile[4][4];
+    #pragma unroll
+    for (int n8 = 0; n8 < 4; ++n8) s_tile[n8][0] = s_tile[n8][1] = s_tile[n8][2] = s_tile[n8][3] = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < HD; k += 16) {{
+      const unsigned int* q0 = reinterpret_cast<const unsigned int*>(&sh_q[row_a][k]);
+      const unsigned int* q1 = reinterpret_cast<const unsigned int*>(&sh_q[row_b][k]);
+      unsigned int a0 = q0[lt], a1 = q1[lt], a2 = q0[4 + lt], a3 = q1[4 + lt];
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; ++n8) {{
+        const unsigned int* kp = reinterpret_cast<const unsigned int*>(&sh_k[n8 * 8 + gq][k]);
+        tc_mma_m16n8k16(s_tile[n8], a0, a1, a2, a3, kp[lt], kp[4 + lt]);
+      }}
+    }}
+
+    float rmax_a = NEG_INF, rmax_b = NEG_INF;
+    bool va0[4], va1[4], vb0[4], vb1[4];
+    #pragma unroll
+    for (int n8 = 0; n8 < 4; ++n8) {{
+      int kl0 = n8 * 8 + 2 * lt;
+      long long kp0 = lo_min + n + kl0;
+      long long kp1 = kp0 + 1;
+      va0[n8] = (kl0 < tile_n) && (kp0 >= lo_a) && (IS_CAUSAL == 0 || kp0 <= p_a);
+      va1[n8] = (kl0 + 1 < tile_n) && (kp1 >= lo_a) && (IS_CAUSAL == 0 || kp1 <= p_a);
+      vb0[n8] = (kl0 < tile_n) && (kp0 >= lo_b) && (IS_CAUSAL == 0 || kp0 <= p_b);
+      vb1[n8] = (kl0 + 1 < tile_n) && (kp1 >= lo_b) && (IS_CAUSAL == 0 || kp1 <= p_b);
+      s_tile[n8][0] = va0[n8] ? (s_tile[n8][0] * SCALE) : NEG_INF;
+      s_tile[n8][1] = va1[n8] ? (s_tile[n8][1] * SCALE) : NEG_INF;
+      s_tile[n8][2] = vb0[n8] ? (s_tile[n8][2] * SCALE) : NEG_INF;
+      s_tile[n8][3] = vb1[n8] ? (s_tile[n8][3] * SCALE) : NEG_INF;
+      rmax_a = fmaxf(rmax_a, fmaxf(s_tile[n8][0], s_tile[n8][1]));
+      rmax_b = fmaxf(rmax_b, fmaxf(s_tile[n8][2], s_tile[n8][3]));
+    }}
+    rmax_a = fmaxf(rmax_a, __shfl_xor_sync(0xffffffffu, rmax_a, 1));
+    rmax_a = fmaxf(rmax_a, __shfl_xor_sync(0xffffffffu, rmax_a, 2));
+    rmax_b = fmaxf(rmax_b, __shfl_xor_sync(0xffffffffu, rmax_b, 1));
+    rmax_b = fmaxf(rmax_b, __shfl_xor_sync(0xffffffffu, rmax_b, 2));
+
+    if (rmax_a > NEG_INF) {{
+      float mn_a = fmaxf(m_a, rmax_a);
+      float corr_a = (m_a > NEG_INF) ? __expf(m_a - mn_a) : 0.0f;
+      l_a *= corr_a;
+      #pragma unroll
+      for (int d8 = 0; d8 < 16; ++d8) {{ acc_o[d8][0] *= corr_a; acc_o[d8][1] *= corr_a; }}
+      float rsum_a = 0.0f;
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; ++n8) {{
+        s_tile[n8][0] = va0[n8] ? __expf(s_tile[n8][0] - mn_a) : 0.0f;
+        s_tile[n8][1] = va1[n8] ? __expf(s_tile[n8][1] - mn_a) : 0.0f;
+        rsum_a += s_tile[n8][0] + s_tile[n8][1];
+      }}
+      rsum_a += __shfl_xor_sync(0xffffffffu, rsum_a, 1);
+      rsum_a += __shfl_xor_sync(0xffffffffu, rsum_a, 2);
+      l_a += rsum_a;
+      m_a = mn_a;
+    }} else {{
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; ++n8) s_tile[n8][0] = s_tile[n8][1] = 0.0f;
+    }}
+
+    if (rmax_b > NEG_INF) {{
+      float mn_b = fmaxf(m_b, rmax_b);
+      float corr_b = (m_b > NEG_INF) ? __expf(m_b - mn_b) : 0.0f;
+      l_b *= corr_b;
+      #pragma unroll
+      for (int d8 = 0; d8 < 16; ++d8) {{ acc_o[d8][2] *= corr_b; acc_o[d8][3] *= corr_b; }}
+      float rsum_b = 0.0f;
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; ++n8) {{
+        s_tile[n8][2] = vb0[n8] ? __expf(s_tile[n8][2] - mn_b) : 0.0f;
+        s_tile[n8][3] = vb1[n8] ? __expf(s_tile[n8][3] - mn_b) : 0.0f;
+        rsum_b += s_tile[n8][2] + s_tile[n8][3];
+      }}
+      rsum_b += __shfl_xor_sync(0xffffffffu, rsum_b, 1);
+      rsum_b += __shfl_xor_sync(0xffffffffu, rsum_b, 2);
+      l_b += rsum_b;
+      m_b = mn_b;
+    }} else {{
+      #pragma unroll
+      for (int n8 = 0; n8 < 4; ++n8) s_tile[n8][2] = s_tile[n8][3] = 0.0f;
+    }}
+
+    #pragma unroll
+    for (int k_pv = 0; k_pv < 2; ++k_pv) {{
+      unsigned int pa0 = tc_pack_bf16x2(s_tile[2 * k_pv][0], s_tile[2 * k_pv][1]);
+      unsigned int pa1 = tc_pack_bf16x2(s_tile[2 * k_pv][2], s_tile[2 * k_pv][3]);
+      unsigned int pa2 = tc_pack_bf16x2(s_tile[2 * k_pv + 1][0], s_tile[2 * k_pv + 1][1]);
+      unsigned int pa3 = tc_pack_bf16x2(s_tile[2 * k_pv + 1][2], s_tile[2 * k_pv + 1][3]);
+      int kv_base = k_pv * 16;
+      #pragma unroll
+      for (int d8 = 0; d8 < 16; ++d8) {{
+        const unsigned int* vp = reinterpret_cast<const unsigned int*>(&sh_vt[d8 * 8 + gq][kv_base]);
+        tc_mma_m16n8k16(acc_o[d8], pa0, pa1, pa2, pa3, vp[lt], vp[4 + lt]);
+      }}
+    }}
+    __syncthreads();
+  }}
+
+  const int r_a = s * BLOCK + j_a;
+  const int h_a = kh * GQA + (row_a - j_a * GQA);
+  const unsigned long long at_a = ((unsigned long long)r_a * QH + h_a) * CH + c;
+  const int r_b = s * BLOCK + j_b;
+  const int h_b = kh * GQA + (row_b - j_b * GQA);
+  const unsigned long long at_b = ((unsigned long long)r_b * QH + h_b) * CH + c;
+  float* pa_a = pacc + at_a * HD;
+  float* pa_b = pacc + at_b * HD;
+  #pragma unroll
+  for (int d8 = 0; d8 < 16; ++d8) {{
+    *reinterpret_cast<float2*>(&pa_a[d8 * 8 + 2 * lt]) = make_float2(acc_o[d8][0], acc_o[d8][1]);
+    *reinterpret_cast<float2*>(&pa_b[d8 * 8 + 2 * lt]) = make_float2(acc_o[d8][2], acc_o[d8][3]);
+  }}
+  if (lt == 0) {{
+    pm[at_a] = m_a; pl[at_a] = l_a;
+    pm[at_b] = m_b; pl[at_b] = l_b;
+  }}
+}}
+"""
+
+
+def build_dflash2_attn_tc_srcs(layer_idx: int, q_heads: int = 16, kv_heads: int = 2, win: int = 2048,
+                               n_layers: int = 5, block_size: int = 8, is_causal: bool = True,
+                               ch: int = 12) -> tuple[str, str, str, str, int]:
+  assert q_heads % kv_heads == 0 and block_size in (4, 6, 8) and ((q_heads // kv_heads) * block_size) % 16 == 0
+  warps = ((q_heads // kv_heads) * block_size) // 16
+  threads = warps * 32
+  np_name = f"q4_df2_attntc_p_l{layer_idx}_{q_heads}q{kv_heads}kv_b{block_size}_c{ch}_cau{int(is_causal)}"
+  sp = _TC_MMA_HELPER + _DFLASH2_ATTN_TC_PART_TMPL.format(
+    name=np_name, threads=threads, qh=q_heads, kvh=kv_heads, win=win, block_size=block_size, ch=ch,
+    nlayers=n_layers, layer=layer_idx, is_causal=int(is_causal), scale=repr(1.0 / math.sqrt(128.0)),
+  )
+  nm_name = f"q4_df2_attn_m_{q_heads}q_c{ch}"
+  sm = _DFLASH2_ATTN_MERGE_TMPL.format(name=nm_name, qh=q_heads, ch=ch)
+  return np_name, sp, nm_name, sm, threads
+
+
 def cuda_dflash2_attn(q_bf16: Tensor, kb_bf16: Tensor, vb_bf16: Tensor, ring_bf16: Tensor,
                       slot_meta_i32: Tensor, layer_idx: int, q_heads: int = 16, kv_heads: int = 2,
                       win: int = 2048, n_layers: int = 5, block_size: int = 8,
-                      is_causal: bool = True, ch: int = 12) -> Tensor:
+                      is_causal: bool = True, ch: int | None = None) -> Tensor:
   M = int(q_bf16.shape[0])
   assert M % block_size == 0 and 0 <= layer_idx < n_layers
   S = M // block_size
-  gqa_sub = (q_heads // kv_heads) // 4
   dev = q_bf16.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
-  np_name, sp, nm_name, sm = build_dflash2_attn_srcs(
-    layer_idx, q_heads, kv_heads, win, n_layers, block_size, is_causal, ch,
+  use_tc = (
+    q_heads % kv_heads == 0
+    and block_size in (4, 6, 8)
+    and ((q_heads // kv_heads) * block_size) % 16 == 0
   )
+  ch_use = int(ch) if ch is not None else (24 if (use_tc and S == 1) else 12)
+  if use_tc:
+    np_name, sp, nm_name, sm, threads_p = build_dflash2_attn_tc_srcs(
+      layer_idx, q_heads, kv_heads, win, n_layers, block_size, is_causal, ch_use,
+    )
+    g1_p = kv_heads
+  else:
+    gqa_sub = (q_heads // kv_heads) // 4
+    threads_p = block_size * 32
+    g1_p = kv_heads * gqa_sub
+    np_name, sp, nm_name, sm = build_dflash2_attn_srcs(
+      layer_idx, q_heads, kv_heads, win, n_layers, block_size, is_causal, ch_use,
+    )
   lib_p = _compile_cuda(dev, np_name, sp)
   lib_m = _compile_cuda(dev, nm_name, sm)
   est_p = Estimates(ops=S * block_size * q_heads * win * 256, mem=S * win * kv_heads * 128 * 4)
-  pm = Tensor.empty((M, q_heads, ch), dtype=dtypes.float32, device=dev)
-  pl = Tensor.empty((M, q_heads, ch), dtype=dtypes.float32, device=dev)
-  pacc = Tensor.empty((M, q_heads, ch, 128), dtype=dtypes.float32, device=dev)
+  pm = Tensor.empty((M, q_heads, ch_use), dtype=dtypes.float32, device=dev)
+  pl = Tensor.empty((M, q_heads, ch_use), dtype=dtypes.float32, device=dev)
+  pacc = Tensor.empty((M, q_heads, ch_use, 128), dtype=dtypes.float32, device=dev)
 
   def fxn_p(pmu: UOp, plu: UOp, pau: UOp, qu: UOp, kbu: UOp, vbu: UOp, ru: UOp, smu: UOp) -> UOp:
-    lidx = UOp.special(256, "lidx0")
+    lidx = UOp.special(threads_p, "lidx0")
     gidx0 = UOp.special(S, "gidx0")
-    gidx1 = UOp.special(kv_heads * gqa_sub, "gidx1")
-    gidx2 = UOp.special(ch, "gidx2")
+    gidx1 = UOp.special(g1_p, "gidx1")
+    gidx2 = UOp.special(ch_use, "gidx2")
     sink = UOp.sink(pmu.base, plu.base, pau.base, qu.base, kbu.base, vbu.base, ru.base, smu.base,
                     lidx, gidx0, gidx1, gidx2, arg=KernelInfo(name=np_name, estimates=est_p))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sp), UOp(Ops.BINARY, arg=lib_p)))
 
   res_p = pm.custom_kernel(pl, pacc, q_bf16, kb_bf16, vb_bf16, ring_bf16, slot_meta_i32, fxn=fxn_p)
   out = Tensor.empty((M, q_heads * 128), dtype=dtypes.float32, device=dev)
-  est_m = Estimates(ops=M * q_heads * ch * 128 * 4, mem=M * q_heads * ch * 128 * 4)
+  est_m = Estimates(ops=M * q_heads * ch_use * 128 * 4, mem=M * q_heads * ch_use * 128 * 4)
 
   def fxn_m(ou: UOp, pmu: UOp, plu: UOp, pau: UOp) -> UOp:
     lidx = UOp.special(128, "lidx0")
@@ -24880,6 +25231,16 @@ def get_kernel_sources() -> dict[str, str]:
     "router_topk_gsort_tiles_xbf16_32": build_router_topk_group_sort_tiles_xbf16_src(256, 257, 8, 32, 2048, tile_m=32)[1],
     "mxfp8_smbf16_shx_16x12352_nt2": build_mxfp8_dense_gemm_smallm_bf16tc_src(16, 12352, 2048, False, nt=2)[1],
     "mxfp8_smbf16_shx_32x12352_nt2": build_mxfp8_dense_gemm_smallm_bf16tc_src(32, 12352, 2048, False, nt=2)[1],
+    # v0.8.0: causal blk truncated DFlash2 Attn + Shared-KV BF16 TC Attn, M=16/32 tiled MoE, fused prefill router+xbf16
+    "df2_attn_p_16q2kv_b4_c12": build_dflash2_attn_srcs(0, 16, 2, 2048, 5, 4, True, 12)[1],
+    "df2_attntc_p_16q2kv_b4_c24": build_dflash2_attn_tc_srcs(0, 16, 2, 2048, 5, 4, True, 24)[1],
+    "df2_attntc_p_16q2kv_b6_c12": build_dflash2_attn_tc_srcs(0, 16, 2, 2048, 5, 6, True, 12)[1],
+    "df2_attntc_p_16q2kv_b8_c12": build_dflash2_attn_tc_srcs(0, 16, 2, 2048, 5, 8, True, 12)[1],
+    "nvfp4_moe_t16_splitgu_bf16tc": build_nvfp4_moe_splitgu_bf16tc_src(512, 2048, 8, tile_m=16)[1],
+    "nvfp4_moe_t32_splitgu_bf16tc": build_nvfp4_moe_splitgu_bf16tc_src(512, 2048, 8, tile_m=32)[1],
+    "nvfp4_moe_t16_down_bf16in": build_nvfp4_moe_down_bf16in_src(2048, 512, tile_m=16)[1],
+    "nvfp4_moe_t32_down_o128_bf16in": build_nvfp4_moe_down_bf16in_src(2048, 512, tile_m=32)[1],
+    "router_topk_xbf16_256_2048": build_router_topk_src(256, 257, 8, True, True, D=2048)[1],
   }
   out.update(get_bf16x_kernel_sources())
   return out

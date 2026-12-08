@@ -1412,12 +1412,12 @@ class Qwen4ServerEngine:
             if self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
               req.dflash2_ema_acc = 0.65 * req.dflash2_ema_acc + 0.35 * float(n_acc)
               if use_tree_step:
-                if cur_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 1.35:
+                if cur_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 1.50:
                   req.dflash2_tv = 4
-                elif cur_tv == 4 and (req.dflash2_ema_acc >= 1.85 or n_acc == 3):
+                elif cur_tv == 4 and (req.dflash2_ema_acc >= 1.80 or n_acc == 3):
                   req.dflash2_tv = 8
                   if n_acc == 3:
-                    req.dflash2_ema_acc = max(req.dflash2_ema_acc, 2.2)
+                    req.dflash2_ema_acc = max(req.dflash2_ema_acc, 2.20)
               else:
                 if req.dflash2_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 2.4:
                   req.dflash2_tv = 6
@@ -1495,8 +1495,8 @@ class Qwen4ServerEngine:
               ema = 0.75 * self._df2_batch_ema_acc.get(b_key, 1.5) + 0.25 * batch_mean_acc
               self._df2_batch_ema_acc[b_key] = ema
               if use_tree_b:
-                tr_hi_promo = 2.65 if b_key <= 2 else 2.85
-                tr_hi_demo = 2.35 if b_key <= 2 else 2.55
+                tr_hi_promo = 2.50 if b_key <= 2 else 2.75
+                tr_hi_demo = 2.20 if b_key <= 2 else 2.45
                 if cur_tv_b == 4 and ema >= tr_hi_promo:
                   self._df2_batch_tv[b_key] = 8
                 elif cur_tv_b >= 8 and ema < tr_hi_demo:

@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import struct
+from typing import Any
 
 import numpy as np
 from tinygrad import Device, Tensor, TinyJit, dtypes
@@ -136,6 +137,7 @@ class DFlash2Qwen4Drafter:
     self._draft_dev_ptrs: dict[tuple[int, int], tuple[object, ...]] = {}
     self._draft_tree_dev_ptrs: dict[tuple[int, int], tuple[object, ...]] = {}
     self._ingest_dev_ptrs: dict[tuple[int, int], tuple[int, object, int, int]] = {}
+    self._ev_draft_done: object | None = None
 
     assert weight_fmt in ("mxfp8", "bf16"), f"Unsupported DFlash2 weight_fmt={weight_fmt}"
     self.target = target
@@ -586,15 +588,19 @@ class DFlash2Qwen4Drafter:
     if sync:
       check(cuda.cuStreamSynchronize(stream))
 
+  def _effective_block_size(self, d_eff: int) -> int:
+    return (d_eff + 1) if (self.is_causal and d_eff < self.depth) else self.block_size
+
   def _ensure_draft_state(self, S: int, draft_depth: int | None = None):
     d_eff = self.depth if draft_depth is None else int(draft_depth)
     assert 1 <= d_eff <= self.depth
+    blk_eff = self._effective_block_size(d_eff)
     is_full = (d_eff == self.depth)
     st = self._draft_states.get(S) if is_full else self._draft_states_short.get((S, d_eff))
     if st is None:
       dev = self.device
       dev_obj = Device[dev]
-      M = S * self.block_size
+      M = S * blk_eff
       M_draft = S * d_eff
       ids_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
       bpos_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
@@ -636,7 +642,7 @@ class DFlash2Qwen4Drafter:
           for li, layer in enumerate(self.layers):
             y = cuda_rmsnorm_1d(x, layer.in_norm, eps=self.eps)
             dyn = self._lin(layer.a_proj, y)
-            y2 = cuda_dflash2_conv(y, dyn, layer.a_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+            y2 = cuda_dflash2_conv(y, dyn, layer.a_base, which=0, block_size=blk_eff, group_size=self.conv_group_size)
             qkv = self._lin(layer.qkv, y2)
             q, kb, vb = cuda_dflash2_block_qkv(
               qkv, layer.q_norm, layer.k_norm, bpos_buf,
@@ -645,21 +651,21 @@ class DFlash2Qwen4Drafter:
             att = cuda_dflash2_attn(
               q, kb, vb, self.ring_bf16, slot_meta_buf, li,
               q_heads=self.q_heads, kv_heads=self.kv_heads, win=self.win,
-              n_layers=self.n_layers, block_size=self.block_size, is_causal=self.is_causal,
+              n_layers=self.n_layers, block_size=blk_eff, is_causal=self.is_causal,
             )
             a = self._lin(layer.o, att)
-            x = cuda_dflash2_conv(a, dyn, layer.a_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+            x = cuda_dflash2_conv(a, dyn, layer.a_base, which=1, res=x, block_size=blk_eff, group_size=self.conv_group_size)
 
             y = cuda_rmsnorm_1d(x, layer.post_norm, eps=self.eps)
             dyn_m = self._lin(layer.m_proj, y)
-            y2_m = cuda_dflash2_conv(y, dyn_m, layer.m_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+            y2_m = cuda_dflash2_conv(y, dyn_m, layer.m_base, which=0, block_size=blk_eff, group_size=self.conv_group_size)
             gu = self._lin(layer.gu, y2_m)
             act = cuda_dflash2_swiglu(gu)
             am = self._lin(layer.down, act)
-            x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+            x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=blk_eff, group_size=self.conv_group_size)
 
           y = cuda_rmsnorm_1d(x, self.norm, eps=self.eps)
-          y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
+          y_draft = y.reshape(S, blk_eff, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
           logits = target._draft_lm_head(y_draft)
           g = self._lin(self.hproj, y_draft)
           walks, chances, c_ids, c_probs = cuda_dflash2_top16_select(
@@ -721,6 +727,7 @@ class DFlash2Qwen4Drafter:
     S = len(slot_ids)
     assert 1 <= S <= self.max_batch
     d_eff = self.depth if max_tv is None else min(self.depth, max(1, int(max_tv) - 1))
+    blk_eff = self._effective_block_size(d_eff)
     (
       dgraph, ids_buf, bpos_buf, slot_meta_buf, anchors_buf, keys_buf,
       walks_buf, chances_buf, cand_ids_buf, cand_probs_buf,
@@ -728,10 +735,10 @@ class DFlash2Qwen4Drafter:
     ) = self._ensure_draft_state(S, draft_depth=d_eff)
 
     for si, (slot, pend, anc, tp, sd) in enumerate(zip(slot_ids, pending_toks, anchors, temps, seeds)):
-      base_r = si * self.block_size
+      base_r = si * blk_eff
       if int(anc) < 0:
-        h_ids[base_r : base_r + self.block_size] = 0
-        h_bpos[base_r : base_r + self.block_size] = -1
+        h_ids[base_r : base_r + blk_eff] = 0
+        h_bpos[base_r : base_r + blk_eff] = -1
         h_smeta[si, 0] = 0
         h_smeta[si, 1] = -1
         h_smeta[si, 2] = 0
@@ -742,8 +749,8 @@ class DFlash2Qwen4Drafter:
       anc_i = int(anc)
       pend_i = int(pend)
       h_ids[base_r] = pend_i
-      h_ids[base_r + 1 : base_r + self.block_size] = self.mask_token_id
-      h_bpos[base_r : base_r + self.block_size] = anc_i + self._bpos_offsets
+      h_ids[base_r + 1 : base_r + blk_eff] = self.mask_token_id
+      h_bpos[base_r : base_r + blk_eff] = anc_i + self._bpos_offsets[:blk_eff]
       h_smeta[si, 0] = int(slot)
       h_smeta[si, 1] = anc_i
       h_smeta[si, 2] = int(self.ring_from[slot])
@@ -809,12 +816,13 @@ class DFlash2Qwen4Drafter:
     d_eff = self.depth if draft_depth is None else int(draft_depth)
     assert d_eff in (3, 7) and d_eff <= self.depth
     tv_blk = d_eff + 1
+    blk_eff = self._effective_block_size(d_eff)
     key = (int(S), d_eff)
     st = self._draft_tree_states.get(key)
     if st is None:
       dev = self.device
       dev_obj = Device[dev]
-      M = S * self.block_size
+      M = S * blk_eff
       M_draft = S * d_eff
       ids_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
       bpos_buf = Tensor.zeros(M, dtype=dtypes.int32, device=dev).realize()
@@ -856,7 +864,7 @@ class DFlash2Qwen4Drafter:
           for li, layer in enumerate(self.layers):
             y = cuda_rmsnorm_1d(x, layer.in_norm, eps=self.eps)
             dyn = self._lin(layer.a_proj, y)
-            y2 = cuda_dflash2_conv(y, dyn, layer.a_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+            y2 = cuda_dflash2_conv(y, dyn, layer.a_base, which=0, block_size=blk_eff, group_size=self.conv_group_size)
             qkv = self._lin(layer.qkv, y2)
             q, kb, vb = cuda_dflash2_block_qkv(
               qkv, layer.q_norm, layer.k_norm, bpos_buf,
@@ -865,21 +873,21 @@ class DFlash2Qwen4Drafter:
             att = cuda_dflash2_attn(
               q, kb, vb, self.ring_bf16, slot_meta_buf, li,
               q_heads=self.q_heads, kv_heads=self.kv_heads, win=self.win,
-              n_layers=self.n_layers, block_size=self.block_size, is_causal=self.is_causal,
+              n_layers=self.n_layers, block_size=blk_eff, is_causal=self.is_causal,
             )
             a = self._lin(layer.o, att)
-            x = cuda_dflash2_conv(a, dyn, layer.a_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+            x = cuda_dflash2_conv(a, dyn, layer.a_base, which=1, res=x, block_size=blk_eff, group_size=self.conv_group_size)
 
             y = cuda_rmsnorm_1d(x, layer.post_norm, eps=self.eps)
             dyn_m = self._lin(layer.m_proj, y)
-            y2_m = cuda_dflash2_conv(y, dyn_m, layer.m_base, which=0, block_size=self.block_size, group_size=self.conv_group_size)
+            y2_m = cuda_dflash2_conv(y, dyn_m, layer.m_base, which=0, block_size=blk_eff, group_size=self.conv_group_size)
             gu = self._lin(layer.gu, y2_m)
             act = cuda_dflash2_swiglu(gu)
             am = self._lin(layer.down, act)
-            x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=self.block_size, group_size=self.conv_group_size)
+            x = cuda_dflash2_conv(am, dyn_m, layer.m_base, which=1, res=x, block_size=blk_eff, group_size=self.conv_group_size)
 
           y = cuda_rmsnorm_1d(x, self.norm, eps=self.eps)
-          y_draft = y.reshape(S, self.block_size, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
+          y_draft = y.reshape(S, blk_eff, self.hidden_size)[:, 1 : 1 + d_eff, :].contiguous().reshape(M_draft, self.hidden_size)
           logits = target._draft_lm_head(y_draft)
           g = self._lin(self.hproj, y_draft)
           t_toks, t_meta, t_cids, t_cprobs = cuda_dflash2_top16_tree_select(
@@ -931,6 +939,7 @@ class DFlash2Qwen4Drafter:
     return_proposal: bool = False,
     on_gpu_launched: Callable[[], None] | None = None,
     copy_outputs: bool = True,
+    chain_vpre_dst: tuple[int, int, int, int, Any] | None = None,
   ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Draft probability-guided or Gumbel-Top-K T_v in {4, 8} trees in topological order."""
     from tinygrad.runtime.autogen import cuda
@@ -941,16 +950,17 @@ class DFlash2Qwen4Drafter:
     tv_i = 8 if max_tv is None else int(max_tv)
     assert tv_i in (4, 8)
     d_eff = tv_i - 1
+    blk_eff = self._effective_block_size(d_eff)
     (
       dgraph, _ib, _bb, _smb, _ab, _kb, _ttb, _tmb, _tcib, _tcpb,
       h_ids, h_bpos, h_smeta, h_anc, h_keys, h_ttoks, h_tmeta, h_tcids, h_tcprobs, _ptrs,
     ) = self._ensure_draft_tree_state(S, draft_depth=d_eff)
 
     for si, (slot, pend, anc) in enumerate(zip(slot_ids, pending_toks, anchors)):
-      base_r = si * self.block_size
+      base_r = si * blk_eff
       if int(anc) < 0:
-        h_ids[base_r : base_r + self.block_size] = 0
-        h_bpos[base_r : base_r + self.block_size] = -1
+        h_ids[base_r : base_r + blk_eff] = 0
+        h_bpos[base_r : base_r + blk_eff] = -1
         h_smeta[si, 0] = 0
         h_smeta[si, 1] = -1
         h_smeta[si, 2] = 0
@@ -961,8 +971,8 @@ class DFlash2Qwen4Drafter:
       anc_i = int(anc)
       pend_i = int(pend)
       h_ids[base_r] = pend_i
-      h_ids[base_r + 1 : base_r + self.block_size] = self.mask_token_id
-      h_bpos[base_r : base_r + self.block_size] = anc_i + self._bpos_offsets
+      h_ids[base_r + 1 : base_r + blk_eff] = self.mask_token_id
+      h_bpos[base_r : base_r + blk_eff] = anc_i + self._bpos_offsets[:blk_eff]
       h_smeta[si, 0] = int(slot)
       h_smeta[si, 1] = anc_i
       h_smeta[si, 2] = int(self.ring_from[slot])
@@ -1003,10 +1013,26 @@ class DFlash2Qwen4Drafter:
     if return_proposal:
       check(cuda.cuMemcpyDtoHAsync_v2(htci_p, d_tcids, htci_nb, stream))
       check(cuda.cuMemcpyDtoHAsync_v2(htcp_p, d_tcprobs, htcp_nb, stream))
-    if on_gpu_launched is not None:
+    if chain_vpre_dst is not None:
+      v_d_cand, v_hc_nb, v_d_tmeta, v_ht_nb, v_gexec_pre = chain_vpre_dst
+      assert int(htt_nb) == int(v_hc_nb) and int(htm_nb) == int(v_ht_nb)
+      if self._ev_draft_done is None:
+        ev = cuda.CUevent()
+        check(cuda.cuEventCreate(ctypes.byref(ev), getattr(cuda, "CU_EVENT_DISABLE_TIMING", 2)))
+        self._ev_draft_done = ev
+      check(cuda.cuEventRecord(self._ev_draft_done, stream))
+      check(cuda.cuMemcpyDtoDAsync_v2(v_d_cand, d_ttoks, v_hc_nb, stream))
+      check(cuda.cuMemcpyDtoDAsync_v2(v_d_tmeta, d_tmeta, v_ht_nb, stream))
+      check(cuda.cuGraphLaunch(v_gexec_pre, stream))
       cuda.cuStreamQuery(stream)
-      on_gpu_launched()
-    check(cuda.cuStreamSynchronize(stream))
+      if on_gpu_launched is not None:
+        on_gpu_launched()
+      check(cuda.cuEventSynchronize(self._ev_draft_done))
+    else:
+      if on_gpu_launched is not None:
+        cuda.cuStreamQuery(stream)
+        on_gpu_launched()
+      check(cuda.cuStreamSynchronize(stream))
     if return_proposal:
       if copy_outputs:
         return h_ttoks.copy(), h_tmeta.copy(), h_tcids.copy(), h_tcprobs.copy()
@@ -1088,6 +1114,15 @@ class DFlash2Qwen4Drafter:
       self._blk_ingest_events.clear()
     if hasattr(self, "_pf_ingest_events"):
       self._pf_ingest_events.clear()
+    if getattr(self, "_ev_draft_done", None) is not None:
+      try:
+        if dev_obj is not None:
+          from tinygrad.runtime.autogen import cuda
+          cuda.cuCtxSetCurrent(dev_obj.context)
+          cuda.cuEventDestroy_v2(self._ev_draft_done)
+      except Exception:
+        pass
+      self._ev_draft_done = None
     if dev_obj is not None:
       _free_pinned_ptr(dev_obj, getattr(self, "_p_ingest_meta", None))
       _free_pinned_ptr(dev_obj, getattr(self, "_p_pf_meta", None))

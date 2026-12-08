@@ -1961,6 +1961,163 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       pc_ssd.close()
       shutil.rmtree(ssd_dir, ignore_errors=True)
 
+  def test_11_dflash2_tree_adaptive_tv_thresholds(self):
+    tok = _build_synthetic_tokenizer(1024)
+    seen_b1: list[int] = []
+    seen_batch: list[tuple[int, int]] = []
+    next_acc_b1 = [0]
+    next_acc_batch = [0]
+
+    class _FakeDf2:
+      block_size = 8
+      max_batch = 4
+
+      def __init__(self):
+        self.ring_end = [0, 0, 0, 0]
+
+      def reset_slot(self, _slot: int) -> None:
+        pass
+
+    class _FakeTreeModel:
+      def __init__(self):
+        self.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+        self.batch_size = 4
+        self.prefill_chunk_size = 32
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = "CUDA"
+        self.vision = None
+        self.mtp = None
+        self.mtp_k = 0
+        self.t_v = 8
+        self.dflash2 = _FakeDf2()
+        self.ple_storage = None
+        self.ple_meta = None
+        self.seq_positions = [0, 0, 0, 0]
+        self.token_histories = [[], [], [], []]
+        self._mtp_active_slots = [False, False, False, False]
+        self._dflash2_active_slots = [False, False, False, False]
+        self._mtp_slots = [0, 0, 0, 0]
+        self._mtp_prev_emitted_slots = [[], [], [], []]
+        self._slot_rope_dirty = [False, False, False, False]
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        self.dflash2.ring_end[slot] = len(prompt_ids)
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[42] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], _offset: int, **_kw):
+        return len(prompt_ids), self.prefill_slot(slot, prompt_ids)
+
+      def dflash2_decode_step(self, slot: int, _pending_tok: int, *, cur_tv: int = 8, **_kw):
+        seen_b1.append(cur_tv)
+        n_acc = min(next_acc_b1[0], cur_tv - 1)
+        em = [50] * (n_acc + 1)
+        self.seq_positions[slot] += len(em)
+        self.dflash2.ring_end[slot] = self.seq_positions[slot]
+        return em, n_acc, {"step_s": 0.001}
+
+      def dflash2_decode_batch_step(self, slots: list[int], _pending: list[int], *, cur_tv: int = 4, **_kw):
+        seen_batch.append((len(slots), cur_tv))
+        n_acc = min(next_acc_batch[0], cur_tv - 1)
+        em_map = {s: [50] * (n_acc + 1) for s in slots}
+        acc_map = {s: n_acc for s in slots}
+        for s in slots:
+          self.seq_positions[s] += n_acc + 1
+          self.dflash2.ring_end[s] = self.seq_positions[s]
+        return em_map, acc_map, {"step_s": 0.001}
+
+    fake_m = _FakeTreeModel()
+    eng = Qwen4ServerEngine(
+      fake_m,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-adaptive-tv",
+      max_batch=4,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_adaptive_tv=True,
+      dflash2_tree=True,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    try:
+      def _sub(rid: str):
+        return eng.submit(
+          [10, 11], max_tokens=64, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
+          repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+          cancel_ev=threading.Event(), req_id=rid, expect_think=False,
+        )
+
+      # 1. B=1 Tree {4, 8}: starts at 8, demotes when ema < 1.50 (step>=2), promotes on ema >= 1.80 or n_acc == 3
+      r0 = _sub("tv-b1")
+      eng._admit_and_prefill_tick()
+      r0.dflash2_ema_acc = 2.10
+      next_acc_b1[0] = 0
+      eng._step_active()  # ema -> 1.365 on step 1 (<2 stays 8)
+      self.assertEqual(r0.dflash2_tv, 8)
+      eng._step_active()  # ema -> 0.887 < 1.50 -> demotes to 4
+      self.assertEqual(r0.dflash2_tv, 4)
+      next_acc_b1[0] = 2
+      eng._step_active()  # ema -> 1.277 (< 1.80 stays 4)
+      self.assertEqual(r0.dflash2_tv, 4)
+      eng._step_active()  # ema -> 1.530 (< 1.80 stays 4)
+      self.assertEqual(r0.dflash2_tv, 4)
+      next_acc_b1[0] = 3
+      eng._step_active()  # n_acc == 3 triggers instant promotion to 8 and floors ema >= 2.20
+      self.assertEqual(r0.dflash2_tv, 8)
+      self.assertGreaterEqual(r0.dflash2_ema_acc, 2.20)
+      self.assertEqual(seen_b1, [8, 8, 4, 4, 4])
+      eng._finish_req(r0, "stop")
+
+      # 2. B=2 Tree {4, 8}: promotes at >= 2.50, hysteresis stays 8 at [2.20, 2.50), demotes < 2.20
+      r1, r2 = _sub("tv-b2-a"), _sub("tv-b2-b")
+      eng._admit_and_prefill_tick()
+      eng._admit_and_prefill_tick()
+      self.assertEqual(len(eng._active), 2)
+      eng._df2_batch_tv[2] = 4
+      eng._df2_batch_ema_acc[2] = 2.40
+      next_acc_batch[0] = 3  # ema -> 0.75*2.4 + 0.25*3 = 2.55 >= 2.50 -> promote 8
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[2], 8)
+      next_acc_batch[0] = 2  # ema -> 0.75*2.55 + 0.25*2 = 2.4125 (>= 2.20 stays 8)
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[2], 8)
+      next_acc_batch[0] = 1  # ema -> 0.75*2.4125 + 0.25*1 = 2.059 < 2.20 -> demote 4
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[2], 4)
+
+      # 3. B=3 Tree {4, 8}: promotes at >= 2.75, demotes < 2.45
+      r3 = _sub("tv-b3-c")
+      eng._admit_and_prefill_tick()
+      self.assertEqual(len(eng._active), 3)
+      b3_key = 3
+      eng._df2_batch_tv[b3_key] = 4
+      eng._df2_batch_ema_acc[b3_key] = 2.70
+      next_acc_batch[0] = 3  # ema -> 0.75*2.7 + 0.25*3 = 2.775 >= 2.75 -> promote 8
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[b3_key], 8)
+      next_acc_batch[0] = 2  # ema -> 2.581 (>= 2.45 stays 8)
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[b3_key], 8)
+      next_acc_batch[0] = 1  # ema -> 0.75*2.581 + 0.25*1 = 2.186 < 2.45 -> demote 4
+      eng._step_active()
+      self.assertEqual(eng._df2_batch_tv[b3_key], 4)
+      self.assertIn((2, 8), seen_batch)
+      self.assertIn((3, 8), seen_batch)
+    finally:
+      eng.close()
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

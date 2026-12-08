@@ -1617,6 +1617,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     ple_lookup_into_fn=None,
     meta_preloaded: bool = False,
     tree_meta: np.ndarray | None = None,
+    vpre_already_launched: bool = False,
   ) -> tuple[float, float]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -1624,19 +1625,6 @@ class Qwen4DFlash2VerifyGraphRunner:
     B = self.batch_size
     assert len(slot_ids) == B and len(seq_positions) == B and len(prev_slots) == B
     assert cand_toks_arr.shape == (B, self.t_v)
-    if not meta_preloaded:
-      check(cuda.cuCtxSetCurrent(self.dev.context))
-      self.prepare_meta(slot_ids, seq_positions, prev_slots, gdn_prev_meta=gdn_prev_meta, tree_meta=tree_meta)
-    elif self.tree_mode and tree_meta is not None and self._h_tmeta is not None:
-      assert tree_meta.shape == (B, self.t_v, 4)
-      self._h_tmeta[:] = tree_meta if tree_meta.dtype == np.int32 else tree_meta.astype(np.int32, copy=False)
-      check(cuda.cuMemcpyHtoDAsync_v2(self._d_tmeta, self._ht_ptr, self._ht_nb, self.stream))
-
-    self._h_cand[:] = cand_toks_arr if cand_toks_arr.dtype == np.int32 else cand_toks_arr.astype(np.int32, copy=False)
-
-    t0 = time.perf_counter()
-    check(cuda.cuMemcpyHtoDAsync_v2(self._d_cand, self._hc_ptr, self._hc_nb, self.stream))
-
     if self.tree_mode:
       assert self.tree_meta_buf is not None
       vpre_args = (self.cand_toks_buf, self.verify_meta_buf, self.gdn_prev_meta_buf, self.tree_meta_buf, self.mid_hx_buf)
@@ -1650,37 +1638,61 @@ class Qwen4DFlash2VerifyGraphRunner:
         self.mid_hx_buf, self.ple_raw_buf, self.verify_meta_buf, self.gdn_prev_meta_buf,
         self.v_taps_bf16_buf, self.v_topv_buf, self.v_topi_buf, self.v_logits_buf,
       )
-
-    ple_in_place = False
-    ple_raw_np = None
-    if self.gexec_verify_pre is None:
-      if self.warmup_calls < 2:
-        verify_pre_jit(*vpre_args)
-        self.dev.synchronize()
-        if ple_lookup_into_fn is not None:
-          ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
-        else:
-          ple_raw_np = ple_lookup_fn(self._h_cand)
+    if vpre_already_launched:
+      assert self.gexec_verify_pre is not None
+      self._h_cand[:] = cand_toks_arr if cand_toks_arr.dtype == np.int32 else cand_toks_arr.astype(np.int32, copy=False)
+      t0 = time.perf_counter()
+      ple_in_place = False
+      ple_raw_np = None
+      if ple_lookup_into_fn is not None:
+        ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
       else:
-        self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
-          self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
-        )
-        self._captured_jits.append(verify_pre_jit)
-        self.num_stripped_nodes += s_vp
+        ple_raw_np = ple_lookup_fn(self._h_cand)
+      t1 = time.perf_counter()
+    else:
+      if not meta_preloaded:
+        check(cuda.cuCtxSetCurrent(self.dev.context))
+        self.prepare_meta(slot_ids, seq_positions, prev_slots, gdn_prev_meta=gdn_prev_meta, tree_meta=tree_meta)
+      elif self.tree_mode and tree_meta is not None and self._h_tmeta is not None:
+        assert tree_meta.shape == (B, self.t_v, 4)
+        self._h_tmeta[:] = tree_meta if tree_meta.dtype == np.int32 else tree_meta.astype(np.int32, copy=False)
+        check(cuda.cuMemcpyHtoDAsync_v2(self._d_tmeta, self._ht_ptr, self._ht_nb, self.stream))
+
+      self._h_cand[:] = cand_toks_arr if cand_toks_arr.dtype == np.int32 else cand_toks_arr.astype(np.int32, copy=False)
+
+      t0 = time.perf_counter()
+      check(cuda.cuMemcpyHtoDAsync_v2(self._d_cand, self._hc_ptr, self._hc_nb, self.stream))
+
+      ple_in_place = False
+      ple_raw_np = None
+      if self.gexec_verify_pre is None:
+        if self.warmup_calls < 2:
+          verify_pre_jit(*vpre_args)
+          self.dev.synchronize()
+          if ple_lookup_into_fn is not None:
+            ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
+          else:
+            ple_raw_np = ple_lookup_fn(self._h_cand)
+        else:
+          self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
+            self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
+          )
+          self._captured_jits.append(verify_pre_jit)
+          self.num_stripped_nodes += s_vp
+          check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
+          cuda.cuStreamQuery(self.stream)
+          if ple_lookup_into_fn is not None:
+            ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
+          else:
+            ple_raw_np = ple_lookup_fn(self._h_cand)
+      else:
         check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
         cuda.cuStreamQuery(self.stream)
         if ple_lookup_into_fn is not None:
           ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
         else:
           ple_raw_np = ple_lookup_fn(self._h_cand)
-    else:
-      check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
-      cuda.cuStreamQuery(self.stream)
-      if ple_lookup_into_fn is not None:
-        ple_in_place = bool(ple_lookup_into_fn(self._h_cand, self._h_ple))
-      else:
-        ple_raw_np = ple_lookup_fn(self._h_cand)
-    t1 = time.perf_counter()
+      t1 = time.perf_counter()
 
     if self.num_ple_heads > 0:
       if ple_in_place:
@@ -1770,6 +1782,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     on_vpost_launched=None,
     tree_meta: np.ndarray | None = None,
     run_tree_commit_dev_fn=None,
+    vpre_already_launched: bool = False,
   ) -> tuple[np.ndarray, Tensor, dict[str, float]]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
@@ -1778,7 +1791,7 @@ class Qwen4DFlash2VerifyGraphRunner:
     t0, t1 = self._launch_verify_graphs(
       verify_pre_jit, verify_post_jit, slot_ids, cand_toks_arr, seq_positions, prev_slots, ple_lookup_fn,
       gdn_prev_meta=gdn_prev_meta, ple_lookup_into_fn=ple_lookup_into_fn, meta_preloaded=meta_preloaded,
-      tree_meta=tree_meta,
+      tree_meta=tree_meta, vpre_already_launched=vpre_already_launched,
     )
     assert self._h_acc_params is not None and self._h_acc_packed is not None and self._ev_accept_done is not None
     self._h_acc_params[:] = accept_params_np

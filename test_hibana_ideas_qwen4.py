@@ -274,6 +274,11 @@ def test_ptxas_sm121a_zero_spills() -> None:
     "qsa_fa_nvfp4_bm_t4",
     "df2_accept_block_t4_k64",
     "df2_accept_block_t8_k64",
+    "df2_attntc_p_16q2kv_b4_c24",
+    "df2_attntc_p_16q2kv_b8_c12",
+    "router_topk_xbf16_256_2048",
+    "bf16x_hc_down_inj_m32_ks_s1_bf16",
+    "bf16x_hc_up_mix_m32_bf16",
   ]
   scratch = _scratch_root() / f"ptxas_v6_{os.getpid()}"
   scratch.mkdir(parents=True, exist_ok=True)
@@ -302,7 +307,7 @@ def test_ptxas_sm121a_zero_spills() -> None:
       print(f"  [PTXAS] {kname}: regs={regs}, smem={smem}B, spills={st}B/{ld}B")
   finally:
     shutil.rmtree(scratch, ignore_errors=True)
-  print("[CPU] test_ptxas_sm121a_zero_spills PASS (6/6 0B/0B)")
+  print(f"[CPU] test_ptxas_sm121a_zero_spills PASS ({len(targets)}/{len(targets)} 0B/0B)")
 
 
 def test_radix_prefix_dedup_split_and_eviction() -> None:
@@ -1171,6 +1176,88 @@ def test_gpu_moe_striped_down_wsum_exact() -> None:
   print("[GPU MoE S=8 striped] PASS (tile_m=64 & tile_m=128 partial/full max_abs=0.0)")
 
 
+def test_gpu_v080_hc_bf16_and_router_xbf16_exact() -> None:
+  from tinygrad import Tensor, dtypes
+  from bf16x_qwen4 import cuda_bf16x_hc_down_inj, cuda_bf16x_hc_up_mix, pack_bf16_to_bf16x
+  from cuda_kernels_qwen4 import cuda_router_topk, cuda_router_topk_xbf16
+
+  dev = "CUDA"
+  rng = np.random.default_rng(202608)
+  HC, D, LR = 4, 2048, 256
+  I_hc = HC * D
+
+  def _f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    u = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    u = u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    return (u >> np.uint32(16)).astype(np.uint16)
+
+  def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+  # 1. HC down_inj + up_mix with x_is_bf16=True at M in (17, 32)
+  w_di_u16 = _f32_to_bf16_u16((rng.standard_normal((LR + HC, I_hc)) * 0.04).astype(np.float32))
+  w_up_u16 = _f32_to_bf16_u16((rng.standard_normal((HC, D, LR)) * 0.04).astype(np.float32))
+  w_up_perm = Tensor(w_up_u16, dtype=dtypes.uint16, device=dev).transpose(0, 1).contiguous().reshape(I_hc, LR).realize()
+  sm_d, ex_d, hd_d, rw_d, _, _ = pack_bf16_to_bf16x(Tensor(w_di_u16, dtype=dtypes.uint16, device=dev).realize(), LR + HC, I_hc)
+  sm_u, ex_u, hd_u, rw_u, _, _ = pack_bf16_to_bf16x(w_up_perm, I_hc, LR)
+  w_di_f64 = _bf16_u16_to_f32(w_di_u16).astype(np.float64)
+  w_up_f64 = _bf16_u16_to_f32(w_up_u16).astype(np.float64)  # [HC, D, LR]
+
+  for M in (17, 32):
+    xn_u16 = _f32_to_bf16_u16((rng.standard_normal((M, I_hc)) * 0.2).astype(np.float32))
+    xn_f32 = _bf16_u16_to_f32(xn_u16)
+    xn_f64 = xn_f32.astype(np.float64)
+    xn_bf16_t = Tensor(xn_u16, dtype=dtypes.uint16, device=dev).realize()
+    xn_f32_t = Tensor(xn_f32, dtype=dtypes.float32, device=dev).realize()
+
+    mid_b, inj_b = cuda_bf16x_hc_down_inj(sm_d, ex_d, hd_d, rw_d, xn_bf16_t, M=M, LR=LR, HC=HC, I=I_hc, has_inject=True, x_is_bf16=True)
+    mid_f, inj_f = cuda_bf16x_hc_down_inj(sm_d, ex_d, hd_d, rw_d, xn_f32_t, M=M, LR=LR, HC=HC, I=I_hc, has_inject=True, x_is_bf16=False)
+    Tensor.realize(mid_b, inj_b, mid_f, inj_f)
+    assert inj_b is not None and inj_f is not None
+    up_b = cuda_bf16x_hc_up_mix(sm_u, ex_u, hd_u, rw_u, mid_b, xn_bf16_t, M=M, D=D, LR=LR, hc_count=HC, x_is_bf16=True).realize()
+    up_f = cuda_bf16x_hc_up_mix(sm_u, ex_u, hd_u, rw_u, mid_f, xn_f32_t, M=M, D=D, LR=LR, hc_count=HC, x_is_bf16=False).realize()
+
+    mid_b_n, mid_f_n = mid_b.numpy(), mid_f.numpy()
+    inj_b_n, inj_f_n = inj_b.numpy(), inj_f.numpy()
+    up_b_n, up_f_n = up_b.numpy(), up_f.numpy()
+    assert float(np.max(np.abs(mid_b_n - mid_f_n))) < 5e-3
+    assert float(np.max(np.abs(inj_b_n - inj_f_n))) < 5e-3
+    assert float(np.max(np.abs(up_b_n - up_f_n))) < 5e-3
+    assert _cos_sim(mid_b_n, mid_f_n) > 0.99999
+    assert _cos_sim(up_b_n, up_f_n) > 0.99999
+
+    hc_raw = (xn_f64 @ w_di_f64.T) / float(HC)
+    mid_ref = hc_raw[:, :LR] / (1.0 + np.exp(-hc_raw[:, :LR]))
+    inj_ref = 2.0 / (1.0 + np.exp(-hc_raw[:, LR:]))
+    up_pre = np.einsum("ml,hdl->mhd", mid_ref, w_up_f64)
+    sig_xn = (1.0 / (1.0 + np.exp(-np.clip(up_pre, -40.0, 40.0)))) * xn_f64.reshape(M, HC, D)
+    up_ref = np.mean(sig_xn, axis=1)
+    assert float(np.max(np.abs(mid_b_n - mid_ref))) < 5e-3
+    assert float(np.max(np.abs(inj_b_n - inj_ref))) < 5e-3
+    assert _cos_sim(up_b_n, up_ref) > 0.99999
+
+  # 2. Fused prefill cuda_router_topk_xbf16 (0-ULP parity vs cuda_router_topk + x.cast(bfloat16) with pos_buf[1]=173)
+  M_rt, E_rt, stride_rt, K_rt, D_rt = 256, 256, 257, 8, 2048
+  m_act = 173
+  lg_rt = (rng.standard_normal((M_rt, stride_rt)) * 1.5).astype(np.float32)
+  lg_rt[0, 10:16] = lg_rt[0, 10]
+  lg_rt[50, 200:208] = lg_rt[50, 200]
+  x_rt = (rng.standard_normal((M_rt, D_rt)) * 0.3).astype(np.float32)
+  lg_t = Tensor(lg_rt, dtype=dtypes.float32, device=dev).realize()
+  lg_e_t = Tensor(np.ascontiguousarray(lg_rt[:, :E_rt]), dtype=dtypes.float32, device=dev).realize()
+  x_rt_t = Tensor(x_rt, dtype=dtypes.float32, device=dev).realize()
+  pb_rt = Tensor(np.array([0, m_act, 0, 0], dtype=np.int32), dtype=dtypes.int32, device=dev).realize()
+
+  sel_ref, wt_ref = cuda_router_topk(lg_e_t, k=K_rt, norm_topk=True, num_experts=E_rt, pos_buf=None)
+  xb_ref = x_rt_t.cast(dtypes.bfloat16).bitcast(dtypes.uint16).realize()
+  sel_fus, wt_fus, xb_fus = cuda_router_topk_xbf16(lg_t, x_rt_t, k=K_rt, norm_topk=True, num_experts=E_rt, pos_buf=pb_rt)
+  Tensor.realize(sel_ref, wt_ref, xb_ref, sel_fus, wt_fus, xb_fus)
+  np.testing.assert_array_equal(sel_fus.numpy()[: m_act * K_rt], sel_ref.numpy()[: m_act * K_rt])
+  np.testing.assert_array_equal(wt_fus.numpy()[:m_act], wt_ref.numpy()[:m_act])
+  np.testing.assert_array_equal(xb_fus.numpy()[:m_act], xb_ref.numpy()[:m_act])
+  print("[GPU v0.8.0 HC BF16 & Router+XBF16] PASS (0-ULP router_xbf16 + M=17,32 HC BF16)")
+
+
 def _has_cuda_device() -> bool:
   if os.environ.get("DEV", "").upper() != "CUDA":
     return False
@@ -1212,6 +1299,10 @@ class TestHibanaIdeasQwen4(unittest.TestCase):
 
   def test_08_tree_spec_ple_prefetch_and_mincore(self) -> None:
     test_tree_spec_ple_prefetch_and_mincore()
+
+  @unittest.skipUnless(_has_cuda_device(), "DEV=CUDA required for GPU kernel verification")
+  def test_09_gpu_v080_hc_bf16_and_router_xbf16_exact(self) -> None:
+    test_gpu_v080_hc_bf16_and_router_xbf16_exact()
 
 
 def test_tree_spec_ple_prefetch_and_mincore() -> None:
@@ -1349,6 +1440,7 @@ def main() -> int:
     test_gpu_nvfp4_kv_exact_roundtrip()
     test_gpu_device_accept_exact_and_joint_law()
     test_gpu_moe_striped_down_wsum_exact()
+    test_gpu_v080_hc_bf16_and_router_xbf16_exact()
     m_dir = args.model_dir or (Path(os.environ["QWEN4_MODEL_DIR"]) if os.environ.get("QWEN4_MODEL_DIR") else None)
     df_dir = args.dflash2_dir or (Path(os.environ["QWEN4_DFLASH2_DIR"]) if os.environ.get("QWEN4_DFLASH2_DIR") else None)
     if m_dir is not None:

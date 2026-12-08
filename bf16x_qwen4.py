@@ -827,7 +827,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     const unsigned int* __restrict__ hdr_buf,
     const uint4* __restrict__ raw_buf,
     const float* __restrict__ mix_mid,
-    const float* __restrict__ xn{pb_param}) {{
+    const {xn_ct}* __restrict__ xn{pb_param}) {{
   constexpr int M = {M};
   constexpr int D = {D};
   constexpr int HC = {HC};
@@ -985,7 +985,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
         float mw0 = 1.0f / (1.0f + expf(-acc[mi][j][0]));
         float mw1 = 1.0f / (1.0f + expf(-acc[mi][j][1]));
         unsigned long long xb = (unsigned long long)gm0 * O + d;
-        p0 = mw0 * xn[xb + (unsigned long long)s0 * D] + mw1 * xn[xb + (unsigned long long)s1 * D];
+        p0 = mw0 * ({xn_read_s0}) + mw1 * ({xn_read_s1});
       }}
       p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
       if (gm0 < m_eff && valid_d && (lt & 1) == 0) {{
@@ -998,7 +998,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
           float mw2 = 1.0f / (1.0f + expf(-acc[mi][j][2]));
           float mw3 = 1.0f / (1.0f + expf(-acc[mi][j][3]));
           unsigned long long xb = (unsigned long long)gm1 * O + d;
-          p1 = mw2 * xn[xb + (unsigned long long)s0 * D] + mw3 * xn[xb + (unsigned long long)s1 * D];
+          p1 = mw2 * ({xn_read_s0}) + mw3 * ({xn_read_s1});
         }}
         p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
         if (gm1 < m_eff && valid_d && (lt & 1) == 0) {{
@@ -1137,7 +1137,7 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
     const unsigned int* __restrict__ exp_buf,
     const unsigned int* __restrict__ hdr_buf,
     const uint4* __restrict__ raw_buf,
-    const float* __restrict__ x) {{
+    const {x_ct}* __restrict__ x) {{
   constexpr int M = {M};
   constexpr int O = {O};
   constexpr int I = {I};
@@ -1203,25 +1203,11 @@ extern "C" __global__ void __launch_bounds__({threads}) {name}(
       unsigned int a0_0 = 0u, a0_1 = 0u, a1_0 = 0u, a1_1 = 0u, a2_0 = 0u, a2_1 = 0u, a3_0 = 0u, a3_1 = 0u;
       if (M > mt * 16 && r0 < M) {{
         unsigned long long kb = (unsigned long long)r0 * I + kt * 32;
-        float2 p0 = *reinterpret_cast<const float2*>(x + kb + lt * 2);
-        float2 p2 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);
-        float2 p0b = *reinterpret_cast<const float2*>(x + kb + 16 + lt * 2);
-        float2 p2b = *reinterpret_cast<const float2*>(x + kb + 24 + lt * 2);
-        __nv_bfloat162 b0 = __floats2bfloat162_rn(p0.x, p0.y), b2 = __floats2bfloat162_rn(p2.x, p2.y);
-        __nv_bfloat162 b0b = __floats2bfloat162_rn(p0b.x, p0b.y), b2b = __floats2bfloat162_rn(p2b.x, p2b.y);
-        a0_0 = *reinterpret_cast<unsigned int*>(&b0); a2_0 = *reinterpret_cast<unsigned int*>(&b2);
-        a0_1 = *reinterpret_cast<unsigned int*>(&b0b); a2_1 = *reinterpret_cast<unsigned int*>(&b2b);
+        {x_load_r0}
       }}
       if (M > mt * 16 + 8 && r1 < M) {{
         unsigned long long kb = (unsigned long long)r1 * I + kt * 32;
-        float2 p1 = *reinterpret_cast<const float2*>(x + kb + lt * 2);
-        float2 p3 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);
-        float2 p1b = *reinterpret_cast<const float2*>(x + kb + 16 + lt * 2);
-        float2 p3b = *reinterpret_cast<const float2*>(x + kb + 24 + lt * 2);
-        __nv_bfloat162 b1 = __floats2bfloat162_rn(p1.x, p1.y), b3 = __floats2bfloat162_rn(p3.x, p3.y);
-        __nv_bfloat162 b1b = __floats2bfloat162_rn(p1b.x, p1b.y), b3b = __floats2bfloat162_rn(p3b.x, p3b.y);
-        a1_0 = *reinterpret_cast<unsigned int*>(&b1); a3_0 = *reinterpret_cast<unsigned int*>(&b3);
-        a1_1 = *reinterpret_cast<unsigned int*>(&b1b); a3_1 = *reinterpret_cast<unsigned int*>(&b3b);
+        {x_load_r1}
       }}
       #pragma unroll
       for (int ni = 0; ni < NT; ++ni) {{
@@ -2230,16 +2216,51 @@ def build_bf16x_hc_down_inj_src(M: int, LR: int, HC: int, I: int, has_inject: bo
 
 
 def build_bf16x_hc_down_inj_ks_src(M: int, LR: int, HC: int, I: int, has_inject: bool,
-                                   nt: int = 2, warps: int = 8, sk: int = 4) -> tuple[str, str, str, str, int, int]:
+                                   nt: int = 2, warps: int = 8, sk: int = 4,
+                                   x_is_bf16: bool = False) -> tuple[str, str, str, str, int, int]:
   O = LR + (HC if has_inject else 0)
   KT = I // 32
   N8 = ceildiv(O, 8)
   assert 1 <= M <= 32 and KT % sk == 0 and nt >= 1 and warps >= 1
   threads = warps * 32
   g0 = ceildiv(N8, nt)
-  n1 = f"q4_bf16x_hc_di_ks_s1_m{M}_{O}_{LR}_{HC}_{I}_nt{nt}_w{warps}_sk{sk}_{int(has_inject)}"
+  bf_tag = "_bf16" if x_is_bf16 else ""
+  n1 = f"q4_bf16x_hc_di_ks_s1_m{M}_{O}_{LR}_{HC}_{I}_nt{nt}_w{warps}_sk{sk}_{int(has_inject)}{bf_tag}"
+  if x_is_bf16:
+    x_ct = "unsigned short"
+    x_load_r0 = (
+      "const unsigned int* xb = reinterpret_cast<const unsigned int*>(x + kb);\n"
+      "        a0_0 = xb[lt]; a2_0 = xb[4 + lt]; a0_1 = xb[8 + lt]; a2_1 = xb[12 + lt];"
+    )
+    x_load_r1 = (
+      "const unsigned int* xb = reinterpret_cast<const unsigned int*>(x + kb);\n"
+      "        a1_0 = xb[lt]; a3_0 = xb[4 + lt]; a1_1 = xb[8 + lt]; a3_1 = xb[12 + lt];"
+    )
+  else:
+    x_ct = "float"
+    x_load_r0 = (
+      "float2 p0 = *reinterpret_cast<const float2*>(x + kb + lt * 2);\n"
+      "        float2 p2 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);\n"
+      "        float2 p0b = *reinterpret_cast<const float2*>(x + kb + 16 + lt * 2);\n"
+      "        float2 p2b = *reinterpret_cast<const float2*>(x + kb + 24 + lt * 2);\n"
+      "        __nv_bfloat162 b0 = __floats2bfloat162_rn(p0.x, p0.y), b2 = __floats2bfloat162_rn(p2.x, p2.y);\n"
+      "        __nv_bfloat162 b0b = __floats2bfloat162_rn(p0b.x, p0b.y), b2b = __floats2bfloat162_rn(p2b.x, p2b.y);\n"
+      "        a0_0 = *reinterpret_cast<unsigned int*>(&b0); a2_0 = *reinterpret_cast<unsigned int*>(&b2);\n"
+      "        a0_1 = *reinterpret_cast<unsigned int*>(&b0b); a2_1 = *reinterpret_cast<unsigned int*>(&b2b);"
+    )
+    x_load_r1 = (
+      "float2 p1 = *reinterpret_cast<const float2*>(x + kb + lt * 2);\n"
+      "        float2 p3 = *reinterpret_cast<const float2*>(x + kb + 8 + lt * 2);\n"
+      "        float2 p1b = *reinterpret_cast<const float2*>(x + kb + 16 + lt * 2);\n"
+      "        float2 p3b = *reinterpret_cast<const float2*>(x + kb + 24 + lt * 2);\n"
+      "        __nv_bfloat162 b1 = __floats2bfloat162_rn(p1.x, p1.y), b3 = __floats2bfloat162_rn(p3.x, p3.y);\n"
+      "        __nv_bfloat162 b1b = __floats2bfloat162_rn(p1b.x, p1b.y), b3b = __floats2bfloat162_rn(p3b.x, p3b.y);\n"
+      "        a1_0 = *reinterpret_cast<unsigned int*>(&b1); a3_0 = *reinterpret_cast<unsigned int*>(&b3);\n"
+      "        a1_1 = *reinterpret_cast<unsigned int*>(&b1b); a3_1 = *reinterpret_cast<unsigned int*>(&b3b);"
+    )
   s1 = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_DOWN_INJ_KS_S1_BODY.format(
     name=n1, M=M, O=O, I=I, KT=KT, N8=N8, NT=nt, SK=sk, warps=warps, threads=threads,
+    x_ct=x_ct, x_load_r0=x_load_r0, x_load_r1=x_load_r1,
   )
   n2 = f"q4_bf16x_hc_di_ks_s2_m{M}_{O}_{LR}_{HC}_sk{sk}_{int(has_inject)}"
   inj_param = "float* __restrict__ inj_w," if has_inject else ""
@@ -2260,14 +2281,16 @@ def cuda_bf16x_hc_down_inj(sm_buf: Tensor, exp_buf: Tensor, hdr_buf: Tensor, raw
   O = LR + (HC if has_inject else 0)
   N8 = ceildiv(O, 8)
   has_pb = pos_buf is not None
-  if 17 <= M <= 32 and not has_pb and not x_is_bf16 and (I // 32) % 4 == 0:
+  if 17 <= M <= 32 and not has_pb and (I // 32) % 4 == 0:
     sk = 4
-    n1, s1, n2, s2, threads, g0 = build_bf16x_hc_down_inj_ks_src(M, LR, HC, I, has_inject, nt=2, warps=8, sk=sk)
+    n1, s1, n2, s2, threads, g0 = build_bf16x_hc_down_inj_ks_src(
+      M, LR, HC, I, has_inject, nt=2, warps=8, sk=sk, x_is_bf16=x_is_bf16,
+    )
     lib1 = _compile_cuda(dev, n1, s1)
     lib2 = _compile_cuda(dev, n2, s2)
-    x_c = _as_contig(x, dtypes.float32)
+    x_c = _as_contig(x, dtypes.uint16 if x_is_bf16 else dtypes.float32)
     part = Tensor.empty((sk, M, O), dtype=dtypes.float32, device=dev)
-    est1 = Estimates(ops=M * O * I * 2, mem=int(O * I * 1.54) + M * (I + O * sk) * 4)
+    est1 = Estimates(ops=M * O * I * 2, mem=int(O * I * 1.54) + M * (I * (2 if x_is_bf16 else 4) + O * sk * 4))
 
     def fxn1(*uops: UOp) -> UOp:
       sink = UOp.sink(*(u.base for u in uops), UOp.special(threads, "lidx0"), UOp.special(g0, "gidx0"), UOp.special(sk, "gidx1"), arg=KernelInfo(name=n1, estimates=est1))
@@ -2350,7 +2373,7 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
     )
     return name, src, mt, warps, nt, 256
 
-  assert not xn_is_bf16, "Small-batch bf16x_hc_up_mix supports float32 xn only"
+  assert (not xn_is_bf16) or (17 <= M <= 32), "Small-batch bf16x_hc_up_mix supports bf16 xn for 17<=M<=32 only"
   if M <= 8:
     MT, warps, NT = 1, 4, 1
     TC = 2 if KT % 2 == 0 else 1
@@ -2358,18 +2381,31 @@ def build_bf16x_hc_up_mix_src(M: int, D: int, HC: int, LR: int, has_pb: bool,
     MT, warps, NT = 1, 4, 1
     TC = 8 if KT == 8 else (4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1))
   elif M <= 32:
-    MT, warps, NT = 2, 4, 1
-    TC = 4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1)
+    if KT == 8:
+      MT, warps, NT, TC = 2, 8, 1, 8
+    else:
+      MT, warps, NT = 2, 4, 1
+      TC = 4 if KT % 4 == 0 else (2 if KT % 2 == 0 else 1)
   else:
     MT, warps, NT = 4, 8, 2
     TC = 2 if KT % 2 == 0 else 1
   rows_tile = 8 if (MT == 1 and M <= 8) else (MT * 16)
   threads = warps * 32
-  name = f"q38_bf16x_hc_up_{M}_{D}_{HC}_{LR}_w{warps}_r{rows_tile}_nt{NT}_tc{TC}_{int(has_pb)}"
+  xn_tag = "_bf16" if xn_is_bf16 else ""
+  name = f"q38_bf16x_hc_up_{M}_{D}_{HC}_{LR}_w{warps}_r{rows_tile}_nt{NT}_tc{TC}_{int(has_pb)}{xn_tag}"
   pb_param = ",\n    const int* __restrict__ pos_buf" if has_pb else ""
   m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
+  if xn_is_bf16:
+    xn_ct = "unsigned short"
+    xn_read_s0 = "__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&xn[xb + (unsigned long long)s0 * D]))"
+    xn_read_s1 = "__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&xn[xb + (unsigned long long)s1 * D]))"
+  else:
+    xn_ct = "float"
+    xn_read_s0 = "xn[xb + (unsigned long long)s0 * D]"
+    xn_read_s1 = "xn[xb + (unsigned long long)s1 * D]"
   src = _TC_MMA_HELPER + _BF16X_HELPER + _BF16X_HC_UP_MIX_BODY.format(
     name=name, pb_param=pb_param, m_eff_expr=m_eff_expr,
+    xn_ct=xn_ct, xn_read_s0=xn_read_s0, xn_read_s1=xn_read_s1,
     M=M, D=D, HC=HC, LR=LR, warps=warps, threads=threads, MT=MT, NT=NT, TC=TC, ROWS=rows_tile,
   )
   return name, src, MT, warps, NT, threads
@@ -2415,11 +2451,15 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
   _, s_di_4_inj, *_ = build_bf16x_hc_down_inj_src(4, 256, 4, 8192, True, False)
   _, s_di_16_inj, *_ = build_bf16x_hc_down_inj_src(16, 256, 4, 8192, True, False)
   _, s_di_32_ks_s1, _, s_di_32_ks_s2, *_ = build_bf16x_hc_down_inj_ks_src(32, 256, 4, 8192, True)
+  _, s_di_32_ks_s1_bf16, *_ = build_bf16x_hc_down_inj_ks_src(32, 256, 4, 8192, True, x_is_bf16=True)
   _, s_di_1_noinj, *_ = build_bf16x_hc_down_inj_src(1, 256, 4, 8192, False, False)
   _, s_di_64, *_ = build_bf16x_hc_down_inj_src(64, 256, 4, 8192, True, True)
   _, s_di_256_bf16, *_ = build_bf16x_hc_down_inj_src(256, 256, 4, 8192, True, True, x_is_bf16=True)
   _, s_di_1024_bf16, *_ = build_bf16x_hc_down_inj_src(1024, 256, 4, 8192, True, True, x_is_bf16=True)
   _, s_up_1, *_ = build_bf16x_hc_up_mix_src(1, 2048, 4, 256, False)
+  _, s_up_4, *_ = build_bf16x_hc_up_mix_src(4, 2048, 4, 256, False)
+  _, s_up_8, *_ = build_bf16x_hc_up_mix_src(8, 2048, 4, 256, False)
+  _, s_up_32_bf16, *_ = build_bf16x_hc_up_mix_src(32, 2048, 4, 256, False, xn_is_bf16=True)
   _, s_up_64, *_ = build_bf16x_hc_up_mix_src(64, 2048, 4, 256, True)
   _, s_up_256_bf16, *_ = build_bf16x_hc_up_mix_src(256, 2048, 4, 256, True, xn_is_bf16=True)
   _, s_up_1024_bf16, *_ = build_bf16x_hc_up_mix_src(1024, 2048, 4, 256, True, xn_is_bf16=True)
@@ -2428,12 +2468,16 @@ def get_bf16x_kernel_sources() -> dict[str, str]:
     "bf16x_hc_down_inj_m4": s_di_4_inj,
     "bf16x_hc_down_inj_m16": s_di_16_inj,
     "bf16x_hc_down_inj_m32_ks_s1": s_di_32_ks_s1,
+    "bf16x_hc_down_inj_m32_ks_s1_bf16": s_di_32_ks_s1_bf16,
     "bf16x_hc_down_inj_m32_ks_s2": s_di_32_ks_s2,
     "bf16x_hc_down_noinj_m1": s_di_1_noinj,
     "bf16x_hc_down_inj_m64": s_di_64,
     "bf16x_hc_down_inj_m256_bf16": s_di_256_bf16,
     "bf16x_hc_down_inj_m1024_bf16": s_di_1024_bf16,
     "bf16x_hc_up_mix_m1": s_up_1,
+    "bf16x_hc_up_mix_m4": s_up_4,
+    "bf16x_hc_up_mix_m8": s_up_8,
+    "bf16x_hc_up_mix_m32_bf16": s_up_32_bf16,
     "bf16x_hc_up_mix_m64": s_up_64,
     "bf16x_hc_up_mix_m256_64x64_bf16": s_up_256_bf16,
     "bf16x_hc_up_mix_m1024_64x128_bf16": s_up_1024_bf16,

@@ -12,7 +12,7 @@ Architecture (verified against HF modeling_qwen4_moe.py):
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import ctypes
 from dataclasses import dataclass
 import gc
@@ -83,7 +83,9 @@ from cuda_kernels_qwen4 import (
   cuda_mxfp8_moe_down_wsum_t1,
   cuda_mxfp8_moe_gate_up_silu,
   cuda_mxfp8_moe_grouped_tc_down,
+  cuda_mxfp8_moe_grouped_tc_down_wsum_striped,
   cuda_mxfp8_moe_grouped_tc_gu,
+  cuda_mxfp8_moe_grouped_tc_gu_q,
   cuda_mxfp8_ple_decode,
   cuda_quant_mxfp8,
   cuda_nvfp4_draft_lm_head,
@@ -763,6 +765,157 @@ def _append_step_tokens(
   return added, False
 
 
+class ContextCopyIndex:
+  """Incremental 3-gram suffix index over a slot's committed history for lossless copy speculation."""
+
+  def __init__(self, max_bucket: int = 8, max_match_scan: int = 32):
+    self._max_bucket = max(1, int(max_bucket))
+    self._max_match_scan = max(4, int(max_match_scan))
+    self._tokens: list[int] = []
+    self._head_sig: tuple[int, ...] = ()
+    self._idx3: dict[tuple[int, int, int], deque[int]] = {}
+
+  def reset(self) -> None:
+    self._tokens.clear()
+    self._head_sig = ()
+    self._idx3.clear()
+
+  def sync(self, history: list[int]) -> None:
+    n_cur = len(self._tokens)
+    n_new = len(history)
+    sig_len = len(self._head_sig)
+    if (
+      n_new < n_cur
+      or (sig_len > 0 and tuple(history[:sig_len]) != self._head_sig)
+      or (n_cur > 0 and int(history[n_cur - 1]) != self._tokens[n_cur - 1])
+    ):
+      self.reset()
+      n_cur = 0
+    if n_new == n_cur:
+      return
+    start = n_cur
+    self._tokens.extend(int(t) for t in history[start:])
+    if not self._head_sig and len(self._tokens) >= 3:
+      self._head_sig = (self._tokens[0], self._tokens[1], self._tokens[2])
+    toks = self._tokens
+    idx3 = self._idx3
+    mb = self._max_bucket
+    for pos in range(max(3, start + 1), len(toks) + 1):
+      key = (toks[pos - 3], toks[pos - 2], toks[pos - 1])
+      b = idx3.get(key)
+      if b is None:
+        b = deque(maxlen=mb)
+        idx3[key] = b
+      b.append(pos)
+
+  def query(self, history: list[int], anchor: int, min_match: int = 3, max_cont: int = 7) -> tuple[int, list[int]]:
+    """Return (best_match_len, continuation_tokens[:max_cont]) ending with suffix history + [anchor]."""
+    self.sync(history)
+    toks = self._tokens
+    n = len(toks)
+    if n < 2 or max_cont <= 0:
+      return 0, []
+    anc = int(anchor)
+    bucket = self._idx3.get((toks[-2], toks[-1], anc))
+    if not bucket:
+      return 0, []
+    best_len = 0
+    best_rank = (-1, -1, -1)
+    best_cont: list[int] = []
+    scan_lim = min(self._max_match_scan, n + 1)
+    for pos in reversed(bucket):
+      if pos >= n:
+        continue
+      avail = min(max_cont, n - pos)
+      if avail < 2:
+        continue
+      mlen = 3
+      hi_idx = pos - 4
+      ctx_idx = n - 3
+      while mlen < scan_lim and hi_idx >= 0 and ctx_idx >= 0 and toks[hi_idx] == toks[ctx_idx]:
+        mlen += 1
+        hi_idx -= 1
+        ctx_idx -= 1
+      if mlen < min_match:
+        continue
+      rank = (1 if (mlen >= 4 and avail >= 3) else 0, mlen, min(avail, 3))
+      if rank > best_rank:
+        best_rank = rank
+        best_len = mlen
+        best_cont = [toks[pos + k] for k in range(avail)]
+        if mlen >= scan_lim and avail >= max_cont:
+          break
+    return best_len, best_cont
+
+
+def _build_copy_linear_tree(anchor: int, cont: list[int], cur_tv: int) -> tuple[np.ndarray, np.ndarray]:
+  """Build a linear draft tree [anchor, cont[0], ...] of size cur_tv with valid tree metadata."""
+  toks = np.empty((cur_tv,), dtype=np.int32)
+  tmeta = np.zeros((cur_tv, 4), dtype=np.int32)
+  toks[:] = int(anchor)
+  tmeta[:, 0] = -1
+  tmeta[:, 1] = 0
+  tmeta[:, 2] = 1
+  tmeta[:, 3] = 0
+  n_fill = min(len(cont), max(0, cur_tv - 1))
+  mask = 1
+  pack = 0
+  for t in range(1, n_fill + 1):
+    toks[t] = int(cont[t - 1])
+    mask |= 1 << t
+    pack |= (t & 7) << (3 * t)
+    tmeta[t, 0] = t - 1
+    tmeta[t, 1] = t
+    tmeta[t, 2] = mask
+    tmeta[t, 3] = pack
+  return toks, tmeta
+
+
+def _graft_copy_branch_into_tree(toks: np.ndarray, tmeta: np.ndarray, cont: list[int]) -> int:
+  """Preserve nodes 0..3 in an 8-node tree and graft non-duplicate continuation tokens into nodes 4..7."""
+  if toks.shape[0] < 8 or not cont:
+    return 0
+  ch03: list[list[int]] = [[] for _ in range(4)]
+  for nd in range(1, 4):
+    p = int(tmeta[nd, 0])
+    if 0 <= p < nd:
+      ch03[p].append(nd)
+  cur_p = 0
+  step = 0
+  while step < len(cont):
+    nxt_tok = int(cont[step])
+    hit = -1
+    for ch in ch03[cur_p]:
+      if int(toks[ch]) == nxt_tok:
+        hit = ch
+        break
+    if hit < 0:
+      break
+    cur_p = hit
+    step += 1
+  rem_cont = cont[step : step + 4]
+  if not rem_cont:
+    return 0
+  anc_tok = int(toks[0])
+  n_graft = len(rem_cont)
+  for k in range(4 + n_graft, 8):
+    toks[k] = anc_tok
+    tmeta[k, 0] = -1
+    tmeta[k, 1] = 0
+    tmeta[k, 2] = 1
+    tmeta[k, 3] = 0
+  for idx, tok_g in enumerate(rem_cont):
+    nd = 4 + idx
+    p = cur_p if idx == 0 else (nd - 1)
+    dep = int(tmeta[p, 1]) + 1
+    toks[nd] = int(tok_g)
+    tmeta[nd, 0] = p
+    tmeta[nd, 1] = dep
+    tmeta[nd, 2] = int(tmeta[p, 2]) | (1 << nd)
+    tmeta[nd, 3] = int(tmeta[p, 3]) | ((nd & 7) << (3 * dep))
+  return n_graft
+
+
 def _verify_dflash2_tree_step(
   tree_toks: np.ndarray,
   tree_parents: np.ndarray,
@@ -785,9 +938,11 @@ def _verify_dflash2_tree_step(
   in_thinking: bool = False,
   think_close_id: int | None = None,
   think_open_id: int | None = None,
+  q_node_limit: int | None = None,
 ) -> tuple[list[int], int, list[int], int]:
   """Lossless sequential target verification over a topological T_v in {4, 8} draft tree."""
   t_v = int(tree_toks.shape[0])
+  q_lim = t_v if q_node_limit is None else int(q_node_limit)
   children: list[list[int]] = [[] for _ in range(t_v)]
   for t in range(1, t_v):
     p = int(tree_parents[t])
@@ -880,7 +1035,16 @@ def _verify_dflash2_tree_step(
         chain_nodes.append(v)
       assert cand_ids is not None and cand_probs is not None
       cand_depth = int(cand_ids.shape[0])
-      if len(children[v]) == 0 and all(nd < cand_depth for nd in chain_nodes[:-1]):
+      if len(children[v]) == 0 and all(
+        nd < cand_depth
+        and nd < q_lim
+        and chain_nodes[idx + 1] < q_lim
+        and any(
+          int(cand_ids[nd, qi]) == int(tree_toks[chain_nodes[idx + 1]]) and float(cand_probs[nd, qi]) > 0.0
+          for qi in range(int(cand_ids.shape[1]))
+        )
+        for idx, nd in enumerate(chain_nodes[:-1])
+      ):
         drafts_c = np.asarray([int(tree_toks[nd]) for nd in chain_nodes[1:]], dtype=np.int32)
         q_ids_c = np.asarray(cand_ids[chain_nodes[:-1]], dtype=np.int32)
         q_probs_c = np.asarray(cand_probs[chain_nodes[:-1]], dtype=np.float32)
@@ -909,23 +1073,28 @@ def _verify_dflash2_tree_step(
         break
 
     ids, probs = _dist_at(cur_node, seen_cur, cur_temp)
-    if not ch_list or cur_node >= int(cand_ids.shape[0]):
+    if not ch_list:
       assert use_rng is not None
       tok = int(ids[0]) if len(ids) == 1 else int(use_rng.choice(ids, p=probs))
       emitted.append(tok)
       break
     p_map = {int(tid): float(pr) for tid, pr in zip(ids, probs) if float(pr) > 0.0}
     q_map: dict[int, float] = {}
-    for cid, cp in zip(cand_ids[cur_node], cand_probs[cur_node]):
-      cp_f = float(cp)
-      if cp_f > 0.0:
-        tid_c = int(cid)
-        q_map[tid_c] = q_map.get(tid_c, 0.0) + cp_f
+    if cur_node < int(cand_ids.shape[0]) and cur_node < q_lim:
+      for cid, cp in zip(cand_ids[cur_node], cand_probs[cur_node]):
+        cp_f = float(cp)
+        if cp_f > 0.0:
+          tid_c = int(cid)
+          q_map[tid_c] = q_map.get(tid_c, 0.0) + cp_f
     rem_q = sum(q_map.values())
     matched = -1
     for ch in ch_list:
+      if ch >= q_lim:
+        continue
       tok_c = int(tree_toks[ch])
       q_raw = q_map.get(tok_c, 0.0)
+      if q_raw <= 0.0:
+        continue
       q_c = (q_raw / rem_q) if rem_q > 1e-12 else 0.0
       p_c = p_map.get(tok_c, 0.0)
       assert use_rng is not None
@@ -969,7 +1138,19 @@ def _verify_dflash2_tree_step(
         assert use_rng is not None
         tok_b = int(ids[0]) if len(ids) == 1 else int(use_rng.choice(ids, p=probs))
       emitted.append(tok_b)
-      break
+      match_b = -1
+      for ch in ch_list:
+        if int(tree_toks[ch]) == tok_b:
+          match_b = ch
+          break
+      if match_b < 0:
+        break
+      winning_path.append(match_b)
+      cur_node = match_b
+      if seen_cur is not None:
+        seen_cur.add(tok_b)
+      if has_switch:
+        cur_thk = _next_in_thinking(cur_thk, tok_b, tc, to)
 
   n_acc = len(winning_path) - 1
   path_pack = sum((int(node) & 7) << (3 * k) for k, node in enumerate(winning_path))
@@ -1481,6 +1662,7 @@ class Qwen4TinygradModel:
     dflash2_t_v: int = 0,
     kv_format: str = "fp16",
     use_device_accept: bool = True,
+    use_context_copy: bool = True,
     vision: Qwen4VisionModel | None = None,
   ):
     self.cfg = cfg
@@ -1493,6 +1675,7 @@ class Qwen4TinygradModel:
       raise ValueError(f"kv_format='nvfp4' requires head_dim divisible by 16, got {cfg.head_dim}")
     self.kv_format = str(kv_format)
     self.use_device_accept = bool(use_device_accept)
+    self.use_context_copy = bool(use_context_copy)
     self.vision: Qwen4VisionModel | None = vision
     self.use_cuda_graph = bool(use_cuda_graph)
     self.prefill_chunk_size = min(int(prefill_chunk_size), int(cfg.max_context))
@@ -1576,6 +1759,10 @@ class Qwen4TinygradModel:
     self._gdn_step_caches: dict[int, Tensor] = {}
     self._gdn_pending: dict[int, tuple[int, int, int, int, int]] = {}
     self._gdn_cache_bank: int = 0
+    self._copy_indices: dict[int, ContextCopyIndex] = {}
+    self.context_copy_bypass_steps: int = 0
+    self.context_copy_hybrid_steps: int = 0
+    self.context_copy_accepted: int = 0
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None
@@ -2116,6 +2303,7 @@ class Qwen4TinygradModel:
     self._one_chunk_buf_slot = 0
     self._gdn_pending.clear()
     self._gdn_cache_bank = 0
+    self._copy_indices.clear()
     for s in range(batch_size):
       if self._slot_rope_dirty[s]:
         self._reset_slot_rope(s)
@@ -2880,11 +3068,31 @@ class Qwen4TinygradModel:
       tile_m = 64
       sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pb, E=E, K=K, M=M, tile_m=tile_m)
       xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb, rows_per_tok=1)
-      mid_rank = cuda_mxfp8_moe_grouped_tc_gu(
+      mq, msc = cuda_mxfp8_moe_grouped_tc_gu_q(
         w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
         xq, xsc, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
       )
-      mq, msc = cuda_quant_mxfp8(mid_rank, pos_buf=pb, rows_per_tok=K)
+      stripes = (
+        4
+        if (is_prefill_graph and M >= 128 and D % 4 == 0 and (D // 4) <= 1024 and (D // 4) % 64 == 0 and (256 % ((D // 4) // 4)) == 0)
+        else 0
+      )
+      if stripes > 0:
+        d_s = D // stripes
+        ds_buf = None
+        if is_prefill_graph:
+          ds_key = (M, K, d_s)
+          ds_buf = self._pf_moe_d_stripe_bufs.get(ds_key)
+          if ds_buf is None:
+            ds_buf = Tensor.empty((M * K, d_s), dtype=dtypes.float32, device=self.device).realize()
+            self._pf_moe_d_stripe_bufs[ds_key] = ds_buf
+        out = cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+          w.down_exps.w, w.down_exps.s, mq, msc, sp, tmeta, tcnt,
+          weights_t, sh_out, router_sh_logits,
+          E=E, K=K, M=M, tile_m=tile_m, stripes=stripes,
+          sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb, d_stripe_buf=ds_buf,
+        )
+        return out.reshape(B, T, D)
       d = cuda_mxfp8_moe_grouped_tc_down(
         w.down_exps.w, w.down_exps.s, mq, msc, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
       )
@@ -3291,11 +3499,17 @@ class Qwen4TinygradModel:
       sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
       sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
       xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb_sort, rows_per_tok=1)
-      mid_rank = cuda_mxfp8_moe_grouped_tc_gu(
-        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
-        xq, xsc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
-      )
-      mq, msc = cuda_quant_mxfp8(mid_rank, pos_buf=pb_sort, rows_per_tok=K)
+      if tile_m == 64:
+        mq, msc = cuda_mxfp8_moe_grouped_tc_gu_q(
+          w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+          xq, xsc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
+      else:
+        mid_rank = cuda_mxfp8_moe_grouped_tc_gu(
+          w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+          xq, xsc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+        )
+        mq, msc = cuda_quant_mxfp8(mid_rank, pos_buf=pb_sort, rows_per_tok=K)
       d = cuda_mxfp8_moe_grouped_tc_down(
         w.down_exps.w, w.down_exps.s, mq, msc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
       )
@@ -4842,6 +5056,7 @@ class Qwen4TinygradModel:
     if reset_slot:
       self.seq_positions[slot] = 0
       self.token_histories[slot] = []
+      self._copy_indices.pop(slot, None)
       self._mtp_slots[slot] = 0
       self._mtp_base_positions[slot] = 0
       self._mtp_prev_emitted_slots[slot] = []
@@ -4927,6 +5142,7 @@ class Qwen4TinygradModel:
             pf_runner.sync()
           self.seq_positions[slot] = 0
           self.token_histories[slot] = []
+          self._copy_indices.pop(slot, None)
           self._slot_last_hyper_x[slot] = None
           self._slot_mtp_synced_pos[slot] = -1
           if self.dflash2 is not None and slot < self.dflash2.max_batch:
@@ -5036,6 +5252,7 @@ class Qwen4TinygradModel:
       if cancel_check is not None and cancel_check():
         self.seq_positions[slot] = 0
         self.token_histories[slot] = []
+        self._copy_indices.pop(slot, None)
         self._slot_last_hyper_x[slot] = None
         self._slot_mtp_synced_pos[slot] = -1
         if self._slot_rope_dirty[slot]:
@@ -5141,6 +5358,7 @@ class Qwen4TinygradModel:
       if reset_slot:
         self.seq_positions[slot] = 0
         self.token_histories[slot] = []
+        self._copy_indices.pop(slot, None)
         self._mtp_slots[slot] = 0
         self._mtp_base_positions[slot] = 0
         self._mtp_prev_emitted_slots[slot] = []
@@ -6590,6 +6808,7 @@ class Qwen4TinygradModel:
       self.dflash2.reset_slot(slot)
     self.seq_positions[slot] = pos
     self.token_histories[slot] = list(ckpt.tokens)
+    self._copy_indices.pop(slot, None)
     self._slot_last_hyper_x[slot] = ckpt.last_hyper_x.copy() if ckpt.last_hyper_x is not None else None
     if slot == 0:
       self.seq_pos = pos
@@ -6807,9 +7026,32 @@ class Qwen4TinygradModel:
         self.ple_storage.cancel_spec_prefetch()
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
+    copy_modes: list[int] = [0] * b_eff
+    copy_conts: list[list[int]] = [[] for _ in range(b_eff)]
+    if self.use_context_copy and cur_tv_i >= 4:
+      max_copy_cont = max(1, cur_tv_i - 1)
+      for r in range(n_act):
+        if padded_anchors[r] < 0:
+          continue
+        sid = padded_sids[r]
+        idx_c = self._copy_indices.get(sid)
+        if idx_c is None:
+          idx_c = ContextCopyIndex()
+          self._copy_indices[sid] = idx_c
+        mlen, cont = idx_c.query(self.token_histories[sid], padded_pends[r], min_match=3, max_cont=max_copy_cont)
+        if mlen >= 4 and len(cont) >= min(3, max_copy_cont):
+          copy_modes[r] = 2
+          copy_conts[r] = cont
+        elif cur_tv_i >= 8 and mlen >= 3 and len(cont) >= 2:
+          copy_modes[r] = 1
+          copy_conts[r] = cont
+    any_copy = any(copy_modes[r] > 0 for r in range(n_act))
+    all_bypass = bool(self.use_context_copy and n_act > 0 and all(copy_modes[r] == 2 for r in range(n_act)))
+
     want_ple_spec = bool(
       (not is_res_ple)
       and is_native_tree
+      and (not all_bypass)
       and self.use_cuda_graph
       and self.ple_storage is not None
       and self.ple_meta is not None
@@ -6817,6 +7059,7 @@ class Qwen4TinygradModel:
     )
     can_chain_vpre = bool(
       is_native_tree
+      and (not any_copy)
       and can_dev_acc
       and n_pad == 0
       and v_runner is not None
@@ -6848,9 +7091,9 @@ class Qwen4TinygradModel:
           padded_think_open_ids=padded_to,
         )
         v_runner.prepare_accept_params(prepacked_acc_params)
-    need_prop_host = bool((not can_chain_full) and is_native_tree and (((not can_dev_acc) and any_sampled) or want_ple_spec))
+    need_prop_host = bool((not can_chain_full) and (not all_bypass) and is_native_tree and (((not can_dev_acc) and any_sampled) or want_ple_spec))
     draft_kw: dict[str, Any] = {}
-    if is_native_tree:
+    if is_native_tree and not all_bypass:
       draft_kw["on_gpu_launched"] = None if can_chain_full else _on_draft_launched
       draft_kw["copy_outputs"] = False
       draft_kw["max_tv"] = cur_tv_i
@@ -6869,33 +7112,70 @@ class Qwen4TinygradModel:
         draft_kw["top_ks"] = padded_top_ks
       if need_prop_host:
         draft_kw["return_proposal"] = True
-    dt_out = df.draft_trees(padded_sids, padded_pends, padded_anchors, **draft_kw)
-    if can_chain_full:
-      cand_arr = np.empty((0, cur_tv_i), dtype=np.int32)
-      tmeta_arr = np.empty((0, cur_tv_i, 4), dtype=np.int32)
-      parents_arr = np.empty((0, cur_tv_i), dtype=np.int32)
-      cids_np = None
-      cprobs_np = None
-    else:
-      if len(dt_out) == 4:
-        walks, tmeta_raw, cids_np, cprobs_np = dt_out
-      else:
-        walks, tmeta_raw = dt_out
-        cids_np = None
-        cprobs_np = None
-      cand_arr = (
-        walks if (walks.shape == (b_eff, cur_tv_i) and walks.dtype == np.int32 and walks.flags.c_contiguous)
-        else np.ascontiguousarray(walks[:, :cur_tv_i], dtype=np.int32)
-      )
-      tmeta_arr = (
-        tmeta_raw if (tmeta_raw.shape == (b_eff, cur_tv_i, 4) and tmeta_raw.dtype == np.int32 and tmeta_raw.flags.c_contiguous)
-        else np.ascontiguousarray(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32)
-      )
+    if all_bypass:
+      cand_arr = np.empty((b_eff, cur_tv_i), dtype=np.int32)
+      tmeta_arr = np.zeros((b_eff, cur_tv_i, 4), dtype=np.int32)
+      for r in range(n_act):
+        cand_arr[r], tmeta_arr[r] = _build_copy_linear_tree(padded_pends[r], copy_conts[r], cur_tv_i)
       if n_pad > 0:
         cand_arr[n_act:, :] = 0
-        tmeta_arr[n_act:, :, :] = 0
         tmeta_arr[n_act:, :, 0] = -1
+        tmeta_arr[n_act:, :, 2] = 1
       parents_arr = np.ascontiguousarray(tmeta_arr[:, :, 0], dtype=np.int32)
+      cids_np = None
+      cprobs_np = None
+      _on_draft_launched()
+    else:
+      dt_out = df.draft_trees(padded_sids, padded_pends, padded_anchors, **draft_kw)
+      if can_chain_full:
+        cand_arr = np.empty((0, cur_tv_i), dtype=np.int32)
+        tmeta_arr = np.empty((0, cur_tv_i, 4), dtype=np.int32)
+        parents_arr = np.empty((0, cur_tv_i), dtype=np.int32)
+        cids_np = None
+        cprobs_np = None
+      else:
+        if len(dt_out) == 4:
+          walks, tmeta_raw, cids_np, cprobs_np = dt_out
+        else:
+          walks, tmeta_raw = dt_out
+          cids_np = None
+          cprobs_np = None
+        if any_copy or n_pad > 0:
+          cand_arr = np.array(walks[:, :cur_tv_i], dtype=np.int32, copy=True)
+          tmeta_arr = np.array(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32, copy=True)
+          if any_copy and cprobs_np is not None:
+            cprobs_np = np.array(cprobs_np, copy=True)
+        else:
+          cand_arr = (
+            walks if (walks.shape == (b_eff, cur_tv_i) and walks.dtype == np.int32 and walks.flags.c_contiguous)
+            else np.ascontiguousarray(walks[:, :cur_tv_i], dtype=np.int32)
+          )
+          tmeta_arr = (
+            tmeta_raw if (tmeta_raw.shape == (b_eff, cur_tv_i, 4) and tmeta_raw.dtype == np.int32 and tmeta_raw.flags.c_contiguous)
+            else np.ascontiguousarray(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32)
+          )
+        if any_copy:
+          for r in range(n_act):
+            if copy_modes[r] == 2:
+              cand_arr[r], tmeta_arr[r] = _build_copy_linear_tree(padded_pends[r], copy_conts[r], cur_tv_i)
+              if cprobs_np is not None:
+                cprobs_np[r, :, :] = 0.0
+              if is_native_tree and can_dev_acc:
+                df.zero_draft_tree_cprobs_nodes(b_eff, cur_tv_i - 1, r, start_node=0)
+            elif copy_modes[r] == 1:
+              n_graft = _graft_copy_branch_into_tree(cand_arr[r], tmeta_arr[r], copy_conts[r])
+              if n_graft <= 0:
+                copy_modes[r] = 0
+              else:
+                if cprobs_np is not None:
+                  cprobs_np[r, 4:, :] = 0.0
+                if is_native_tree and can_dev_acc:
+                  df.zero_draft_tree_cprobs_nodes(b_eff, cur_tv_i - 1, r, start_node=4)
+        if n_pad > 0:
+          cand_arr[n_act:, :] = 0
+          tmeta_arr[n_act:, :, :] = 0
+          tmeta_arr[n_act:, :, 0] = -1
+        parents_arr = np.ascontiguousarray(tmeta_arr[:, :, 0], dtype=np.int32)
     ts1 = time.perf_counter()
 
     gpmeta, cur_bank = gdn_prep[0] if gdn_prep else self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
@@ -6923,7 +7203,10 @@ class Qwen4TinygradModel:
       if prepacked_acc_params is not None:
         acc_params = prepacked_acc_params
       else:
-        has_q_flags = [1 if t_r > 0.0 else 0 for t_r in padded_temps]
+        has_q_flags = [
+          0 if (t_r <= 0.0 or copy_modes[r] == 2) else (2 if copy_modes[r] == 1 else 1)
+          for r, t_r in enumerate(padded_temps)
+        ]
         acc_params = self._pack_dflash2_accept_params(
           padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
           padded_acc_seeds, has_q_flags,
@@ -6986,6 +7269,12 @@ class Qwen4TinygradModel:
         self._invalidate_slot_last_hx(sid)
         emitted_by_slot[sid] = emitted
         acc_by_slot[sid] = n_acc
+        if copy_modes[r] == 2:
+          self.context_copy_bypass_steps += 1
+          self.context_copy_accepted += n_acc
+        elif copy_modes[r] == 1:
+          self.context_copy_hybrid_steps += 1
+          self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
 
       ti0 = time.perf_counter()
       df.record_ring_update(padded_sids, padded_anchors, padded_nkeeps)
@@ -7112,12 +7401,13 @@ class Qwen4TinygradModel:
         p.get("seen_tokens"),
         top_k_out,
         slot_rngs[r],
-        cand_ids=cids_np[r] if cids_np is not None else None,
-        cand_probs=cprobs_np[r] if cprobs_np is not None else None,
+        cand_ids=(None if copy_modes[r] == 2 else (cids_np[r] if cids_np is not None else None)),
+        cand_probs=(None if copy_modes[r] == 2 else (cprobs_np[r] if cprobs_np is not None else None)),
         alt_temperature=alt_r,
         in_thinking=in_thk_r,
         think_close_id=tc_r,
         think_open_id=to_r,
+        q_node_limit=(4 if copy_modes[r] == 1 else None),
       )
       anchor = padded_anchors[r]
       n_keep = n_acc + 1
@@ -7135,6 +7425,12 @@ class Qwen4TinygradModel:
       self._slot_mtp_synced_pos[sid] = -1
       emitted_by_slot[sid] = emitted
       acc_by_slot[sid] = n_acc
+      if copy_modes[r] == 2:
+        self.context_copy_bypass_steps += 1
+        self.context_copy_accepted += n_acc
+      elif copy_modes[r] == 1:
+        self.context_copy_hybrid_steps += 1
+        self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
 
     ti0 = time.perf_counter()
     do_sync = bool(sync_commit or not self.use_cuda_graph)
@@ -7161,6 +7457,19 @@ class Qwen4TinygradModel:
       "step_s": ti1 - ts0,
       "b_eff": float(b_eff),
     }
+
+  def peek_context_copy_tv(self, slot: int, anchor: int) -> int:
+    """Return 8 when context copy qualifies for Mode A or Mode B at cur_tv=8, else 4."""
+    if not self.use_context_copy or slot < 0 or slot >= len(self.token_histories):
+      return 4
+    idx_c = self._copy_indices.get(slot)
+    if idx_c is None:
+      idx_c = ContextCopyIndex()
+      self._copy_indices[slot] = idx_c
+    mlen, cont = idx_c.query(self.token_histories[slot], int(anchor), min_match=3, max_cont=7)
+    if (mlen >= 4 and len(cont) >= 3) or (mlen >= 3 and len(cont) >= 2):
+      return 8
+    return 4
 
   def dflash2_decode_step(
     self,
@@ -8364,6 +8673,7 @@ def load_qwen4_packed(
   verbose: bool = True,
   kv_format: str = "fp16",
   use_device_accept: bool = True,
+  use_context_copy: bool = True,
   enable_vision: bool = True,
   ple_resident: bool = False,
 ) -> Qwen4TinygradModel:
@@ -8654,6 +8964,7 @@ def load_qwen4_packed(
     dflash2_t_v=dflash2_t_v,
     kv_format=kv_format,
     use_device_accept=use_device_accept,
+    use_context_copy=use_context_copy,
     vision=vision_model,
   )
   if dflash2_dir is not None:

@@ -741,6 +741,7 @@ class Qwen4ServerEngine:
       ),
       "dflash2_adaptive_tv": self.dflash2_adaptive_tv if self.use_dflash2 else False,
       "dflash2_tree": self.dflash2_tree,
+      "context_copy": bool(getattr(self.model, "use_context_copy", False)),
       "draft_lm_head": self.draft_lm_head_mode if (self.use_mtp or self.use_dflash2) else "disabled",
       "active_requests": active,
       "queued_requests": queued,
@@ -764,6 +765,9 @@ class Qwen4ServerEngine:
         "dflash2_tv4_steps": tot_df2_tv4,
         "dflash2_tv6_steps": tot_df2_tv6,
         "dflash2_tv8_steps": tot_df2_tv8,
+        "context_copy_bypass_steps": int(getattr(self.model, "context_copy_bypass_steps", 0)),
+        "context_copy_hybrid_steps": int(getattr(self.model, "context_copy_hybrid_steps", 0)),
+        "context_copy_accepted": int(getattr(self.model, "context_copy_accepted", 0)),
         "length_truncations": length_truncs,
       },
     }
@@ -1378,11 +1382,16 @@ class Qwen4ServerEngine:
           s = df2_slots[0]
           req = self._active[s]
           seq_pos = int(self.model.seq_positions[s])
+          copy_promoted = False
           use_tree_step = bool(self.dflash2_tree and (seq_pos + 4 <= self.model.cfg.max_context))
           if use_tree_step:
             if req.dflash2_tv > 4 and (seq_pos + 8 > self.model.cfg.max_context):
               req.dflash2_tv = 4
             cur_tv = 8 if req.dflash2_tv >= 8 else 4
+            if cur_tv == 4 and (seq_pos + 8 <= self.model.cfg.max_context) and hasattr(self.model, "peek_context_copy_tv"):
+              if int(self.model.peek_context_copy_tv(s, req.last_tok)) >= 8:
+                cur_tv = 8
+                copy_promoted = True
           else:
             if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
               req.dflash2_tv = 4
@@ -1411,7 +1420,7 @@ class Qwen4ServerEngine:
               req.dflash2_tv6_steps += 1
             else:
               req.dflash2_tv8_steps += 1
-            if self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
+            if (not copy_promoted) and self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
               req.dflash2_ema_acc = 0.65 * req.dflash2_ema_acc + 0.35 * float(n_acc)
               if use_tree_step:
                 if cur_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 1.50:
@@ -1463,11 +1472,18 @@ class Qwen4ServerEngine:
             self.dflash2_tree
             and all(int(self.model.seq_positions[s]) + 4 <= self.model.cfg.max_context for s in df2_slots)
           )
+          copy_promoted_b = False
           if use_tree_b:
             cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 8
+            if cur_tv_b < 8 and hasattr(self.model, "peek_context_copy_tv"):
+              if any(int(self.model.peek_context_copy_tv(s, self._active[s].last_tok)) >= 8 for s in df2_slots):
+                cur_tv_b = 8
+                copy_promoted_b = True
             cur_tv_b = (
               8 if (cur_tv_b >= 8 and all(int(self.model.seq_positions[s]) + 8 <= self.model.cfg.max_context for s in df2_slots)) else 4
             )
+            if cur_tv_b < 8:
+              copy_promoted_b = False
           else:
             cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 4
             if cur_tv_b > 4:
@@ -1493,7 +1509,7 @@ class Qwen4ServerEngine:
           else:
             b_tag = f"batch_dflash2_b{len(df2_slots)}"
             batch_mean_acc = sum(acc_by_slot[s] for s in df2_slots) / float(len(df2_slots))
-            if self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
+            if (not copy_promoted_b) and self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
               ema = 0.75 * self._df2_batch_ema_acc.get(b_key, 1.5) + 0.25 * batch_mean_acc
               self._df2_batch_ema_acc[b_key] = ema
               if use_tree_b:
@@ -2456,6 +2472,7 @@ def main() -> None:
   ap.add_argument("--draft-lm-head", choices=["nvfp4", "bf16x"], default="nvfp4")
   ap.add_argument("--kv-format", choices=["fp16", "nvfp4"], default="fp16")
   ap.add_argument("--no-device-accept", action="store_true", default=False)
+  ap.add_argument("--no-context-copy", action="store_true", default=False, help="Disable lossless Context Copy speculation in DFlash2 tree mode")
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
   ap.add_argument("--ple-resident", action="store_true", default=False)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
@@ -2505,6 +2522,7 @@ def main() -> None:
     dflash2_weight_fmt=args.dflash2_fmt,
     kv_format=args.kv_format,
     use_device_accept=(not args.no_device_accept),
+    use_context_copy=(not args.no_context_copy),
     enable_vision=args.vision,
     ple_resident=args.ple_resident,
   )

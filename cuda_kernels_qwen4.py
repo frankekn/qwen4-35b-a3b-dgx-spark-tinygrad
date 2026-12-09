@@ -15999,21 +15999,26 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 """
 
 
-_MXFP8_MOE_GROUPED_TC_DOWN_TMPL = """
+_MXFP8_MOE_GROUPED_TC_GU_Q_TMPL = """
 extern "C" __global__ void __launch_bounds__(128) {name}(
-    float* __restrict__ out_d,
-    const unsigned char* __restrict__ wd_u8,
-    const unsigned char* __restrict__ sd_u8,
-    const unsigned char* __restrict__ m_q,
-    const unsigned char* __restrict__ m_sc,
+    unsigned char* __restrict__ m_q,
+    unsigned char* __restrict__ m_sc,
+    const unsigned char* __restrict__ wg_u8,
+    const unsigned char* __restrict__ sg_u8,
+    const unsigned char* __restrict__ wu_u8,
+    const unsigned char* __restrict__ su_u8,
+    const unsigned char* __restrict__ x_q,
+    const unsigned char* __restrict__ x_sc,
     const int* __restrict__ sorted_pairs,
     const int* __restrict__ tile_meta,
     const int* __restrict__ tile_count) {{
   constexpr int O = {O};
   constexpr int I = {I};
+  constexpr int K = {K};
   constexpr int TILE_M = {TILE_M};
   constexpr int N_TILE = 64;
   constexpr int NB = I / 32;
+  constexpr int O_BLK32 = O / 32;
   constexpr int WM_CNT = TILE_M / 16;
   constexpr int WN_CNT = 4 / WM_CNT;
   constexpr int NB_PER_WARP = (N_TILE / 8) / WN_CNT;
@@ -16033,6 +16038,190 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   int r0 = wm * 16;
   int n0 = wn * (NB_PER_WARP * 8);
   int c0 = blockIdx.x * N_TILE;
+  int gq = lane >> 2;
+  int lt = lane & 3;
+
+  __shared__ alignas(16) unsigned char sh_x[2][TILE_M][48];
+  __shared__ alignas(16) unsigned char sh_wg[2][N_TILE][48];
+  __shared__ alignas(16) unsigned char sh_wu[2][N_TILE][48];
+  __shared__ unsigned char sh_xsc[2][TILE_M];
+  __shared__ unsigned char sh_wsg[2][N_TILE];
+  __shared__ unsigned char sh_wsu[2][N_TILE];
+  __shared__ int sh_tok[TILE_M];
+
+  if (tid < TILE_M) {{
+    if (tid < count) {{
+      int pair = sorted_pairs[start + tid];
+      sh_tok[tid] = (K > 1) ? (pair / K) : pair;
+    }} else {{
+      sh_tok[tid] = -1;
+    }}
+  }}
+  __syncthreads();
+
+  float dg[NB_PER_WARP][4];
+  float du[NB_PER_WARP][4];
+  #pragma unroll
+  for (int nb = 0; nb < NB_PER_WARP; ++nb) {{
+    dg[nb][0] = 0.0f; dg[nb][1] = 0.0f; dg[nb][2] = 0.0f; dg[nb][3] = 0.0f;
+    du[nb][0] = 0.0f; du[nb][1] = 0.0f; du[nb][2] = 0.0f; du[nb][3] = 0.0f;
+  }}
+
+  auto issue_stage = [&](int st, int kb) {{
+    if (tid < TILE_M * 2) {{
+      int lm = tid >> 1;
+      int half = tid & 1;
+      int tok = sh_tok[lm];
+      bool pred = (tok >= 0);
+      const void* xp = pred ? static_cast<const void*>(x_q + ((unsigned long long)tok * I + kb * 32 + half * 16))
+                            : static_cast<const void*>(x_q);
+      cp_async_cg_16(&sh_x[st][lm][half * 16], xp, pred);
+    }}
+    int wc = tid >> 1;
+    int half = tid & 1;
+    int gcol = c0 + wc;
+    bool wpred = (gcol < O);
+    unsigned long long wo = wpred ? (((unsigned long long)eid * O + gcol) * I + kb * 32 + half * 16) : 0ULL;
+    cp_async_cg_16(&sh_wg[st][wc][half * 16], wpred ? static_cast<const void*>(wg_u8 + wo) : static_cast<const void*>(wg_u8), wpred);
+    cp_async_cg_16(&sh_wu[st][wc][half * 16], wpred ? static_cast<const void*>(wu_u8 + wo) : static_cast<const void*>(wu_u8), wpred);
+    if (tid < TILE_M) {{
+      int tok = sh_tok[tid];
+      sh_xsc[st][tid] = (tok >= 0) ? x_sc[(unsigned long long)tok * NB + kb] : 0x7Fu;
+    }}
+    if (tid < N_TILE) {{
+      int sc_col = c0 + tid;
+      if (sc_col < O) {{
+        unsigned long long so = ((unsigned long long)eid * O + sc_col) * NB + kb;
+        sh_wsg[st][tid] = sg_u8[so];
+        sh_wsu[st][tid] = su_u8[so];
+      }} else {{
+        sh_wsg[st][tid] = 0x7Fu;
+        sh_wsu[st][tid] = 0x7Fu;
+      }}
+    }}
+    cp_async_commit();
+  }};
+
+  issue_stage(0, 0);
+  for (int kb = 0; kb < NB; ++kb) {{
+    int st = kb & 1;
+    if (kb + 1 < NB) {{
+      issue_stage((kb + 1) & 1, kb + 1);
+      cp_async_wait<1>();
+    }} else {{
+      cp_async_wait<0>();
+    }}
+    __syncthreads();
+
+    unsigned int a0, a1, a2, a3;
+    mxfp8_ldmatrix_x4(a0, a1, a2, a3, &sh_x[st][r0 + (lane & 15)][(lane >> 4) * 16]);
+    unsigned int sfa = (lane & 1) ? static_cast<unsigned int>(sh_xsc[st][r0 + gq + 8])
+                                  : static_cast<unsigned int>(sh_xsc[st][r0 + gq]);
+    #pragma unroll
+    for (int nb = 0; nb < NB_PER_WARP; ++nb) {{
+      int nb_col = n0 + nb * 8;
+      unsigned int b0g, b1g, b0u, b1u;
+      mxfp8_ldmatrix_x2(b0g, b1g, &sh_wg[st][nb_col + (lane & 7)][((lane >> 3) & 1) * 16]);
+      unsigned int sfbg = static_cast<unsigned int>(sh_wsg[st][nb_col + gq]);
+      tc_mma_m16n8k32_mxfp8(dg[nb], a0, a1, a2, a3, b0g, b1g, sfa, sfbg);
+
+      mxfp8_ldmatrix_x2(b0u, b1u, &sh_wu[st][nb_col + (lane & 7)][((lane >> 3) & 1) * 16]);
+      unsigned int sfbu = static_cast<unsigned int>(sh_wsu[st][nb_col + gq]);
+      tc_mma_m16n8k32_mxfp8(du[nb], a0, a1, a2, a3, b0u, b1u, sfa, sfbu);
+    }}
+    __syncthreads();
+  }}
+
+  int lm0 = r0 + gq;
+  int lm1 = lm0 + 8;
+  int c_pair = 2 * lt;
+  auto quant_row_blk = [&](int lm, int ro, int blk_half) {{
+    int nb_base = blk_half * 4;
+    float v[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {{
+      int nb = nb_base + b;
+      float g0 = dg[nb][ro];
+      float u0 = du[nb][ro];
+      float g1 = dg[nb][ro + 1];
+      float u1 = du[nb][ro + 1];
+      float va = (g0 / (1.0f + expf(-g0))) * u0;
+      float vb = (g1 / (1.0f + expf(-g1))) * u1;
+      v[2 * b] = va;
+      v[2 * b + 1] = vb;
+      amax = fmaxf(amax, fmaxf(fabsf(va), fabsf(vb)));
+    }}
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    float s_req = amax * (1.0f / 448.0f);
+    unsigned int ue;
+    if (s_req <= 0.0f) {{
+      ue = 127u;
+    }} else {{
+      unsigned int u = __float_as_uint(s_req);
+      ue = ((u >> 23) & 0xFFu) + (((u & 0x7FFFFFu) != 0u) ? 1u : 0u);
+      if (ue < 1u) ue = 1u;
+      if (ue > 253u) ue = 253u;
+    }}
+    float inv = __uint_as_float((254u - ue) << 23);
+    if (lm < count) {{
+      unsigned long long row_q_off = (unsigned long long)(start + lm) * O + c0 + blk_half * 32;
+      #pragma unroll
+      for (int b = 0; b < 4; ++b) {{
+        unsigned int q0 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v[2 * b] * inv, __NV_SATFINITE, __NV_E4M3));
+        unsigned int q1 = static_cast<unsigned int>(__nv_cvt_float_to_fp8(v[2 * b + 1] * inv, __NV_SATFINITE, __NV_E4M3));
+        *reinterpret_cast<unsigned short*>(m_q + row_q_off + b * 8 + c_pair) = static_cast<unsigned short>(q0 | (q1 << 8));
+      }}
+      if (lt == 0) {{
+        m_sc[(unsigned long long)(start + lm) * O_BLK32 + (c0 >> 5) + blk_half] = static_cast<unsigned char>(ue);
+      }}
+    }}
+  }};
+  quant_row_blk(lm0, 0, 0);
+  quant_row_blk(lm0, 0, 1);
+  quant_row_blk(lm1, 2, 0);
+  quant_row_blk(lm1, 2, 1);
+}}
+"""
+
+
+_MXFP8_MOE_GROUPED_TC_DOWN_TMPL = """
+extern "C" __global__ void __launch_bounds__(128) {name}(
+    float* __restrict__ out_d,{dep_param}
+    const unsigned char* __restrict__ wd_u8,
+    const unsigned char* __restrict__ sd_u8,
+    const unsigned char* __restrict__ m_q,
+    const unsigned char* __restrict__ m_sc,
+    const int* __restrict__ sorted_pairs,
+    const int* __restrict__ tile_meta,
+    const int* __restrict__ tile_count) {{
+  constexpr int O = {O};
+  constexpr int I = {I};
+  constexpr int TILE_M = {TILE_M};
+  constexpr int COL0 = {COL0};
+  constexpr int DST_STRIDE = {DST_STRIDE};
+  constexpr int N_TILE = 64;
+  constexpr int NB = I / 32;
+  constexpr int WM_CNT = TILE_M / 16;
+  constexpr int WN_CNT = 4 / WM_CNT;
+  constexpr int NB_PER_WARP = (N_TILE / 8) / WN_CNT;
+{dep_use}
+  int tile_idx = blockIdx.y;
+  if (tile_idx >= tile_count[0]) return;
+  int eid = tile_meta[tile_idx * 3 + 0];
+  int start = tile_meta[tile_idx * 3 + 1];
+  int count = tile_meta[tile_idx * 3 + 2];
+  if (count <= 0) return;
+
+  int tid = threadIdx.x;
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp_id / WN_CNT;
+  int wn = warp_id % WN_CNT;
+  int r0 = wm * 16;
+  int n0 = wn * (NB_PER_WARP * 8);
+  int c0 = COL0 + blockIdx.x * N_TILE;
   int gq = lane >> 2;
   int lt = lane & 3;
 
@@ -16110,9 +16299,10 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   int p1 = (lm1 < count) ? sh_pair[lm1] : -1;
   #pragma unroll
   for (int nb = 0; nb < NB_PER_WARP; ++nb) {{
-    int col = c0 + n0 + nb * 8 + c_pair;
+    int col_local = blockIdx.x * N_TILE + n0 + nb * 8 + c_pair;
+    int col = COL0 + col_local;
     if (p0 >= 0 && col < O) {{
-      float* dst0 = out_d + (unsigned long long)p0 * O + col;
+      float* dst0 = out_d + (unsigned long long)p0 * DST_STRIDE + col_local;
       if (col + 1 < O) {{
         *reinterpret_cast<float2*>(dst0) = make_float2(dd[nb][0], dd[nb][1]);
       }} else {{
@@ -16120,7 +16310,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       }}
     }}
     if (p1 >= 0 && col < O) {{
-      float* dst1 = out_d + (unsigned long long)p1 * O + col;
+      float* dst1 = out_d + (unsigned long long)p1 * DST_STRIDE + col_local;
       if (col + 1 < O) {{
         *reinterpret_cast<float2*>(dst1) = make_float2(dd[nb][2], dd[nb][3]);
       }} else {{
@@ -16174,13 +16364,42 @@ def build_mxfp8_moe_grouped_tc_gu_src(O: int, I: int, K: int, tile_m: int = 64) 
   return name, src
 
 
+def build_mxfp8_moe_grouped_tc_gu_q_src(O: int, I: int, K: int, tile_m: int = 64) -> tuple[str, str]:
+  assert tile_m == 64, f"Unsupported tile_m={tile_m}; expected 64 for fused GU+quant"
+  assert O % 64 == 0 and I % 32 == 0
+  name = f"q4_mxfp8_moe_grp_tc_gu_q_{O}_{I}_{K}_t{tile_m}"
+  src = "#include <cuda_fp8.h>\n" + _LDG_NC_HELPERS + _SM121_TC_HELPERS + _MXFP8_MOE_GROUPED_TC_GU_Q_TMPL.format(
+    name=name, O=O, I=I, K=K, TILE_M=tile_m,
+  )
+  return name, src
+
+
+def _build_mxfp8_moe_grouped_tc_down_src_impl(
+  name: str, O: int, I: int, tile_m: int, col0: int, dst_stride: int, striped: bool,
+) -> tuple[str, str]:
+  assert tile_m in (32, 64), f"Unsupported tile_m={tile_m}; expected 32 or 64"
+  dep_param = "\n    const float* __restrict__ dep_out," if striped else ""
+  dep_use = "\n  (void)dep_out;" if striped else ""
+  src = _LDG_NC_HELPERS + _SM121_TC_HELPERS + _MXFP8_MOE_GROUPED_TC_DOWN_TMPL.format(
+    name=name, O=O, I=I, TILE_M=tile_m, COL0=col0, DST_STRIDE=dst_stride,
+    dep_param=dep_param, dep_use=dep_use,
+  )
+  return name, src
+
+
 def build_mxfp8_moe_grouped_tc_down_src(O: int, I: int, tile_m: int = 64) -> tuple[str, str]:
   assert tile_m in (32, 64), f"Unsupported tile_m={tile_m}; expected 32 or 64"
   name = f"q4_mxfp8_moe_grp_tc_dn_{O}_{I}_t{tile_m}"
-  src = _LDG_NC_HELPERS + _SM121_TC_HELPERS + _MXFP8_MOE_GROUPED_TC_DOWN_TMPL.format(
-    name=name, O=O, I=I, TILE_M=tile_m,
-  )
-  return name, src
+  return _build_mxfp8_moe_grouped_tc_down_src_impl(name, O, I, tile_m, col0=0, dst_stride=O, striped=False)
+
+
+def build_mxfp8_moe_grouped_tc_down_stripe_src(
+  O: int, I: int, col0: int, d_s: int, tile_m: int = 64,
+) -> tuple[str, str]:
+  """Build CUDA source for one column stripe of MXFP8 TC MoE Down outputting to (M*K, d_s)."""
+  assert d_s % 64 == 0 and col0 % 64 == 0 and col0 + d_s <= O and tile_m in (32, 64)
+  name = f"q4_mxfp8_moe_grp_tc_dn_st_{O}_{I}_t{tile_m}_{col0}_{d_s}"
+  return _build_mxfp8_moe_grouped_tc_down_src_impl(name, O, I, tile_m, col0=col0, dst_stride=d_s, striped=True)
 
 
 def cuda_mxfp8_moe_gate_up_silu(
@@ -16329,6 +16548,36 @@ def cuda_mxfp8_moe_grouped_tc_gu(
   return mid_rank.custom_kernel(wg_u8, sg_u8, wu_u8, su_u8, x_q, x_sc, sorted_pairs, tile_meta, tile_count, fxn=fxn)[0]
 
 
+def cuda_mxfp8_moe_grouped_tc_gu_q(
+  wg_u8: Tensor, sg_u8: Tensor, wu_u8: Tensor, su_u8: Tensor,
+  x_q: Tensor, x_sc: Tensor, sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
+  E: int, K: int, M: int, tile_m: int = 64,
+) -> tuple[Tensor, Tensor]:
+  """Native sm_121a m16n8k32 MXFP8 TC grouped MoE gate+up+SiLU with fused MXFP8 quantization."""
+  dev = wg_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_sm12x_block_scaled_mma(dev), f"SM12x block-scaled MMA required for cuda_mxfp8_moe_grouped_tc_gu_q, got {dev}"
+  _, O, I = (int(d) for d in wg_u8.shape)
+  assert tile_m == 64 and O % 64 == 0 and I % 32 == 0 and int(x_q.shape[-1]) == I
+  max_tiles = int(tile_meta.shape[0])
+  name, src = build_mxfp8_moe_grouped_tc_gu_q_src(O, I, K, tile_m=tile_m)
+  lib = _compile_cuda_fp4(dev, name, src)
+  m_q = Tensor.empty((M * K, O), dtype=dtypes.uint8, device=dev)
+  m_sc = Tensor.empty((M * K, O // 32), dtype=dtypes.uint8, device=dev)
+  g0 = O // 64
+  est = Estimates(ops=M * K * O * I * 4, mem=max_tiles * (64 * I * 2 + tile_m * I))
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(128, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    gidx1 = UOp.special(max_tiles, "gidx1")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
+
+  res = m_q.custom_kernel(m_sc, wg_u8, sg_u8, wu_u8, su_u8, x_q, x_sc, sorted_pairs, tile_meta, tile_count, fxn=fxn)
+  return res[0], res[1]
+
+
 def cuda_mxfp8_moe_grouped_tc_down(
   wd_u8: Tensor, sd_u8: Tensor, m_q: Tensor, m_sc: Tensor,
   sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
@@ -16355,6 +16604,77 @@ def cuda_mxfp8_moe_grouped_tc_down(
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
   return out_d.custom_kernel(wd_u8, sd_u8, m_q, m_sc, sorted_pairs, tile_meta, tile_count, fxn=fxn)[0]
+
+
+def cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+  wd_u8: Tensor, sd_u8: Tensor, m_q: Tensor, m_sc: Tensor,
+  sorted_pairs: Tensor, tile_meta: Tensor, tile_count: Tensor,
+  weights: Tensor, sh_out: Tensor, sh_gate: Tensor,
+  E: int, K: int, M: int, tile_m: int = 64, stripes: int = 8,
+  sh_gate_stride: int = 1, sh_gate_offset: int = 0,
+  pos_buf: Tensor | None = None,
+  d_stripe_buf: Tensor | None = None,
+  out_buf: Tensor | None = None,
+) -> Tensor:
+  """L2-resident column-striped MXFP8 TC MoE Down + top-k weighted sum + shared residual add (exact k=0..K-1 order)."""
+  dev = wd_u8.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  assert _supports_sm12x_block_scaled_mma(dev), f"SM12x block-scaled MMA required for cuda_mxfp8_moe_grouped_tc_down_wsum_striped, got {dev}"
+  _, O, I = (int(d) for d in wd_u8.shape)
+  assert int(sh_out.shape[0]) == M and int(sh_out.shape[1]) == O and int(m_q.shape[-1]) == I
+  assert stripes >= 1 and O % stripes == 0
+  d_s = O // stripes
+  d_s4 = d_s // 4
+  assert d_s % 64 == 0 and d_s <= 1024 and 256 % d_s4 == 0 and I % 32 == 0 and tile_m in (32, 64)
+
+  w_c = _as_contig(weights, dtypes.float32)
+  s_c = _as_contig(sh_out, dtypes.float32)
+  g_c = _as_contig(sh_gate, dtypes.float32)
+  ds_cur = d_stripe_buf if d_stripe_buf is not None else Tensor.empty((M * K, d_s), dtype=dtypes.float32, device=dev)
+  out_cur = out_buf if out_buf is not None else Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  assert int(ds_cur.shape[0]) == M * K and int(ds_cur.shape[1]) == d_s
+  assert int(out_cur.shape[0]) == M and int(out_cur.shape[1]) == O
+
+  has_pb = pos_buf is not None
+  extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
+  max_tiles = int(tile_meta.shape[0])
+  g0_dn = d_s // 64
+  rows_per_cta = 256 // d_s4
+  g0_ws = ceildiv(M, rows_per_cta)
+  est_dn = Estimates(ops=M * K * d_s * I * 2, mem=max_tiles * (64 * I + tile_m * I))
+  est_ws = Estimates(ops=M * d_s * (2 * K + 3), mem=M * d_s * (K + 2) * 4)
+
+  for s_idx in range(stripes):
+    col0 = s_idx * d_s
+    n_dn, src_dn = build_mxfp8_moe_grouped_tc_down_stripe_src(O, I, col0, d_s, tile_m=tile_m)
+    lib_dn = _compile_cuda_fp4(dev, n_dn, src_dn)
+
+    def fxn_dn(*uops: UOp, _lib=lib_dn, _name=n_dn, _src=src_dn, _est=est_dn) -> UOp:
+      lidx = UOp.special(128, "lidx0")
+      gidx0 = UOp.special(g0_dn, "gidx0")
+      gidx1 = UOp.special(max_tiles, "gidx1")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=_name, estimates=_est))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=_src), UOp(Ops.BINARY, arg=_lib)))
+
+    ds_cur = ds_cur.custom_kernel(
+      out_cur, wd_u8, sd_u8, m_q, m_sc, sorted_pairs, tile_meta, tile_count, fxn=fxn_dn,
+    )[0]
+
+    n_ws, src_ws = build_moe_weighted_sum_add_stripe_src(
+      K, O, M, col0, d_s, sh_gate_stride, sh_gate_offset, has_pb,
+    )
+    lib_ws = _compile_cuda(dev, n_ws, src_ws)
+
+    def fxn_ws(*uops: UOp, _lib=lib_ws, _name=n_ws, _src=src_ws, _est=est_ws) -> UOp:
+      lidx = UOp.special(256, "lidx0")
+      gidx0 = UOp.special(g0_ws, "gidx0")
+      sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=_name, estimates=_est))
+      return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=_src), UOp(Ops.BINARY, arg=_lib)))
+
+    res_ws = out_cur.custom_kernel(ds_cur, w_c, s_c, g_c, *extra, fxn=fxn_ws)
+    out_cur, ds_cur = res_ws[0], res_ws[1]
+
+  return out_cur
 
 
 _HC_INJECT_GROUPED_RMSNORM_TMPL = """
@@ -23538,6 +23858,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   int path_pack = 0;
   int j0 = lane;
   int j1 = lane + 32;
+  int q_node_lim = (has_q == 2) ? 4 : T_V;
 
   for (int step = 0; step < T_V; ++step) {{
     int c_len_l0 = 0;
@@ -23549,7 +23870,25 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
         v = ch_idx[v * 8];
         sh_chain[++c_len_l0] = v;
       }}
-      is_chain_l0 = (ch_cnt[v] == 0 && c_len_l0 >= 1 && has_q != 0) ? 1 : 0;
+      bool all_have_q = (ch_cnt[v] == 0 && c_len_l0 >= 1 && has_q != 0);
+      if (all_have_q) {{
+        for (int k = 0; k < c_len_l0; ++k) {{
+          int nk = sh_chain[k];
+          int ck = sh_chain[k + 1];
+          int ck_tok = tree_toks[r * T_V + ck];
+          if (nk >= DEPTH || nk >= q_node_lim || ck >= q_node_lim) {{ all_have_q = false; break; }}
+          bool edge_has_q = false;
+          for (int qi = 0; qi < Q_W; ++qi) {{
+            unsigned long long qo = ((unsigned long long)r * DEPTH + nk) * Q_W + qi;
+            if (cids[qo] == ck_tok && cprobs[qo] > 0.0f) {{
+              edge_has_q = true;
+              break;
+            }}
+          }}
+          if (!edge_has_q) {{ all_have_q = false; break; }}
+        }}
+      }}
+      is_chain_l0 = all_have_q ? 1 : 0;
     }}
     __syncwarp();
     int c_len = __shfl_sync(0xffffffffu, c_len_l0, 0);
@@ -23705,7 +24044,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
 
     int nc = ch_cnt[cur];
     bool matched = false;
-    if (nc > 0 && cur < DEPTH && has_q != 0) {{
+    if (nc > 0 && cur < DEPTH && cur < q_node_lim && has_q != 0) {{
       if (lane < Q_W) {{
         unsigned long long qo = ((unsigned long long)r * DEPTH + cur) * Q_W + lane;
         sh_qid[lane] = cids[qo];
@@ -23713,60 +24052,64 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
       }}
       __syncwarp();
       float rem_q = df2_warp_sum((lane < Q_W) ? sh_qp[lane] : 0.0f);
-      for (int ci = 0; ci < nc; ++ci) {{
-        int ch = ch_idx[cur * 8 + ci];
-        int tok_c = tree_toks[r * T_V + ch];
-        float qp_l = (lane < Q_W && sh_qid[lane] == tok_c) ? sh_qp[lane] : 0.0f;
-        float q_raw = df2_warp_sum(qp_l);
-        float q_c = (rem_q > 1e-12f) ? (q_raw / rem_q) : 0.0f;
-        float pc0 = (j0 < ku && i0 == tok_c) ? p0 : 0.0f;
-        float pc1 = (j1 < ku && i1 == tok_c) ? p1 : 0.0f;
-        float p_c = df2_warp_sum(pc0 + pc1);
+      if (rem_q > 1e-12f) {{
+        for (int ci = 0; ci < nc; ++ci) {{
+          int ch = ch_idx[cur * 8 + ci];
+          if (ch >= q_node_lim) continue;
+          int tok_c = tree_toks[r * T_V + ch];
+          float qp_l = (lane < Q_W && sh_qid[lane] == tok_c) ? sh_qp[lane] : 0.0f;
+          float q_raw = df2_warp_sum(qp_l);
+          if (q_raw <= 0.0f) continue;
+          float q_c = q_raw / rem_q;
+          float pc0 = (j0 < ku && i0 == tok_c) ? p0 : 0.0f;
+          float pc1 = (j1 < ku && i1 == tok_c) ? p1 : 0.0f;
+          float p_c = df2_warp_sum(pc0 + pc1);
 
-        uint4 rnd_acc = df2_philox4x32_10(
-          static_cast<unsigned int>(r), static_cast<unsigned int>(cur * 8 + ci),
-          static_cast<unsigned int>(anchor), 1u, seed_lo, seed_hi
-        );
-        float u_acc = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_acc.x, 0));
-        if (q_c > 0.0f && (u_acc * q_c) < p_c) {{
-          if (lane == 0) packed[3 + step] = tok_c;
-          n_acc += 1;
-          cur = ch;
-          path_pack |= (cur & 7) << (3 * n_acc);
-          if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok_c, think_close_id, think_open_id);
-          matched = true;
-          break;
-        }}
-        __syncwarp();
-        float qk0 = 0.0f, qk1 = 0.0f;
-        if (rem_q > 1e-12f) {{
-          float inv_rq = 1.0f / rem_q;
-          if (j0 < ku) {{
-            #pragma unroll 4
-            for (int qi = 0; qi < Q_W; ++qi) {{
-              if (sh_qp[qi] > 0.0f && sh_qid[qi] == i0) qk0 += sh_qp[qi];
-            }}
-            qk0 *= inv_rq;
+          uint4 rnd_acc = df2_philox4x32_10(
+            static_cast<unsigned int>(r), static_cast<unsigned int>(cur * 8 + ci),
+            static_cast<unsigned int>(anchor), 1u, seed_lo, seed_hi
+          );
+          float u_acc = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_acc.x, 0));
+          if (q_c > 0.0f && (u_acc * q_c) < p_c) {{
+            if (lane == 0) packed[3 + step] = tok_c;
+            n_acc += 1;
+            cur = ch;
+            path_pack |= (cur & 7) << (3 * n_acc);
+            if (has_temp_switch) cur_in_think = df2_next_in_think(cur_in_think, tok_c, think_close_id, think_open_id);
+            matched = true;
+            break;
           }}
-          if (j1 < ku) {{
-            #pragma unroll 4
-            for (int qi = 0; qi < Q_W; ++qi) {{
-              if (sh_qp[qi] > 0.0f && sh_qid[qi] == i1) qk1 += sh_qp[qi];
+          __syncwarp();
+          float qk0 = 0.0f, qk1 = 0.0f;
+          if (rem_q > 1e-12f) {{
+            float inv_rq = 1.0f / rem_q;
+            if (j0 < ku) {{
+              #pragma unroll 4
+              for (int qi = 0; qi < Q_W; ++qi) {{
+                if (sh_qp[qi] > 0.0f && sh_qid[qi] == i0) qk0 += sh_qp[qi];
+              }}
+              qk0 *= inv_rq;
             }}
-            qk1 *= inv_rq;
+            if (j1 < ku) {{
+              #pragma unroll 4
+              for (int qi = 0; qi < Q_W; ++qi) {{
+                if (sh_qp[qi] > 0.0f && sh_qid[qi] == i1) qk1 += sh_qp[qi];
+              }}
+              qk1 *= inv_rq;
+            }}
           }}
+          float r0 = (j0 < ku) ? fmaxf(0.0f, p0 - qk0) : 0.0f;
+          float r1 = (j1 < ku) ? fmaxf(0.0f, p1 - qk1) : 0.0f;
+          float z = df2_warp_sum(r0 + r1);
+          if (z > 1e-12f) {{
+            float inv_z = 1.0f / z;
+            p0 = r0 * inv_z;
+            p1 = r1 * inv_z;
+          }}
+          if (lane < Q_W && sh_qid[lane] == tok_c) sh_qp[lane] = 0.0f;
+          rem_q = fmaxf(0.0f, rem_q - q_raw);
+          __syncwarp();
         }}
-        float r0 = (j0 < ku) ? fmaxf(0.0f, p0 - qk0) : 0.0f;
-        float r1 = (j1 < ku) ? fmaxf(0.0f, p1 - qk1) : 0.0f;
-        float z = df2_warp_sum(r0 + r1);
-        if (z > 1e-12f) {{
-          float inv_z = 1.0f / z;
-          p0 = r0 * inv_z;
-          p1 = r1 * inv_z;
-        }}
-        if (lane < Q_W && sh_qid[lane] == tok_c) sh_qp[lane] = 0.0f;
-        rem_q = fmaxf(0.0f, rem_q - q_raw);
-        __syncwarp();
       }}
     }}
     if (!matched) {{
@@ -23777,7 +24120,7 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
       float u_bon = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_bon.x, 0));
       int tok_bon = df2_sample_cat64(p0, p1, i0, i1, ku, u_bon, lane);
       if (lane == 0) packed[3 + step] = tok_bon;
-      if (has_q == 0 && nc > 0) {{
+      if (nc > 0) {{
         int m_ch = -1;
         for (int ci = 0; ci < nc; ++ci) {{
           int ch = ch_idx[cur * 8 + ci];
@@ -26802,8 +27145,10 @@ def get_kernel_sources() -> dict[str, str]:
     "mxfp8_moe_cmp_dn_r4_2048x512": build_mxfp8_moe_compact_down_src(2048, 512)[1],
     "mxfp8_moe_grp_tc_gu_t32_512x2048": build_mxfp8_moe_grouped_tc_gu_src(512, 2048, 8, tile_m=32)[1],
     "mxfp8_moe_grp_tc_gu_t64_512x2048": build_mxfp8_moe_grouped_tc_gu_src(512, 2048, 8, tile_m=64)[1],
+    "mxfp8_moe_grp_tc_gu_q_512x2048": build_mxfp8_moe_grouped_tc_gu_q_src(512, 2048, 8, tile_m=64)[1],
     "mxfp8_moe_grp_tc_dn_t32_2048x512": build_mxfp8_moe_grouped_tc_down_src(2048, 512, tile_m=32)[1],
     "mxfp8_moe_grp_tc_dn_t64_2048x512": build_mxfp8_moe_grouped_tc_down_src(2048, 512, tile_m=64)[1],
+    "mxfp8_moe_grp_tc_dn_st_2048x512": build_mxfp8_moe_grouped_tc_down_stripe_src(2048, 512, 0, 512, tile_m=64)[1],
     "hc_inj_grp_rmsnorm_4x2048": build_hc_inject_and_grouped_rmsnorm_src(4, 2048, 1e-6)[1],
     "hc_inj_grp_rmsnorm_bf16_4x2048": build_hc_inject_and_grouped_rmsnorm_src(4, 2048, 1e-6, out_bf16=True, has_pb=True)[1],
     "nvfp4_moe_t64_bf16tc_gu_512x2048": build_nvfp4_moe_tiled_bf16tc_gu_src(512, 2048, 8)[1],

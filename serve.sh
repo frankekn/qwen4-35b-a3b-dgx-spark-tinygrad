@@ -22,6 +22,7 @@ DFLASH2_TREE="${DFLASH2_TREE:-0}"
 DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
 KV_FORMAT="${KV_FORMAT:-fp16}"
 DEVICE_ACCEPT="${DEVICE_ACCEPT:-1}"
+CONTEXT_COPY="${CONTEXT_COPY:-1}"
 PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
 PLE_RESIDENT="${PLE_RESIDENT:-0}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
@@ -89,6 +90,9 @@ build_cmd() {
   fi
   if [[ "$DEVICE_ACCEPT" == "0" ]]; then
     SERVER_CMD+=(--no-device-accept)
+  fi
+  if [[ "$CONTEXT_COPY" == "0" ]]; then
+    SERVER_CMD+=(--no-context-copy)
   fi
   if [[ -n "$PREFIX_SSD_DIR" ]]; then
     SERVER_CMD+=(--prefix-ssd-dir "$PREFIX_SSD_DIR" --prefix-ssd-gb "$PREFIX_SSD_GB")

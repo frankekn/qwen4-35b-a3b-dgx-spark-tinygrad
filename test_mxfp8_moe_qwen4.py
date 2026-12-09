@@ -26,7 +26,9 @@ from cuda_kernels_qwen4 import (
   cuda_mxfp8_moe_down_wsum_t1,
   cuda_mxfp8_moe_gate_up_silu,
   cuda_mxfp8_moe_grouped_tc_down,
+  cuda_mxfp8_moe_grouped_tc_down_wsum_striped,
   cuda_mxfp8_moe_grouped_tc_gu,
+  cuda_mxfp8_moe_grouped_tc_gu_q,
   cuda_quant_mxfp8,
   get_kernel_sources,
 )
@@ -574,6 +576,70 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
       ).numpy()
       self.assertGreater(_cos_sim(out_np, simt_out), 0.9985, f"M={M} tile={tile_m} n_eff={n_eff} full out vs SIMT cos too low")
 
+  def test_02b_grouped_tc_fused_q_and_striped_0ulp_parity(self):
+    rng = np.random.default_rng(202612095)
+    E, K, D, I = 16, 4, 512, 128
+    wg = (rng.standard_normal((E, I, D)) * 0.1).astype(np.float32)
+    wu = (rng.standard_normal((E, I, D)) * 0.1).astype(np.float32)
+    wd = (rng.standard_normal((E, D, I)) * 0.1).astype(np.float32)
+
+    def _pack_w(w: np.ndarray):
+      qs, scs = [], []
+      for eid in range(E):
+        q, sc = quantize_mxfp8_np(w[eid])
+        qs.append(q)
+        scs.append(sc)
+      return (
+        Tensor(np.stack(qs, axis=0), dtype=dtypes.uint8, device="CUDA").realize(),
+        Tensor(np.stack(scs, axis=0), dtype=dtypes.uint8, device="CUDA").realize(),
+      )
+
+    wg_wt, wg_st = _pack_w(wg)
+    wu_wt, wu_st = _pack_w(wu)
+    wd_wt, wd_st = _pack_w(wd)
+
+    for M, n_eff in ((128, None), (256, 137)):
+      n_valid = M if n_eff is None else n_eff
+      x = (rng.standard_normal((M, D)) * 0.4).astype(np.float32)
+      sel = np.stack([rng.choice(E, size=K, replace=False) for _ in range(M)], axis=0).astype(np.int32)
+      sel[: max(1, M // 2), 0] = 0
+      wt = rng.uniform(0.05, 0.3, size=(M, K)).astype(np.float32)
+      sh_out = (rng.standard_normal((M, D)) * 0.25).astype(np.float32)
+      rl = (rng.standard_normal((M, E + 1)) * 0.5).astype(np.float32)
+
+      x_t = Tensor(x, device="CUDA").realize()
+      sel_t = Tensor(sel, dtype=dtypes.int32, device="CUDA").realize()
+      wt_t = Tensor(wt, device="CUDA").realize()
+      sho_t = Tensor(sh_out, device="CUDA").realize()
+      rl_t = Tensor(rl, device="CUDA").realize()
+      pb_t = Tensor(np.array([0, n_valid, 0, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize() if n_eff is not None else None
+
+      sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pb_t, E=E, K=K, M=M, tile_m=64)
+      xq_t, xsc_t = cuda_quant_mxfp8(x_t, pos_buf=pb_t, rows_per_tok=1)
+      # Unfused reference path
+      mid_ref = cuda_mxfp8_moe_grouped_tc_gu(wg_wt, wg_st, wu_wt, wu_st, xq_t, xsc_t, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=64)
+      mq_ref, msc_ref = cuda_quant_mxfp8(mid_ref, pos_buf=pb_t, rows_per_tok=K)
+      d_ref = cuda_mxfp8_moe_grouped_tc_down(wd_wt, wd_st, mq_ref, msc_ref, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=64)
+      out_ref = cuda_moe_weighted_sum_add(d_ref, wt_t, sho_t, rl_t, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_t)
+      # Fused gu+quant + striped down+wsum paths (S=4 and S=8)
+      mq_new, msc_new = cuda_mxfp8_moe_grouped_tc_gu_q(wg_wt, wg_st, wu_wt, wu_st, xq_t, xsc_t, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=64)
+      outs_new = [
+        (st_s, cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+          wd_wt, wd_st, mq_new, msc_new, sp, tmeta, tcnt, wt_t, sho_t, rl_t,
+          E=E, K=K, M=M, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_t, tile_m=64, stripes=st_s,
+        ))
+        for st_s in (4, 8)
+      ]
+      Tensor.realize(mq_ref, msc_ref, out_ref, mq_new, msc_new, *(o for _, o in outs_new))
+      np.testing.assert_array_equal(mq_new.numpy()[: n_valid * K], mq_ref.numpy()[: n_valid * K])
+      np.testing.assert_array_equal(msc_new.numpy()[: n_valid * K], msc_ref.numpy()[: n_valid * K])
+      out_ref_np = out_ref.numpy()[:n_valid]
+      for st_s, out_new in outs_new:
+        out_new_np = out_new.numpy()[:n_valid]
+        out_diff = float(np.max(np.abs(out_new_np - out_ref_np)))
+        self.assertEqual(out_diff, 0.0, f"M={M} n_eff={n_eff} stripes={st_s} fused+striped out_diff={out_diff} != 0.0")
+        np.testing.assert_array_equal(out_new_np, out_ref_np)
+
   def test_03_ptxas_sm121a_zero_spill_audit(self):
     srcs = get_kernel_sources()
     expected = [
@@ -583,8 +649,10 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
       "mxfp8_moe_cmp_dn_r4_2048x512",
       "mxfp8_moe_grp_tc_gu_t32_512x2048",
       "mxfp8_moe_grp_tc_gu_t64_512x2048",
+      "mxfp8_moe_grp_tc_gu_q_512x2048",
       "mxfp8_moe_grp_tc_dn_t32_2048x512",
       "mxfp8_moe_grp_tc_dn_t64_2048x512",
+      "mxfp8_moe_grp_tc_dn_st_2048x512",
     ]
     nvcc = "/usr/local/cuda/bin/nvcc"
     for kname in expected:

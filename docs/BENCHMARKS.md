@@ -275,6 +275,31 @@ Verification: **239/239** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0
 
 Verification: **256/256** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **47/47** core tests and **82/82** across all 11 offline/synthetic suites PASS (`0` skipped, including `test_m0_qwen4.py` with `QWEN4_MODEL_DIR`); `test_gguf_oracle_qwen4.py` (`5/5`) also PASS on pinned `tinygrad@bbb064c`; `PLE mincore_pages = 0`.
 
+### K. `v0.10.0` Native `sm_121a` MXFP8 Routed MoE, Prefill Striped Quant/Down, Lossless Context Copy DFlash2 & Thinking Token Budget
+
+`v0.10.0` adds native `sm_121a` MXFP8 routed MoE execution (`pack_qwen4.py --expert-fmt mxfp8`, `MXFP8ExpertStack` in `model_qwen4.py`), accelerates MXFP8 prefill MoE with fused Gate+Up+SiLU quantization (`cuda_mxfp8_moe_grouped_tc_gu_q`) and `S=4` column-striped Down (`cuda_mxfp8_moe_grouped_tc_down_wsum_striped`), ships lossless Context Copy speculation inside DFlash2 Tree (`ContextCopyIndex`, Mode A linear copy bypass + Mode B 4+4 Hybrid Tree grafting, `has_q=2` GPU isolation, `--no-context-copy` / `CONTEXT_COPY=0`), and adds thinking token budget control (`--default-max-thinking-tokens`, `DEFAULT_MAX_THINKING_TOKENS`, per-request `"max_thinking_tokens"`), resident PLE batch MTP, and an atomic GGUF publish lock.
+
+#### 1. Isolated `TinyJit` CUDA Graph MXFP8 Prefill MoE A/B (`M=1024, E=256, K=8, D=2048, I=512, tile_m=64`, 30 interleaved iters)
+
+| Kernel Schedule | Mean Latency (`max_abs_diff = 0.0`) | Delta vs Baseline | Notes |
+|---|---:|---:|---|
+| Baseline Unstriped (`old_full`) | `7.9362 ms` | — | Unfused activation quant + unstriped down |
+| Fused `gu_q` + Unstriped Down (`guq_dnold`) | `7.7458 ms` | `-0.1904 ms/L` (`+2.46%`) | `cuda_mxfp8_moe_grouped_tc_gu_q` (`UE8M0`/`E4M3` quant) |
+| **Fused `gu_q` + Striped `S=4` Down (`guq_s4`, shipped)** | **`7.7310 ms`** | **`-0.2052 ms/L` (`+2.59%`, `1.0265x`)** | Projected `-8.21 ms / 40L`; wired at `S=4` in prefill CUDA Graph |
+| Fused `gu_q` + Striped `S=8` Down (`guq_s8`) | `7.7924 ms` | `-0.1438 ms/L` (`+1.84%`) | `S=4` outperforms `S=8` under L2 working-set fit |
+
+#### 2. Live `:8892` 40L MXFP8 + DFlash2 Tree (`PLE mincore_pages=0`, `mem_avail = 58.37 GiB`) A/B & Verbatim Context-Copy Probe
+
+| Workload | Before (`1e19bab` baseline) | After (`v0.10.0` live `:8892`) | Delta / Context-Copy Telemetry |
+|---|---|---|---|
+| **`prefill_4k_temp0`** (`7,290 -> 16` toks) | TTFT `3.3777 s`, decode `70.02 tok/s` | **TTFT `3.3304 s`, decode `70.15 tok/s`** | **`-47.3 ms` TTFT** (`S=4` striped MXFP8 prefill MoE) |
+| **`code_edit_temp0`** (`170` prompt toks) | `256` comp, `2.8594 s`, `102.08 tok/s` | **`250` comp, `2.7255 s`, `106.58 tok/s`** | **`+4.4%` decode rate**, `-133.9 ms` wall |
+| **`code_edit_temp1`** (`170` prompt, `temp=1.0`) | `236` comp, `118.89 tok/s` | `256` comp, `99.78 tok/s` | Sampling variance across thinking length; 3-run `/health` delta: `dflash2_steps=126` (`avg_accepted=3.135`), `bypass=31`, `hybrid=5`, `context_copy_accepted=197` (`37.7%` of `522` toks) |
+| **Verbatim Code Copy (`401 -> 347`, `thinking=off`, `temp=0.0`)** | — | **`189.62 tok/s`** (`ttft=0.4506 s`, `total=2.2753 s`) | `42/45` bypass steps (`tv8=45`), `281/347` (**`81.0%`**) context-copy accepted |
+| **Verbatim Code Copy (`401 -> 347`, `thinking=off`, `temp=1.0, top_p=0.95, top_k=20`)** | — | **`189.21 tok/s`** (`ttft=0.0271 s`, `total=1.8557 s`) | `42/45` bypass steps (`tv8=45`), `281/347` (**`81.0%`**) context-copy accepted |
+
+Verification: **266/266** `sm_121a` kernels (`test_m0_qwen4.py`: `264` main + `2` quant) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **52/52** core tests and **94/94** across all **14** offline/synthetic suites PASS (`0` skipped; `test_parity_real_qwen4.py` omitted while `:8892` service is live); `test_context_copy_dflash2_qwen4.py` (`4/4`, `0-ULP` 4L `B=1/B=2`, `<0.015` `max_abs_prob_diff` over 20k draws); `test_mxfp8_moe_qwen4.py` (`5/5`); `test_server_qwen4.py` (`12/12`, incl. thinking cap across all paths); `test_packed_reader_qwen4.py` (`1/1`); `PLE mincore_pages = 0`.
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -510,4 +535,4 @@ Verified on full 40-layer weights plus `visual.safetensors` (`851.8 MiB`, 333 BF
 | Multi-Turn Interleaved MRoPE | `148` | `1,145.8 ms` | **`101.68 tok/s`** (`15` toks) | Exact follow-up `TOP=#FF0000, BOTTOM=#0000FF` |
 | Concurrent Mixed Image + Text Slots | Image + Text | `290.3 ms` / `79.8 ms` | `40.15` / `57.49 tok/s` | Zero cross-slot MRoPE interference |
 
-Offline/synthetic coverage: `test_vision_qwen4.py` (`9/9` PASS) verifies image decoding, Catmull-Rom bicubic preprocessing, ViT attention/RoPE (`0B/0B` PTXAS spills), 3D MRoPE index/cos/sin generation, multimodal prefix-cache isolation, and HTTP OpenAI `image_url` validation.
+Offline/synthetic coverage: `test_vision_qwen4.py` (`10/10` PASS) verifies image decoding, Catmull-Rom bicubic preprocessing, ViT attention/RoPE (`0B/0B` PTXAS spills), 3D MRoPE index/cos/sin generation, multimodal prefix-cache isolation, and HTTP OpenAI `image_url` validation.

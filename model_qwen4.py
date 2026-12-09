@@ -78,7 +78,14 @@ from cuda_kernels_qwen4 import (
   cuda_mtp_add_broadcast,
   cuda_mxfp8_dense_gemm,
   cuda_mxfp8_gate_up_silu,
+  cuda_mxfp8_moe_compact_down,
+  cuda_mxfp8_moe_compact_gu_silu,
+  cuda_mxfp8_moe_down_wsum_t1,
+  cuda_mxfp8_moe_gate_up_silu,
+  cuda_mxfp8_moe_grouped_tc_down,
+  cuda_mxfp8_moe_grouped_tc_gu,
   cuda_mxfp8_ple_decode,
+  cuda_quant_mxfp8,
   cuda_nvfp4_draft_lm_head,
   cuda_nvfp4_moe_compact_down,
   cuda_nvfp4_moe_compact_gu_silu,
@@ -1241,6 +1248,12 @@ class NVFP4ExpertStack:
 
 
 @dataclass
+class MXFP8ExpertStack:
+  w: Tensor  # [E, O, I] uint8 (E4M3FN)
+  s: Tensor  # [E, O, I//32] uint8 (UE8M0)
+
+
+@dataclass
 class GatedResidualWeights:
   hc_norm_w: Tensor  # [hc_count * D] f32 (with +1.0 applied)
   down_w: Tensor | None = None
@@ -1292,9 +1305,9 @@ class QSAWeights:
 @dataclass
 class MoEWeights:
   router_w: Tensor | None = None
-  gate_exps: NVFP4ExpertStack | None = None
-  up_exps: NVFP4ExpertStack | None = None
-  down_exps: NVFP4ExpertStack | None = None
+  gate_exps: NVFP4ExpertStack | MXFP8ExpertStack | None = None
+  up_exps: NVFP4ExpertStack | MXFP8ExpertStack | None = None
+  down_exps: NVFP4ExpertStack | MXFP8ExpertStack | None = None
   sh_gate: MXFP8Weight | None = None
   sh_up: MXFP8Weight | None = None
   sh_down: MXFP8Weight | None = None
@@ -1608,6 +1621,13 @@ class Qwen4TinygradModel:
       and self._ple_n_prev > 0
       and self.num_ple_heads > 0
     )
+
+  @property
+  def expert_fmt(self) -> str:
+    for lyr in self.layers:
+      if lyr.moe is not None and lyr.moe.gate_exps is not None:
+        return "mxfp8" if isinstance(lyr.moe.gate_exps, MXFP8ExpertStack) else "nvfp4"
+    return "nvfp4"
 
   def _gather_ple_resident_t(
     self,
@@ -2675,6 +2695,8 @@ class Qwen4TinygradModel:
     sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=pb)
 
     router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=pb)
+    if isinstance(w.gate_exps, MXFP8ExpertStack):
+      return self._moe_forward_mxfp8(x, w, sh_out, router_sh_logits, pos_buf, is_prefill_graph=is_prefill_graph)
     use_prefill_w4a4 = bool(
       self.prefill_w4a4_moe and is_prefill_graph and M >= 128 and D % 128 == 0
       and cfg.moe_intermediate_size % 64 == 0 and _supports_sm12x_block_scaled_mma(self.device)
@@ -2817,6 +2839,75 @@ class Qwen4TinygradModel:
 
     out = cuda_moe_weighted_sum_add(
       d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb
+    )
+    return out.reshape(B, T, D)
+
+  def _moe_forward_mxfp8(
+    self,
+    x: Tensor,
+    w: MoEWeights,
+    sh_out: Tensor,
+    router_sh_logits: Tensor,
+    pos_buf: Tensor,
+    is_prefill_graph: bool = False,
+  ) -> Tensor:
+    assert isinstance(w.gate_exps, MXFP8ExpertStack)
+    assert isinstance(w.up_exps, MXFP8ExpertStack)
+    assert isinstance(w.down_exps, MXFP8ExpertStack)
+    cfg = self.cfg
+    B, T, D = x.shape
+    M = B * T
+    E = cfg.num_experts
+    K = cfg.num_experts_per_tok
+    x2 = x.reshape(M, D)
+    pb = pos_buf if is_prefill_graph else None
+
+    sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=pb)
+
+    if (not is_prefill_graph) and 1 <= M <= 4 and cfg.moe_intermediate_size % 32 == 0 and D % 32 == 0:
+      mid = cuda_mxfp8_moe_gate_up_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s, x2, sel_t, x_share=K,
+      )
+      out = cuda_mxfp8_moe_down_wsum_t1(
+        w.down_exps.w, w.down_exps.s, mid, sel_t, weights_t, sh_out, router_sh_logits, sh_gate_off=E,
+      )
+      return out.reshape(B, T, D)
+
+    if (
+      M >= 33 and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0
+      and _supports_sm12x_block_scaled_mma(self.device)
+    ):
+      tile_m = 64
+      sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pb, E=E, K=K, M=M, tile_m=tile_m)
+      xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb, rows_per_tok=1)
+      mid_rank = cuda_mxfp8_moe_grouped_tc_gu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+        xq, xsc, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
+      )
+      mq, msc = cuda_quant_mxfp8(mid_rank, pos_buf=pb, rows_per_tok=K)
+      d = cuda_mxfp8_moe_grouped_tc_down(
+        w.down_exps.w, w.down_exps.s, mq, msc, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
+      )
+    elif is_prefill_graph or (2 <= M <= 32):
+      act_e, act_off, sorted_a = cuda_moe_group_sort_compact(sel_t, pb, E=E, K=K, M=M)
+      mid = cuda_mxfp8_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_mxfp8_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+    else:
+      mid = cuda_mxfp8_moe_gate_up_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s, x2, sel_t, x_share=K,
+      )
+      out = cuda_mxfp8_moe_down_wsum_t1(
+        w.down_exps.w, w.down_exps.s, mid, sel_t, weights_t, sh_out, router_sh_logits, sh_gate_off=E,
+      )
+      return out.reshape(B, T, D)
+
+    out = cuda_moe_weighted_sum_add(
+      d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb,
     )
     return out.reshape(B, T, D)
 
@@ -3088,6 +3179,11 @@ class Qwen4TinygradModel:
       router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
 
     pb_sort = None if batch_meta else pos_buf
+    if isinstance(w.gate_exps, MXFP8ExpertStack):
+      return self._moe_forward_verify_mxfp8(
+        x, w, sh_out, router_sh_logits, pos_buf,
+        batch_meta=batch_meta, prefer_bf16tc=prefer_bf16tc,
+      )
     if M >= m_tc_min and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
       tile_m = 16 if M <= 16 else (32 if M <= 32 else 64)
       if pb_sort is None and tile_m in (16, 32) and E == 256 and K == 8 and D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
@@ -3163,6 +3259,81 @@ class Qwen4TinygradModel:
 
     out = cuda_moe_weighted_sum_add(
       d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=None
+    )
+    return out.reshape(B, T, D)
+
+  def _moe_forward_verify_mxfp8(
+    self,
+    x: Tensor,
+    w: MoEWeights,
+    sh_out: Tensor,
+    router_sh_logits: Tensor,
+    pos_buf: Tensor,
+    batch_meta: bool = False,
+    prefer_bf16tc: bool = False,
+  ) -> Tensor:
+    assert isinstance(w.gate_exps, MXFP8ExpertStack)
+    assert isinstance(w.up_exps, MXFP8ExpertStack)
+    assert isinstance(w.down_exps, MXFP8ExpertStack)
+    cfg = self.cfg
+    B, T, D = x.shape
+    M = B * T
+    E = cfg.num_experts
+    K = cfg.num_experts_per_tok
+    x2 = x.reshape(M, D)
+    pb_sort = None if batch_meta else pos_buf
+
+    if (
+      M > 32 and _supports_sm12x_block_scaled_mma(self.device)
+      and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0
+    ):
+      tile_m = 32 if M <= 64 else 64
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
+      sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
+      xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb_sort, rows_per_tok=1)
+      mid_rank = cuda_mxfp8_moe_grouped_tc_gu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+        xq, xsc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+      )
+      mq, msc = cuda_quant_mxfp8(mid_rank, pos_buf=pb_sort, rows_per_tok=K)
+      d = cuda_mxfp8_moe_grouped_tc_down(
+        w.down_exps.w, w.down_exps.s, mq, msc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,
+      )
+    elif 2 <= M <= 32 and (pb_sort is None or not self.verify_moe_grouped) and E == 256 and K == 8:
+      weights_t, act_e, act_off, sorted_a = cuda_router_topk_group_sort_compact(
+        router_sh_logits, E=E, K=K, M=M, norm_topk=cfg.norm_topk_prob,
+      )
+      mid = cuda_mxfp8_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_mxfp8_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+    elif self.verify_moe_grouped or 2 <= M <= 32:
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
+      act_e, act_off, sorted_a = cuda_moe_group_sort_compact(
+        sel_t, (pb_sort if self.verify_moe_grouped else None), E=E, K=K, M=M,
+      )
+      mid = cuda_mxfp8_moe_compact_gu_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+        x2, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+      d = cuda_mxfp8_moe_compact_down(
+        w.down_exps.w, w.down_exps.s, mid, act_e, act_off, sorted_a, E=E, K=K, M=M,
+      )
+    else:
+      sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
+      mid = cuda_mxfp8_moe_gate_up_silu(
+        w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s, x2, sel_t, x_share=K,
+      )
+      out = cuda_mxfp8_moe_down_wsum_t1(
+        w.down_exps.w, w.down_exps.s, mid, sel_t, weights_t, sh_out, router_sh_logits, sh_gate_off=E,
+      )
+      return out.reshape(B, T, D)
+
+    out = cuda_moe_weighted_sum_add(
+      d, weights_t, sh_out, router_sh_logits, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=None,
     )
     return out.reshape(B, T, D)
 
@@ -8231,15 +8402,30 @@ def load_qwen4_packed(
       s=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight_scale"), tuple(sm["shape"]), device=device),
     )
 
-  def _load_nvfp4_stack(prefix: str) -> NVFP4ExpertStack:
+  def _load_expert_stack(prefix: str) -> NVFP4ExpertStack | MXFP8ExpertStack:
     wm = reader.meta(prefix + ".weight")
     sm = reader.meta(prefix + ".weight_scale")
-    s2m = reader.meta(prefix + ".weight_scale_2")
-    return NVFP4ExpertStack(
-      w=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight"), tuple(wm["shape"]), device=device),
-      s=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight_scale"), tuple(sm["shape"]), device=device),
-      s2=_f32_tensor_from_raw(reader.read_bytes(prefix + ".weight_scale_2"), s2m["dtype"], tuple(s2m["shape"]), device=device),
+    if reader.has(prefix + ".weight_scale_2"):
+      s2m = reader.meta(prefix + ".weight_scale_2")
+      return NVFP4ExpertStack(
+        w=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight"), tuple(wm["shape"]), device=device),
+        s=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight_scale"), tuple(sm["shape"]), device=device),
+        s2=_f32_tensor_from_raw(reader.read_bytes(prefix + ".weight_scale_2"), s2m["dtype"], tuple(s2m["shape"]), device=device),
+      )
+    w_shape = tuple(int(d) for d in wm["shape"])
+    s_shape = tuple(int(d) for d in sm["shape"])
+    assert len(w_shape) == 3 and len(s_shape) == 3 and s_shape[0] == w_shape[0] and s_shape[1] == w_shape[1] and w_shape[2] == s_shape[2] * 32, (
+      f"Invalid MXFP8 expert stack shapes for {prefix}: weight={w_shape}, scale={s_shape}"
     )
+    return MXFP8ExpertStack(
+      w=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight"), w_shape, device=device),
+      s=_u8_tensor_from_bytes(reader.read_bytes(prefix + ".weight_scale"), s_shape, device=device),
+    )
+
+  def _load_nvfp4_stack(prefix: str) -> NVFP4ExpertStack:
+    stack = _load_expert_stack(prefix)
+    assert isinstance(stack, NVFP4ExpertStack), f"Expected NVFP4 expert stack for {prefix}"
+    return stack
 
   def _load_bf16(name: str) -> Tensor:
     m = reader.meta(name)
@@ -8358,9 +8544,9 @@ def load_qwen4_packed(
     del rt_w, sg_w
     moe_w = MoEWeights(
       router_sh_w=rt_sh,
-      gate_exps=_load_nvfp4_stack(f"{p}.mlp.experts.gate_proj"),
-      up_exps=_load_nvfp4_stack(f"{p}.mlp.experts.up_proj"),
-      down_exps=_load_nvfp4_stack(f"{p}.mlp.experts.down_proj"),
+      gate_exps=_load_expert_stack(f"{p}.mlp.experts.gate_proj"),
+      up_exps=_load_expert_stack(f"{p}.mlp.experts.up_proj"),
+      down_exps=_load_expert_stack(f"{p}.mlp.experts.down_proj"),
       sh_gu_fused=sh_gu,
       sh_down=_load_mxfp8(f"{p}.mlp.shared_expert.down_proj"),
     )
@@ -8400,9 +8586,9 @@ def load_qwen4_packed(
     del rt_w, sg_w
     mtp_moe = MoEWeights(
       router_sh_w=rt_sh,
-      gate_exps=_load_nvfp4_stack(f"{mp}.mlp.experts.gate_proj"),
-      up_exps=_load_nvfp4_stack(f"{mp}.mlp.experts.up_proj"),
-      down_exps=_load_nvfp4_stack(f"{mp}.mlp.experts.down_proj"),
+      gate_exps=_load_expert_stack(f"{mp}.mlp.experts.gate_proj"),
+      up_exps=_load_expert_stack(f"{mp}.mlp.experts.up_proj"),
+      down_exps=_load_expert_stack(f"{mp}.mlp.experts.down_proj"),
       sh_gu_fused=sh_gu,
       sh_down=_load_mxfp8(f"{mp}.mlp.shared_expert.down_proj"),
     )

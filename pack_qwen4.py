@@ -273,42 +273,92 @@ def _pack_modelopt_nvfp4_experts(
     out_tensors[f"{stem}.{proj}.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2_arr)
 
 
+def _alloc_expert_stack_buffers(
+  num_experts: int,
+  out_dim: int,
+  in_dim: int,
+  expert_fmt: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+  if expert_fmt == "mxfp8":
+    assert in_dim % 32 == 0, f"MXFP8 routed expert requires in_dim % 32 == 0, got {in_dim}"
+    return (
+      np.empty((num_experts, out_dim, in_dim), dtype=np.uint8),
+      np.empty((num_experts, out_dim, in_dim // 32), dtype=np.uint8),
+      None,
+    )
+  if expert_fmt == "nvfp4":
+    assert in_dim % 16 == 0, f"NVFP4 routed expert requires in_dim % 16 == 0, got {in_dim}"
+    return (
+      np.empty((num_experts, out_dim, in_dim // 2), dtype=np.uint8),
+      np.empty((num_experts, out_dim, in_dim // 16), dtype=np.uint8),
+      np.empty((num_experts,), dtype=np.float32),
+    )
+  raise ValueError(f"Unsupported expert_fmt={expert_fmt!r}; expected 'nvfp4' or 'mxfp8'")
+
+
+def _quant_store_expert_slice(
+  w_f32: np.ndarray,
+  expert_fmt: str,
+  w_dst: np.ndarray,
+  s_dst: np.ndarray,
+  s2_dst: np.ndarray | None,
+  e: int,
+  cos_out: list[float] | None,
+) -> None:
+  t = Tensor(np.ascontiguousarray(w_f32, dtype=np.float32), device="CUDA").realize()
+  if expert_fmt == "mxfp8":
+    w_t, s_t = quantize_mxfp8_cuda(t)
+    Tensor.realize(w_t, s_t)
+    w_dst[e], s_dst[e] = w_t.numpy(), s_t.numpy()
+    if cos_out is not None:
+      cos_out.append(_cos_sim(w_f32, dequant_mxfp8(w_dst[e], s_dst[e])))
+    return
+  w_t, s_t, s2_t = quantize_nvfp4_cuda(t)
+  Tensor.realize(w_t, s_t, s2_t)
+  w_dst[e], s_dst[e] = w_t.numpy(), s_t.numpy()
+  s2_val = float(s2_t.numpy()[0])
+  assert s2_dst is not None
+  s2_dst[e] = s2_val
+  if cos_out is not None:
+    cos_out.append(_cos_sim(w_f32, dequant_nvfp4(w_dst[e], s_dst[e], s2_val)))
+
+
+def _write_expert_stack_tensors(
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+  prefix: str,
+  w_a: np.ndarray,
+  s_a: np.ndarray,
+  s2_a: np.ndarray | None,
+) -> None:
+  out_tensors[f"{prefix}.weight"] = np_array_to_st_dtype_and_bytes(w_a)
+  out_tensors[f"{prefix}.weight_scale"] = np_array_to_st_dtype_and_bytes(s_a)
+  if s2_a is not None:
+    out_tensors[f"{prefix}.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2_a)
+
+
 def _pack_routed_gate_up(
   reader: SafetensorsReader,
   tname: str,
   out_tensors: dict[str, tuple[str, list[int], bytes]],
   cos_out: list[float],
+  *,
+  expert_fmt: str = "nvfp4",
 ) -> None:
   E, two_inter, D = (int(x) for x in reader.meta(tname)["shape"])
   inter = two_inter // 2
-  assert two_inter == 2 * inter and D % 16 == 0
+  assert two_inter == 2 * inter
   stem = tname[:-len("gate_up_proj")]
-  wg = np.empty((E, inter, D // 2), dtype=np.uint8)
-  sg = np.empty((E, inter, D // 16), dtype=np.uint8)
-  s2g = np.empty((E,), dtype=np.float32)
-  wu = np.empty((E, inter, D // 2), dtype=np.uint8)
-  su = np.empty((E, inter, D // 16), dtype=np.uint8)
-  s2u = np.empty((E,), dtype=np.float32)
+  wg, sg, s2g = _alloc_expert_stack_buffers(E, inter, D, expert_fmt)
+  wu, su, s2u = _alloc_expert_stack_buffers(E, inter, D, expert_fmt)
   exp_bytes = two_inter * D * 2
   for e in range(E):
     raw_e = reader.read_slice(tname, e * exp_bytes, exp_bytes)
     gu = bf16_bytes_to_f32(raw_e, (two_inter, D))
-    g_f32 = np.ascontiguousarray(gu[:inter])
-    u_f32 = np.ascontiguousarray(gu[inter:])
-    wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(g_f32, device="CUDA").realize())
-    wu_t, su_t, s2u_t = quantize_nvfp4_cuda(Tensor(u_f32, device="CUDA").realize())
-    Tensor.realize(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t)
-    wg[e], sg[e], s2g[e] = wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0])
-    wu[e], su[e], s2u[e] = wu_t.numpy(), su_t.numpy(), float(s2u_t.numpy()[0])
-    if e == 0:
-      cos_out.append(_cos_sim(g_f32, dequant_nvfp4(wg[0], sg[0], float(s2g[0]))))
-      cos_out.append(_cos_sim(u_f32, dequant_nvfp4(wu[0], su[0], float(s2u[0]))))
-  out_tensors[stem + "gate_proj.weight"] = np_array_to_st_dtype_and_bytes(wg)
-  out_tensors[stem + "gate_proj.weight_scale"] = np_array_to_st_dtype_and_bytes(sg)
-  out_tensors[stem + "gate_proj.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2g)
-  out_tensors[stem + "up_proj.weight"] = np_array_to_st_dtype_and_bytes(wu)
-  out_tensors[stem + "up_proj.weight_scale"] = np_array_to_st_dtype_and_bytes(su)
-  out_tensors[stem + "up_proj.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2u)
+    cos_e = cos_out if e == 0 else None
+    _quant_store_expert_slice(np.ascontiguousarray(gu[:inter]), expert_fmt, wg, sg, s2g, e, cos_e)
+    _quant_store_expert_slice(np.ascontiguousarray(gu[inter:]), expert_fmt, wu, su, s2u, e, cos_e)
+  _write_expert_stack_tensors(out_tensors, stem + "gate_proj", wg, sg, s2g)
+  _write_expert_stack_tensors(out_tensors, stem + "up_proj", wu, su, s2u)
 
 
 def _pack_routed_down(
@@ -316,24 +366,17 @@ def _pack_routed_down(
   tname: str,
   out_tensors: dict[str, tuple[str, list[int], bytes]],
   cos_out: list[float],
+  *,
+  expert_fmt: str = "nvfp4",
 ) -> None:
   E, D, inter = (int(x) for x in reader.meta(tname)["shape"])
-  assert inter % 16 == 0
-  wd = np.empty((E, D, inter // 2), dtype=np.uint8)
-  sd = np.empty((E, D, inter // 16), dtype=np.uint8)
-  s2d = np.empty((E,), dtype=np.float32)
+  wd, sd, s2d = _alloc_expert_stack_buffers(E, D, inter, expert_fmt)
   exp_bytes = D * inter * 2
   for e in range(E):
     raw_e = reader.read_slice(tname, e * exp_bytes, exp_bytes)
     d_f32 = bf16_bytes_to_f32(raw_e, (D, inter)).copy()
-    wd_t, sd_t, s2d_t = quantize_nvfp4_cuda(Tensor(d_f32, device="CUDA").realize())
-    Tensor.realize(wd_t, sd_t, s2d_t)
-    wd[e], sd[e], s2d[e] = wd_t.numpy(), sd_t.numpy(), float(s2d_t.numpy()[0])
-    if e == 0:
-      cos_out.append(_cos_sim(d_f32, dequant_nvfp4(wd[0], sd[0], float(s2d[0]))))
-  out_tensors[tname + ".weight"] = np_array_to_st_dtype_and_bytes(wd)
-  out_tensors[tname + ".weight_scale"] = np_array_to_st_dtype_and_bytes(sd)
-  out_tensors[tname + ".weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2d)
+    _quant_store_expert_slice(d_f32, expert_fmt, wd, sd, s2d, e, cos_out if e == 0 else None)
+  _write_expert_stack_tensors(out_tensors, tname, wd, sd, s2d)
 
 
 def _pack_dense_mxfp8_arr(
@@ -514,7 +557,7 @@ def _gguf_build_config(kv: dict, entries: dict[str, tuple[Tensor, tuple[int, ...
   }
 
 
-def _pack_gguf_nvfp4_experts_pair(
+def _pack_gguf_experts_pair(
   entries: dict[str, tuple[Tensor, tuple[int, ...], int]],
   stem_g: str,
   stem_h: str,
@@ -522,76 +565,46 @@ def _pack_gguf_nvfp4_experts_pair(
   moe_inter: int,
   out_tensors: dict[str, tuple[str, list[int], bytes]],
   cos_out: list[float],
+  *,
+  expert_fmt: str = "nvfp4",
 ) -> None:
   fused_key = f"{stem_g}.ffn_gate_up_exps.weight"
   down_key = f"{stem_g}.ffn_down_exps.weight"
   if fused_key in entries:
     fe = entries[fused_key]
     _, two_inter, d_dim = (int(x) for x in fe[1])
-    assert two_inter == 2 * moe_inter and d_dim % 16 == 0
-    wg = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
-    sg = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
-    s2g = np.empty((num_experts,), dtype=np.float32)
-    wu = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
-    su = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
-    s2u = np.empty((num_experts,), dtype=np.float32)
+    assert two_inter == 2 * moe_inter
+    wg, sg, s2g = _alloc_expert_stack_buffers(num_experts, moe_inter, d_dim, expert_fmt)
+    wu, su, s2u = _alloc_expert_stack_buffers(num_experts, moe_inter, d_dim, expert_fmt)
     for e in range(num_experts):
       gu_f32 = _read_gguf_slice_f32(fe, e, 1)[0]
-      g_f32 = np.ascontiguousarray(gu_f32[:moe_inter])
-      u_f32 = np.ascontiguousarray(gu_f32[moe_inter:])
-      wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(g_f32, device="CUDA").realize())
-      wu_t, su_t, s2u_t = quantize_nvfp4_cuda(Tensor(u_f32, device="CUDA").realize())
-      Tensor.realize(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t)
-      wg[e], sg[e], s2g[e] = wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0])
-      wu[e], su[e], s2u[e] = wu_t.numpy(), su_t.numpy(), float(s2u_t.numpy()[0])
-      if e == 0:
-        cos_out.append(_cos_sim(g_f32, dequant_nvfp4(wg[0], sg[0], float(s2g[0]))))
-        cos_out.append(_cos_sim(u_f32, dequant_nvfp4(wu[0], su[0], float(s2u[0]))))
+      cos_e = cos_out if e == 0 else None
+      _quant_store_expert_slice(np.ascontiguousarray(gu_f32[:moe_inter]), expert_fmt, wg, sg, s2g, e, cos_e)
+      _quant_store_expert_slice(np.ascontiguousarray(gu_f32[moe_inter:]), expert_fmt, wu, su, s2u, e, cos_e)
   else:
     ge = entries[f"{stem_g}.ffn_gate_exps.weight"]
     ue = entries[f"{stem_g}.ffn_up_exps.weight"]
     _, g_inter, d_dim = (int(x) for x in ge[1])
-    assert g_inter == moe_inter and d_dim % 16 == 0
-    wg = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
-    sg = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
-    s2g = np.empty((num_experts,), dtype=np.float32)
-    wu = np.empty((num_experts, moe_inter, d_dim // 2), dtype=np.uint8)
-    su = np.empty((num_experts, moe_inter, d_dim // 16), dtype=np.uint8)
-    s2u = np.empty((num_experts,), dtype=np.float32)
+    assert g_inter == moe_inter
+    wg, sg, s2g = _alloc_expert_stack_buffers(num_experts, moe_inter, d_dim, expert_fmt)
+    wu, su, s2u = _alloc_expert_stack_buffers(num_experts, moe_inter, d_dim, expert_fmt)
     for e in range(num_experts):
-      g_f32 = _read_gguf_slice_f32(ge, e, 1)[0]
-      u_f32 = _read_gguf_slice_f32(ue, e, 1)[0]
-      wg_t, sg_t, s2g_t = quantize_nvfp4_cuda(Tensor(g_f32, device="CUDA").realize())
-      wu_t, su_t, s2u_t = quantize_nvfp4_cuda(Tensor(u_f32, device="CUDA").realize())
-      Tensor.realize(wg_t, sg_t, s2g_t, wu_t, su_t, s2u_t)
-      wg[e], sg[e], s2g[e] = wg_t.numpy(), sg_t.numpy(), float(s2g_t.numpy()[0])
-      wu[e], su[e], s2u[e] = wu_t.numpy(), su_t.numpy(), float(s2u_t.numpy()[0])
-      if e == 0:
-        cos_out.append(_cos_sim(g_f32, dequant_nvfp4(wg[0], sg[0], float(s2g[0]))))
-        cos_out.append(_cos_sim(u_f32, dequant_nvfp4(wu[0], su[0], float(s2u[0]))))
+      cos_e = cos_out if e == 0 else None
+      _quant_store_expert_slice(_read_gguf_slice_f32(ge, e, 1)[0], expert_fmt, wg, sg, s2g, e, cos_e)
+      _quant_store_expert_slice(_read_gguf_slice_f32(ue, e, 1)[0], expert_fmt, wu, su, s2u, e, cos_e)
 
   de = entries[down_key]
   _, out_d, in_inter = (int(x) for x in de[1])
-  assert in_inter % 16 == 0
-  wd = np.empty((num_experts, out_d, in_inter // 2), dtype=np.uint8)
-  sd = np.empty((num_experts, out_d, in_inter // 16), dtype=np.uint8)
-  s2d = np.empty((num_experts,), dtype=np.float32)
+  wd, sd, s2d = _alloc_expert_stack_buffers(num_experts, out_d, in_inter, expert_fmt)
   for e in range(num_experts):
-    d_f32 = _read_gguf_slice_f32(de, e, 1)[0]
-    wd_t, sd_t, s2d_t = quantize_nvfp4_cuda(Tensor(d_f32, device="CUDA").realize())
-    Tensor.realize(wd_t, sd_t, s2d_t)
-    wd[e], sd[e], s2d[e] = wd_t.numpy(), sd_t.numpy(), float(s2d_t.numpy()[0])
-    if e == 0:
-      cos_out.append(_cos_sim(d_f32, dequant_nvfp4(wd[0], sd[0], float(s2d[0]))))
+    _quant_store_expert_slice(_read_gguf_slice_f32(de, e, 1)[0], expert_fmt, wd, sd, s2d, e, cos_out if e == 0 else None)
 
   for proj, w_a, s_a, s2_a in (
     ("gate_proj", wg, sg, s2g),
     ("up_proj", wu, su, s2u),
     ("down_proj", wd, sd, s2d),
   ):
-    out_tensors[f"{stem_h}.{proj}.weight"] = np_array_to_st_dtype_and_bytes(w_a)
-    out_tensors[f"{stem_h}.{proj}.weight_scale"] = np_array_to_st_dtype_and_bytes(s_a)
-    out_tensors[f"{stem_h}.{proj}.weight_scale_2"] = np_array_to_st_dtype_and_bytes(s2_a)
+    _write_expert_stack_tensors(out_tensors, f"{stem_h}.{proj}", w_a, s_a, s2_a)
 
 
 def _pack_gguf_ple_table(
@@ -728,7 +741,9 @@ def _pack_gguf_moe_block(
   moe_inter: int,
   out_tensors: dict[str, tuple[str, list[int], bytes]],
   cos_dense: list[float],
-  cos_nvfp4: list[float],
+  cos_experts: list[float],
+  *,
+  expert_fmt: str = "nvfp4",
 ) -> None:
   rt_f32 = _read_gguf_full_f32(entries[f"{stem_g}.ffn_gate_inp.weight"])
   out_tensors[f"{stem_h}.mlp.gate.weight"] = np_array_to_st_dtype_and_bytes(rt_f32, "BF16")
@@ -737,7 +752,7 @@ def _pack_gguf_moe_block(
   _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_gate_shexp.weight"]), f"{stem_h}.mlp.shared_expert.gate_proj", out_tensors, cos_dense)
   _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_up_shexp.weight"]), f"{stem_h}.mlp.shared_expert.up_proj", out_tensors, cos_dense)
   _pack_dense_mxfp8_arr(_read_gguf_full_f32(entries[f"{stem_g}.ffn_down_shexp.weight"]), f"{stem_h}.mlp.shared_expert.down_proj", out_tensors, cos_dense)
-  _pack_gguf_nvfp4_experts_pair(entries, stem_g, f"{stem_h}.mlp.experts", num_experts, moe_inter, out_tensors, cos_nvfp4)
+  _pack_gguf_experts_pair(entries, stem_g, f"{stem_h}.mlp.experts", num_experts, moe_inter, out_tensors, cos_experts, expert_fmt=expert_fmt)
 
 
 def pack_from_gguf(
@@ -745,11 +760,15 @@ def pack_from_gguf(
   out_dir: Path,
   *,
   ple_fmt: str = "mxfp8",
+  expert_fmt: str = "nvfp4",
   tokenizer_dir: Path | None = None,
   require_tokenizer: bool = True,
 ) -> dict[str, object]:
   """Stream-convert a local GGUF v2/v3 file into packed Blackwell sm_121a shards + PLE binary atomically."""
   from tinygrad.llm.gguf import gguf_parse
+
+  if expert_fmt not in ("nvfp4", "mxfp8"):
+    raise ValueError(f"Unsupported expert_fmt={expert_fmt!r}; expected 'nvfp4' or 'mxfp8'")
 
   gguf_path = Path(gguf_path)
   out_dir = Path(out_dir)
@@ -792,7 +811,8 @@ def pack_from_gguf(
   moe_inter = int(tc["moe_intermediate_size"])
   ple_layer_set = set(int(x) for x in tc["ple_layer_ids"])
 
-  cos: dict[str, list[float]] = {"nvfp4_experts": [], "mxfp8_dense": [], "ple": []}
+  exp_cos_key = "mxfp8_experts" if expert_fmt == "mxfp8" else "nvfp4_experts"
+  cos: dict[str, list[float]] = {exp_cos_key: [], "mxfp8_dense": [], "ple": []}
   packed_shards: list[tuple[str, list[str], int]] = []
 
   out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -918,13 +938,16 @@ def pack_from_gguf(
         ck = _gguf_pick(entries, f"{g}.ple_conv1d.weight", f"{g}.ple.conv1d.weight")
         layer_tensors[f"{p}.ple.conv1d.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[ck]), "BF16")
 
-      _pack_gguf_moe_block(entries, g, p, hidden_size, num_experts, moe_inter, layer_tensors, cos["mxfp8_dense"], cos["nvfp4_experts"])
+      _pack_gguf_moe_block(
+        entries, g, p, hidden_size, num_experts, moe_inter, layer_tensors,
+        cos["mxfp8_dense"], cos[exp_cos_key], expert_fmt=expert_fmt,
+      )
 
       sh_name = f"packed-{i + 1:05d}.safetensors"
       sh_bytes = write_safetensors(
         stage_dir / sh_name,
         layer_tensors,
-        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
       )
       packed_shards.append((sh_name, sorted(layer_tensors.keys()), sh_bytes))
       del layer_tensors
@@ -938,7 +961,10 @@ def pack_from_gguf(
       mtp_tensors: dict[str, tuple[str, list[int], bytes]] = {}
       _pack_gguf_hc_pair(entries, mtp_g, mp, hc_count, hc_lowrank, mtp_tensors)
       _pack_gguf_qsa_block(entries, mtp_g, mp, mtp_tensors, cos["mxfp8_dense"])
-      _pack_gguf_moe_block(entries, mtp_g, mp, hidden_size, num_experts, moe_inter, mtp_tensors, cos["mxfp8_dense"], cos["nvfp4_experts"])
+      _pack_gguf_moe_block(
+        entries, mtp_g, mp, hidden_size, num_experts, moe_inter, mtp_tensors,
+        cos["mxfp8_dense"], cos[exp_cos_key], expert_fmt=expert_fmt,
+      )
 
       mtp_tensors["mtp.pre_fc_norm_embedding.weight"] = np_array_to_st_dtype_and_bytes(
         _read_gguf_full_f32(entries[f"{mtp_g}.nextn.enorm.weight"]) - 1.0,
@@ -970,7 +996,7 @@ def pack_from_gguf(
       mtp_sh_bytes = write_safetensors(
         stage_dir / mtp_sh_name,
         mtp_tensors,
-        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
       )
       packed_shards.append((mtp_sh_name, sorted(mtp_tensors.keys()), mtp_sh_bytes))
       del mtp_tensors
@@ -995,7 +1021,7 @@ def pack_from_gguf(
     top_bytes = write_safetensors(
       stage_dir / top_name,
       top_tensors,
-      metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt},
+      metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
     )
     packed_shards.append((top_name, sorted(top_tensors.keys()), top_bytes))
     del top_tensors, kv, entries
@@ -1019,6 +1045,7 @@ def pack_from_gguf(
         "format": "qwen4_35b_a3b_sm121a_v1",
         "source_model": str(gguf_path),
         "ple_fmt": ple_fmt,
+        "expert_fmt": expert_fmt,
         "total_size": total_gpu_bytes,
       },
       "weight_map": weight_map,
@@ -1032,6 +1059,7 @@ def pack_from_gguf(
       "source_model": str(gguf_path),
       "out_dir": str(out_dir),
       "ple_fmt": ple_fmt,
+      "expert_fmt": expert_fmt,
       "ple_bytes": ple_aligned_bytes,
       "ple_gib": round(ple_aligned_bytes / 1024**3, 3),
       "has_mtp": has_mtp,
@@ -1196,6 +1224,7 @@ def main() -> None:
     help="Allow --gguf conversion without tiktoken.model/tokenizer_config.json (weights-only output)",
   )
   ap.add_argument("--ple-fmt", choices=("mxfp8", "nvfp4", "bf16"), default="mxfp8")
+  ap.add_argument("--expert-fmt", choices=("nvfp4", "mxfp8"), default="nvfp4")
   ap.add_argument("--keep-raw", action="store_true", default=False, help="Keep raw BF16 shards instead of deleting after packing")
   ap.add_argument("--include-vision", action="store_true", default=False)
   ap.add_argument("--pack-vision", action="store_true", default=False, help="Stream-pack ONLY model.visual.* tensors via HTTP Range into <out-dir>/visual.safetensors")
@@ -1210,6 +1239,7 @@ def main() -> None:
       args.gguf,
       args.out_dir,
       ple_fmt=args.ple_fmt,
+      expert_fmt=args.expert_fmt,
       tokenizer_dir=args.tokenizer_dir,
       require_tokenizer=not args.allow_missing_tokenizer,
     )
@@ -1264,16 +1294,18 @@ def main() -> None:
     os.ftruncate(ple_fd, ple_aligned_bytes)
 
   # 2. Load resume progress
+  exp_cos_key = "mxfp8_experts" if args.expert_fmt == "mxfp8" else "nvfp4_experts"
   prog_path = out_dir / "pack_progress.json"
   if prog_path.is_file():
     prog = json.loads(prog_path.read_text(encoding="utf-8"))
+    prog.setdefault("cos", {}).setdefault(exp_cos_key, [])
   else:
-    prog = {"done": {}, "ple_meta": {}, "cos": {"nvfp4_experts": [], "mxfp8_dense": [], "ple": []}}
+    prog = {"done": {}, "ple_meta": {}, "cos": {exp_cos_key: [], "mxfp8_dense": [], "ple": []}}
 
   shard_sizes = _fetch_shard_sizes(ckpt)
   all_shards = sorted(set(src_idx_data["weight_map"].values()))
   pending_shards = [sh for sh in all_shards if sh not in prog["done"]]
-  print(f"[pack] {ckpt.model} -> {out_dir} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
+  print(f"[pack] {ckpt.model} -> {out_dir} | expert_fmt={args.expert_fmt} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
 
   t_all = time.perf_counter()
   try:
@@ -1324,10 +1356,10 @@ def main() -> None:
             )
             ple_count += 1
           elif tname.endswith(".mlp.experts.gate_up_proj"):
-            _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"]["nvfp4_experts"])
+            _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"][exp_cos_key], expert_fmt=args.expert_fmt)
             exp_count += 1
           elif tname.endswith(".mlp.experts.down_proj"):
-            _pack_routed_down(reader, tname, out_tensors, prog["cos"]["nvfp4_experts"])
+            _pack_routed_down(reader, tname, out_tensors, prog["cos"][exp_cos_key], expert_fmt=args.expert_fmt)
             exp_count += 1
           elif tname.endswith(MXFP8_SUFFIXES):
             _pack_dense_mxfp8(reader, tname, out_tensors, prog["cos"]["mxfp8_dense"])
@@ -1345,6 +1377,10 @@ def main() -> None:
               prog["ple_meta"]["sizes"] = np.frombuffer(raw_b, dtype="<i8").tolist()
 
         if modelopt_exps:
+          if args.expert_fmt != "nvfp4":
+            raise ValueError(
+              f"--expert-fmt {args.expert_fmt} is unsupported for pre-quantized ModelOpt NVFP4 checkpoints; use a BF16 or GGUF source"
+            )
           _pack_modelopt_nvfp4_experts(reader, modelopt_exps, num_experts, out_tensors)
           exp_count += len(modelopt_exps)
 
@@ -1358,7 +1394,7 @@ def main() -> None:
           packed_bytes = write_safetensors(
             out_dir / packed_shard_name,
             out_tensors,
-            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": args.ple_fmt},
+            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": args.ple_fmt, "expert_fmt": args.expert_fmt},
           )
           packed_keys = sorted(out_tensors.keys())
         del out_tensors, reader
@@ -1417,6 +1453,7 @@ def main() -> None:
       "format": "qwen4_35b_a3b_sm121a_v1",
       "source_model": ckpt.model,
       "ple_fmt": args.ple_fmt,
+      "expert_fmt": args.expert_fmt,
       "total_size": total_gpu_bytes,
     },
     "weight_map": weight_map,
@@ -1447,6 +1484,7 @@ def main() -> None:
     "source_model": ckpt.model,
     "out_dir": str(out_dir),
     "ple_fmt": args.ple_fmt,
+    "expert_fmt": args.expert_fmt,
     "ple_bytes": ple_aligned_bytes,
     "ple_gib": round(ple_aligned_bytes / 1024**3, 3),
     "gpu_shards": n_out,

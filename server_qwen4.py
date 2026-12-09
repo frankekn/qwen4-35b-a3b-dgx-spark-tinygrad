@@ -729,6 +729,7 @@ class Qwen4ServerEngine:
       "max_batch": self.max_batch,
       "prefill_chunk": self.model.prefill_chunk_size,
       "kv_format": self.model.kv_format,
+      "expert_fmt": getattr(self.model, "expert_fmt", "nvfp4"),
       "device_accept": self.model.use_device_accept,
       "vision": bool(self.model.vision is not None),
       "default_thinking_temperature": self.default_thinking_temperature,

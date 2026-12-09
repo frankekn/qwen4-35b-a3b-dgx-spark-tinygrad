@@ -11,8 +11,10 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zlib
 
 import numpy as np
@@ -27,7 +29,8 @@ from cuda_kernels_qwen4 import (
 )
 from encoding_qwen4 import IMAGE_PAD, IM_END, IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O, VISION_END, VISION_START
 from ple_nvme import count_resident_pages
-from safetensors_io import drop_file_cache
+from pack_qwen4 import pack_vision_only
+from safetensors_io import drop_file_cache, write_safetensors
 from server_qwen4 import Qwen4ServerEngine, create_http_server
 from test_batch_multiway_qwen4 import _build_synthetic_4l
 from tokenizer_qwen4 import Qwen4Tokenizer
@@ -280,6 +283,51 @@ def _vit_fp64_reference(
   m = _ln(x, raw_np["mnw"], raw_np["mnb"]).reshape(-1, 4608)
   m = _gelu_e(m @ raw_np["mfc1w"].T + raw_np["mfc1b"])
   return m @ raw_np["mfc2w"].T + raw_np["mfc2b"]
+
+
+class TestVisionPack(unittest.TestCase):
+  def test_append_checkpoint_vision_config_to_gguf(self):
+    scratch_root = Path(__file__).resolve().parent / ".test_scratch"
+    scratch_root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_root) as directory, patch.dict(os.environ, QWEN4_CHECKPOINT_DIR=directory):
+      source = Path(directory)
+      packed = source / "packed"
+      packed.mkdir()
+      config = packed / "config.json"
+      gguf = {"text_config": {"hidden_size": 16}, "model_type": "qwen4_moe"}
+      config.write_text(json.dumps(gguf))
+      vision = {"depth": 2, "out_hidden_size": 16}
+      hf_config = source / "config.json"
+      hf_config.write_text(json.dumps({"vision_config": {"out_hidden_size": 32}}))
+      with self.assertRaisesRegex(ValueError, "out_hidden_size"):
+        pack_vision_only(packed)
+      self.assertEqual(json.loads(config.read_text()), gguf)
+      hf_config.write_text(json.dumps({"text_config": {"hf_only": True}, "vision_config": vision}))
+      for name in ("preprocessor_config.json", "processor_config.json"):
+        (source / name).write_text("{}")
+      weight = "model.visual.pos_embed.weight"
+      shard = "vision.safetensors"
+      index = source / "model.safetensors.index.json"
+      index.write_text(json.dumps({"weight_map": {}}))
+      with self.assertRaisesRegex(RuntimeError, "No model.visual"):
+        pack_vision_only(packed)
+      self.assertEqual(json.loads(config.read_text()), gguf)
+      index.write_text(json.dumps({"weight_map": {weight: shard}}))
+      write_safetensors(source / shard, {weight: ("U8", [1], b"x")})
+      unrelated = packed / "config.json.tmp"
+      unrelated.write_bytes(b"keep")
+      config.chmod(0o640)
+      before = set(packed.iterdir())
+      with patch("pack_qwen4.json.dump", side_effect=OSError("write failed")), self.assertRaisesRegex(OSError, "write failed"):
+        pack_vision_only(packed)
+      self.assertEqual(set(packed.iterdir()), before | {packed / "visual.safetensors"})
+      self.assertEqual(json.loads(config.read_text()), gguf)
+      self.assertEqual(pack_vision_only(packed)["visual_tensors"], 1)
+      self.assertEqual(unrelated.read_bytes(), b"keep")
+      self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+      self.assertEqual(json.loads(config.read_text()), {**gguf, "vision_config": vision})
+      hf_config.unlink()
+      self.assertEqual(pack_vision_only(packed)["visual_tensors"], 1)
 
 
 class TestVisionDecodersAndPreproc(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import gc
 import json
@@ -10,6 +11,8 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
+import sys
 import unittest
 from typing import Iterator
 from unittest import mock
@@ -22,6 +25,7 @@ from cuda_runtime import _supports_hw_fp4, _supports_sm12x_block_scaled_mma
 from model_qwen4 import load_qwen4_packed
 from pack_qwen4 import _gguf_build_config, pack_from_gguf
 from quant_sm121 import E4M3FN_LUT
+from tokenizer_qwen4 import EXPECTED_VOCAB_SIZE, NUM_RESERVED_SPECIAL_TOKENS, load_qwen4_tokenizer
 
 SCRATCH = Path(__file__).resolve().parent / ".test_scratch"
 
@@ -35,6 +39,14 @@ GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
+
+
+def _write_tokenizer(root: Path) -> None:
+  with (root / "tiktoken.model").open("wb") as f:
+    for rank in range(EXPECTED_VOCAB_SIZE - NUM_RESERVED_SPECIAL_TOKENS):
+      token = base64.b64encode(rank.to_bytes(1 if rank < 256 else 3, "big"))
+      f.write(token + b" " + str(rank).encode() + b"\n")
+  (root / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
 
 
 def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -553,8 +565,7 @@ class TestGGUFOracleQwen4(unittest.TestCase):
 
     tok_dir = self.work_dir / "tok_src"
     tok_dir.mkdir(parents=True, exist_ok=True)
-    (tok_dir / "tiktoken.model").write_bytes(b"")
-    (tok_dir / "tokenizer_config.json").write_text('{"model_max_length": 64}\n', encoding="utf-8")
+    _write_tokenizer(tok_dir)
 
     fused_gguf = self.work_dir / "synth_fused_nvfp4.gguf"
     _write_gguf_v3(fused_gguf, _common_kvs(cfg_info, use_recurrent_layers=True), fused_entries)
@@ -595,12 +606,27 @@ class TestGGUFOracleQwen4(unittest.TestCase):
     out_dir.mkdir(parents=True, exist_ok=True)
     sentinel_cfg = b'{"sentinel": true}\n'
     sentinel_ple = b"SENTINEL_PLE_BYTES"
-    sentinel_idx = b'{"weight_map": {"sentinel": "s.safetensors"}}\n'
+    sentinel_idx = b'{"metadata":{"format":"qwen4_35b_a3b_sm121a_v1","ple_fmt":"mxfp8"},"weight_map":{}}\n'
     (out_dir / "config.json").write_bytes(sentinel_cfg)
     (out_dir / "ple_packed_mxfp8.bin").write_bytes(sentinel_ple)
     (out_dir / "model.safetensors.index.json").write_bytes(sentinel_idx)
-    (out_dir / "tiktoken.model").write_bytes(b"TIKTOKEN_SENTINEL")
-    (out_dir / "tokenizer_config.json").write_text('{"model_max_length": 64}\n', encoding="utf-8")
+    _write_tokenizer(out_dir)
+    old_tokenizer = (out_dir / "tiktoken.model").read_bytes()
+    unowned = self.work_dir / "other_output"
+    unowned.mkdir()
+    sidecar = unowned / "generation_config.json"
+    sidecar.write_bytes(b"original")
+    with self.assertRaisesRegex(ValueError, "without a packed index"):
+      pack_from_gguf(gguf_path, unowned, require_tokenizer=False)
+    self.assertEqual(sidecar.read_bytes(), b"original")
+    with self.assertRaisesRegex(ValueError, "Source GGUF"):
+      pack_from_gguf(out_dir / "source.gguf", out_dir)
+    vision = out_dir / "visual.safetensors"
+    vision.write_bytes(b"existing vision")
+    with self.assertRaisesRegex(ValueError, "visual.safetensors"):
+      pack_from_gguf(gguf_path, out_dir)
+    self.assertEqual(vision.read_bytes(), b"existing vision")
+    vision.unlink()
 
     with mock.patch("pack_qwen4._pack_gguf_ple_table", side_effect=RuntimeError("injected ple write failure")):
       with self.assertRaisesRegex(RuntimeError, "injected ple write failure"):
@@ -615,10 +641,25 @@ class TestGGUFOracleQwen4(unittest.TestCase):
     # Successful overwrite preserves existing tokenizer files without needing --tokenizer-dir again
     report = pack_from_gguf(gguf_path, out_dir, ple_fmt="mxfp8")
     self.assertEqual(Path(str(report["out_dir"])), out_dir)
-    self.assertEqual((out_dir / "tiktoken.model").read_bytes(), b"TIKTOKEN_SENTINEL")
+    self.assertEqual((out_dir / "tiktoken.model").read_bytes(), old_tokenizer)
     self.assertTrue((out_dir / "pack_report.json").is_file())
     leftovers_after = [p.name for p in self.work_dir.iterdir() if ".staging." in p.name or ".old." in p.name]
     self.assertEqual(leftovers_after, [])
+
+    # Kill a two-rename publisher in its gap, or an atomic publisher just after the exchange.
+    stage = self.work_dir / "stage"
+    stage.mkdir()
+    (stage / "config.json").write_bytes(b"new model")
+    child = subprocess.run([sys.executable, "-c", (
+      "import os, sys\nfrom pathlib import Path\nfrom pack_qwen4 import _gguf_output_snapshot, _publish_gguf\n"
+      "stage, dest = map(Path, sys.argv[1:])\nrename = Path.rename\n"
+      "def interrupt_rename(path, target):\n"
+      "  result = rename(path, target)\n  if path == dest: os._exit(72)\n  return result\n"
+      "Path.rename = interrupt_rename\n_publish_gguf(stage, dest, _gguf_output_snapshot(dest))\nos._exit(72)"
+    ), str(stage), str(out_dir)], check=False)
+    self.assertEqual(child.returncode, 72)
+    self.assertEqual((out_dir / "config.json").read_bytes(), b"new model")
+    self.assertTrue((stage / "model.safetensors.index.json").is_file())
 
   def test_04_formal_recurrent_key_nextn_mtp_pack_and_load(self) -> None:
     rng = np.random.default_rng(2031)
@@ -691,20 +732,37 @@ class TestGGUFOracleQwen4(unittest.TestCase):
 
     # Load with server default enable_mtp=True and verify both slot MTP & generate_mtp under NVMe and resident PLE
     gen_by_res: dict[bool, list[int]] = {}
+    host_steps = []
     for res_gpu in (False, True):
       m = load_qwen4_packed(
         packed_mtp, max_context=64, use_cuda_graph=True, prefill_chunk_size=32,
-        enable_mtp=True, mtp_k=2, batch_size=1, ple_resident=res_gpu, verbose=False,
+        enable_mtp=True, mtp_k=2, batch_size=4, ple_resident=res_gpu, verbose=False,
       )
       try:
-        m.reset(batch_size=1)
-        lg = m.prefill_slot(0, [5, 19], reset_slot=True, sync_mtp=True).numpy().reshape(-1)
-        self.assertTrue(np.all(np.isfinite(lg)))
-        m.seed_mtp_slot(0, int(np.argmax(lg)))
-        em, _acc, _info = m.mtp_decode_step()
-        self.assertGreaterEqual(len(em), 1)
-        res_gen = m.generate_mtp([5, 19], max_new_tokens=5, stop_ids={999999})
-        gen_by_res[res_gpu] = list(res_gen["tokens"])
+        self.assertEqual(m.ple_resident_gpu, res_gpu)
+        m.reset(batch_size=4)
+        for sid in range(4):
+          lg = m.prefill_slot(sid, [5 + sid, 19 - sid], reset_slot=True, sync_mtp=True).numpy().reshape(-1)
+          self.assertTrue(np.all(np.isfinite(lg)))
+          m.seed_mtp_slot(sid, int(np.argmax(lg)))
+        with contextlib.ExitStack() as guards:
+          if res_gpu:
+            for method in ("lookup_rows_raw", "lookup_rows_into", "lookup_rows_raw_bg"):
+              guards.enter_context(mock.patch.object(m.ple_storage, method, side_effect=AssertionError(method)))
+          for step, slots in enumerate(([0, 1, 2, 3], [2, 0, 3], [1, 2, 3, 0], [3, 1, 2])):
+            emitted, accepted, _ = m.mtp_decode_batch_step(slots)
+            runner = m._batch_mtp_runners[4][0]
+            logits = runner.read_vlogits()[:len(slots)]
+            self.assertTrue(np.all(np.isfinite(logits)))
+            self.assertEqual(runner.is_captured, step >= 2)
+            if res_gpu:
+              tokens, counts, expected = host_steps[step]
+              self.assertEqual((emitted, accepted), (tokens, counts))
+              np.testing.assert_array_equal(logits, expected)
+            else:
+              host_steps.append((emitted, accepted, logits))
+          res_gen = m.generate_mtp([5, 19], max_new_tokens=5, stop_ids={999999})
+          gen_by_res[res_gpu] = list(res_gen["tokens"])
       finally:
         m.close()
         del m
@@ -737,8 +795,16 @@ class TestGGUFOracleQwen4(unittest.TestCase):
     valid_tok.mkdir(parents=True, exist_ok=True)
     (valid_tok / "tiktoken.model").write_bytes(b"BPE_DATA")
     (valid_tok / "tokenizer_config.json").write_text('{"model_max_length": 64}\n', encoding="utf-8")
+    with mock.patch("pack_qwen4.Device") as device:
+      with self.assertRaises(ValueError):
+        pack_from_gguf(gguf_path, out_missing, tokenizer_dir=valid_tok)
+      device.__getitem__.assert_not_called()
+    self.assertFalse(out_missing.exists())
+    _write_tokenizer(valid_tok)
     pack_from_gguf(gguf_path, out_missing, ple_fmt="mxfp8", tokenizer_dir=valid_tok)
-    self.assertEqual((out_missing / "tiktoken.model").read_bytes(), b"BPE_DATA")
+    tok = load_qwen4_tokenizer(out_missing)
+    self.assertEqual(tok.vocab_size, EXPECTED_VOCAB_SIZE)
+    self.assertEqual(tok.decode(tok.encode("Qwen 測試")), "Qwen 測試")
     self.assertTrue((out_missing / "tokenizer_config.json").is_file())
 
 

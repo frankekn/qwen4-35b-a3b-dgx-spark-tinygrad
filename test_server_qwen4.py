@@ -34,6 +34,7 @@ from prefix_radix import RadixPrefixCache
 from server_qwen4 import (
   Qwen4ServerEngine,
   Qwen4TokenStreamParser,
+  _validate_thinking_budget,
   create_http_server,
   normalize_reasoning_effort,
   serve_http_until_exit,
@@ -2117,6 +2118,422 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertIn((3, 8), seen_batch)
     finally:
       eng.close()
+
+  def test_12_thinking_token_budget_all_paths(self):
+    tok = _build_synthetic_tokenizer(1024)
+    think_close_id = tok.tokenize_segment(THINK_C, allow_special=True)[0]
+    eot_id = tok.eot_id
+
+    # 1. Unit validation of _validate_thinking_budget
+    self.assertIsNone(_validate_thinking_budget(None))
+    self.assertIsNone(_validate_thinking_budget(-1))
+    self.assertEqual(_validate_thinking_budget(0), 0)
+    self.assertEqual(_validate_thinking_budget(4096), 4096)
+    for bad in (-2, True, False, 1.5, "fast"):
+      with self.assertRaises(ValueError):
+        _validate_thinking_budget(bad)
+
+    class _FakeDf2:
+      block_size = 8
+      max_batch = 4
+      _draft_states: dict = {}
+      _draft_states_short: dict = {}
+      _ingest_batch_states: dict = {}
+      _draft_tree_states: dict = {}
+      _ingest_blk_graph = type("G", (), {"is_captured": False})()
+
+      def __init__(self):
+        self.ring_end = [0, 0, 0, 0]
+
+      def reset_slot(self, _slot: int) -> None:
+        pass
+
+    class _FakeBudgetModel:
+      def __init__(self, *, with_df2: bool = False, with_mtp: bool = False):
+        self.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+        self.batch_size = 4
+        self.prefill_chunk_size = 32
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = Device.DEFAULT
+        self.vision = None
+        self.mtp = object() if with_mtp else None
+        self.mtp_k = 2 if with_mtp else 0
+        self.t_v = 8 if with_df2 else (3 if with_mtp else 1)
+        self.dflash2 = _FakeDf2() if with_df2 else None
+        self.ple_storage = None
+        self.ple_meta = None
+        self._compact_decode_runners: dict = {}
+        self._batch_mtp_runners: dict = {}
+        self._gdn_commit_graphs: dict = {}
+        self._dflash2_verify_runners: dict = {}
+        self._prefill_runner = None
+        self._decode_runner = None
+        self.seq_positions = [0, 0, 0, 0]
+        self.token_histories = [[], [], [], []]
+        self._mtp_active_slots = [False, False, False, False]
+        self._dflash2_active_slots = [False, False, False, False]
+        self._mtp_slots = [0, 0, 0, 0]
+        self._mtp_prev_emitted_slots = [[], [], [], []]
+        self._slot_rope_dirty = [False, False, False, False]
+        self._slot_last_hyper_x = [None, None, None, None]
+
+        self.prefill_tok = 42
+        self.decode_script: list[int] = []
+        self.seen_decode_toks: list[int] = []
+        self.df2_b1_calls: list[tuple[int, int, dict]] = []
+        self.df2_b1_emits: list[tuple[list[int], int]] = []
+        self.df2_batch_calls: list[tuple[list[int], list[int], int, dict]] = []
+        self.df2_batch_emits: list[tuple[dict[int, list[int]], dict[int, int]]] = []
+        self.mtp_calls: list[tuple[list[int], list[list[int]], dict]] = []
+        self.mtp_emits: list[tuple[dict[int, list[int]], dict[int, int]]] = []
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        if self.dflash2 is not None:
+          self.dflash2.ring_end[slot] = len(prompt_ids)
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[self.prefill_tok] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], _offset: int, **_kw):
+        return len(prompt_ids), self.prefill_slot(slot, prompt_ids)
+
+      def decode_slots_batch_step(self, slot_ids: list[int], token_ids: list[int], **_kw):
+        assert len(slot_ids) == 1
+        self.seen_decode_toks.append(int(token_ids[0]))
+        self.seq_positions[slot_ids[0]] += 1
+        nt = self.decode_script.pop(0) if self.decode_script else eot_id
+        tv = np.full((1, 64), -20.0, dtype=np.float32)
+        ti = np.zeros((1, 64), dtype=np.int32)
+        tv[0, 0] = 30.0
+        ti[0, 0] = nt
+        return [nt], (tv, ti), None
+
+      def dflash2_decode_step(self, slot: int, pending_tok: int, *, cur_tv: int = 8, params=None, **_kw):
+        self.df2_b1_calls.append((int(pending_tok), int(cur_tv), dict(params or {})))
+        em, n_acc = self.df2_b1_emits.pop(0)
+        self.seq_positions[slot] += len(em)
+        self.dflash2.ring_end[slot] = self.seq_positions[slot]
+        self._dflash2_active_slots[slot] = True
+        self._mtp_prev_emitted_slots[slot] = list(em)
+        return em, n_acc, {"step_s": 0.001}
+
+      def dflash2_decode_batch_step(self, slots: list[int], pending: list[int], *, cur_tv: int = 4, params_by_slot=None, **_kw):
+        self.df2_batch_calls.append((list(slots), [int(x) for x in pending], int(cur_tv), dict(params_by_slot or {})))
+        em_map, acc_map = self.df2_batch_emits.pop(0)
+        for s in slots:
+          em = em_map[s]
+          self.seq_positions[s] += len(em)
+          self.dflash2.ring_end[s] = self.seq_positions[s]
+          self._dflash2_active_slots[s] = True
+          self._mtp_prev_emitted_slots[s] = list(em)
+        return em_map, acc_map, {"step_s": 0.001}
+
+      def seed_mtp_slot(self, slot: int, first_tok: int) -> None:
+        self._mtp_active_slots[slot] = True
+        self._mtp_prev_emitted_slots[slot] = [int(first_tok)]
+
+      def mtp_decode_batch_step(self, slots: list[int], params_by_slot=None):
+        prevs = [list(self._mtp_prev_emitted_slots[s]) for s in slots]
+        self.mtp_calls.append((list(slots), prevs, dict(params_by_slot or {})))
+        em_map, acc_map = self.mtp_emits.pop(0)
+        for s in slots:
+          em = em_map[s]
+          self.seq_positions[s] += len(em)
+          self._mtp_prev_emitted_slots[s] = list(em)
+        return em_map, acc_map, {"step_s": 0.001}
+
+    # 2. HTTP validation, overrides, prefill budget=0, plain decode forced & natural close
+    m_plain = _FakeBudgetModel()
+    eng = Qwen4ServerEngine(
+      m_plain,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-budget-test",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      default_reasoning_effort="high",
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      default_max_thinking_tokens=3,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    srv = None
+    srv_thread = None
+    try:
+      eng.start()
+      srv = create_http_server("127.0.0.1", 0, eng)
+      port = int(srv.server_address[1])
+      srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      srv_thread.start()
+
+      st_h, health0 = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h, 200)
+      self.assertEqual(health0["default_max_thinking_tokens"], 3)
+      self.assertEqual(health0["metrics"]["thinking_budget_forced"], 0)
+
+      # Invalid values and conflicting aliases -> 400
+      for bad_payload in (
+        {"thinking_token_budget": -2},
+        {"thinking_token_budget": True},
+        {"thinking_token_budget": 1.5},
+        {"thinking_token_budget": "fast"},
+        {"thinking_token_budget": 2, "max_thinking_tokens": 4},
+        {"thinking_token_budget": None, "max_thinking_tokens": 4},
+        {"chat_template_kwargs": {"thinking_token_budget": 2, "max_thinking_tokens": 3}},
+      ):
+        st_b, _ = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-budget-test",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          **bad_payload,
+        })
+        self.assertEqual(st_b, 400, f"Expected 400 for {bad_payload}")
+
+      # Forced plain decode with default budget=3: prefill=42, decode=[43, 44, 45, 46, EOT]
+      m_plain.prefill_tok = 42
+      m_plain.decode_script = [43, 44, 45, 46, eot_id]
+      m_plain.seen_decode_toks.clear()
+      st_f, r_f = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-budget-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_f, 200)
+      self.assertEqual(r_f["choices"][0]["message"]["reasoning_content"], tok.decode([42, 43, 44]))
+      self.assertEqual(r_f["choices"][0]["message"]["content"], tok.decode([46]))
+      self.assertEqual(r_f["usage"]["completion_tokens"], 5)
+      self.assertEqual(r_f["timings"]["max_thinking_tokens"], 3)
+      self.assertTrue(r_f["timings"]["thinking_budget_forced"])
+      # Step after forced </think> must receive think_close_id
+      self.assertIn(think_close_id, m_plain.seen_decode_toks)
+      idx_tc = m_plain.seen_decode_toks.index(think_close_id)
+      self.assertEqual(m_plain.seen_decode_toks[:idx_tc + 1], [42, 43, 44, think_close_id])
+
+      _, h1 = _http_json(port, "GET", "/health")
+      self.assertEqual(h1["metrics"]["thinking_budget_forced"], 1)
+      self.assertEqual(h1["metrics"]["total_reasoning_tokens"], 3)
+
+      # Natural </think> before budget=5 via chat_template_kwargs + max_thinking_tokens alias -> not forced
+      m_plain.prefill_tok = 42
+      m_plain.decode_script = [43, think_close_id, 44, eot_id]
+      st_n, r_n = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-budget-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"max_thinking_tokens": 5},
+      })
+      self.assertEqual(st_n, 200)
+      self.assertEqual(r_n["choices"][0]["message"]["reasoning_content"], tok.decode([42, 43]))
+      self.assertEqual(r_n["choices"][0]["message"]["content"], tok.decode([44]))
+      self.assertEqual(r_n["timings"]["max_thinking_tokens"], 5)
+      self.assertFalse(r_n["timings"]["thinking_budget_forced"])
+
+      # Budget -1 and null both disable server default=3
+      for disable_val in (-1, None):
+        m_plain.prefill_tok = 42
+        m_plain.decode_script = [43, 44, 45, think_close_id, 46, eot_id]
+        st_u, r_u = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-budget-test",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 10,
+          "temperature": 0.0,
+          "thinking_token_budget": disable_val,
+        })
+        self.assertEqual(st_u, 200)
+        self.assertEqual(r_u["choices"][0]["message"]["reasoning_content"], tok.decode([42, 43, 44, 45]))
+        self.assertEqual(r_u["choices"][0]["message"]["content"], tok.decode([46]))
+        self.assertNotIn("max_thinking_tokens", r_u["timings"])
+        self.assertNotIn("thinking_budget_forced", r_u["timings"])
+
+      # Budget=0 forces </think> on prefill's first token (SSE stream) -> 0 reasoning tokens
+      _, h_pre_z = _http_json(port, "GET", "/health")
+      m_plain.prefill_tok = 42
+      m_plain.decode_script = [43, 44, eot_id]
+      m_plain.seen_decode_toks.clear()
+      st_z, evs_z = _http_sse(port, "/v1/chat/completions", {
+        "model": "qwen4-budget-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "temperature": 0.0,
+        "thinking_token_budget": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+      })
+      self.assertEqual(st_z, 200)
+      rc_z = "".join(
+        e["choices"][0]["delta"].get("reasoning_content", "")
+        for e in evs_z if isinstance(e, dict) and e.get("choices")
+      )
+      c_z = "".join(
+        e["choices"][0]["delta"].get("content", "")
+        for e in evs_z if isinstance(e, dict) and e.get("choices")
+      )
+      usage_evs = [e for e in evs_z if isinstance(e, dict) and e.get("usage")]
+      self.assertEqual(rc_z, "")
+      self.assertEqual(c_z, tok.decode([43, 44]))
+      self.assertEqual(m_plain.seen_decode_toks[0], think_close_id)
+      self.assertEqual(usage_evs[-1]["usage"]["completion_tokens"], 3)
+      self.assertTrue(usage_evs[-1]["timings"]["thinking_budget_forced"])
+      _, h_post_z = _http_json(port, "GET", "/health")
+      self.assertEqual(h_post_z["metrics"]["total_reasoning_tokens"], h_pre_z["metrics"]["total_reasoning_tokens"])
+      self.assertEqual(h_post_z["metrics"]["thinking_budget_forced"], 2)
+
+      # /v1/completions ignores server default unless explicitly specified
+      m_plain.prefill_tok = 42
+      m_plain.decode_script = [43, 44, 45, eot_id]
+      st_c, r_c = _http_json(port, "POST", "/v1/completions", {
+        "model": "qwen4-budget-test",
+        "prompt": "hi",
+        "max_tokens": 10,
+        "temperature": 0.0,
+      })
+      self.assertEqual(st_c, 200)
+      self.assertNotIn("max_thinking_tokens", r_c["timings"])
+      self.assertEqual(r_c["choices"][0]["text"], tok.decode([42, 43, 44, 45]))
+    finally:
+      if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+      if srv_thread is not None:
+        srv_thread.join(timeout=5.0)
+      eng.close()
+
+    # 3. DFlash2 B=1 & Batched B=2: cur_tv local cap + </think> tail injection + state continuity
+    m_df2 = _FakeBudgetModel(with_df2=True)
+    eng_df2 = Qwen4ServerEngine(
+      m_df2,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-df2-budget",
+      max_batch=4,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_adaptive_tv=True,
+      dflash2_tree=True,
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    try:
+      # B=1 near-budget: prefill gives 42 (reasoning_tokens=1), budget=4 -> rem=3 <= 4
+      m_df2.prefill_tok = 42
+      r0 = eng_df2.submit(
+        [10, 11], max_tokens=20, temperature=0.6, top_p=0.95, top_k=20, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+        cancel_ev=threading.Event(), req_id="df2-b1-cap", expect_think=True, max_thinking_tokens=4,
+      )
+      eng_df2._admit_and_prefill_tick()
+      self.assertEqual(r0.dflash2_tv, 8)
+      m_df2.df2_b1_emits = [
+        ([50, 51, 52, 53], 3),
+        ([60, eot_id], 1),
+      ]
+      eng_df2._step_active()
+      # cur_tv locally capped to 4, emitted[-1] replaced with </think>, r0.dflash2_tv preserved at 8
+      self.assertEqual(m_df2.df2_b1_calls[0][1], 4)
+      self.assertAlmostEqual(float(m_df2.df2_b1_calls[0][2]["temperature"]), 0.9)
+      self.assertEqual(r0.dflash2_tv, 8)
+      self.assertFalse(r0.in_thinking)
+      self.assertTrue(r0.thinking_budget_forced)
+      self.assertTrue(r0.dflash2_eligible)
+      self.assertEqual(r0.last_tok, think_close_id)
+      self.assertEqual(m_df2._mtp_prev_emitted_slots[r0.slot][-1], think_close_id)
+      self.assertEqual(r0.reasoning_tokens, 4)
+
+      # Next B=1 step uses pending_tok == </think>, answer temperature 0.6, and cur_tv restored to 8
+      eng_df2._step_active()
+      self.assertEqual(m_df2.df2_b1_calls[1][0], think_close_id)
+      self.assertEqual(m_df2.df2_b1_calls[1][1], 8)
+      self.assertAlmostEqual(float(m_df2.df2_b1_calls[1][2]["temperature"]), 0.6)
+
+      # B=2 batched: r1 has budget=4, r2 has no budget
+      r1 = eng_df2.submit(
+        [10, 11], max_tokens=20, temperature=0.6, top_p=0.95, top_k=20, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+        cancel_ev=threading.Event(), req_id="df2-b2-cap", expect_think=True, max_thinking_tokens=4,
+      )
+      r2 = eng_df2.submit(
+        [12, 13], max_tokens=20, temperature=0.6, top_p=0.95, top_k=20, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=2,
+        cancel_ev=threading.Event(), req_id="df2-b2-free", expect_think=True, max_thinking_tokens=None,
+      )
+      eng_df2._admit_and_prefill_tick()
+      eng_df2._admit_and_prefill_tick()
+      s1, s2 = r1.slot, r2.slot
+      eng_df2._df2_batch_tv[2] = 8
+      m_df2.df2_batch_emits = [
+        ({s1: [50, 51, 52, 53], s2: [54, 55]}, {s1: 3, s2: 1}),
+        ({s1: [60, eot_id], s2: [56, eot_id]}, {s1: 1, s2: 1}),
+      ]
+      eng_df2._step_active()
+      self.assertEqual(m_df2.df2_batch_calls[0][2], 4)
+      self.assertEqual(eng_df2._df2_batch_tv[2], 8)
+      self.assertFalse(r1.in_thinking)
+      self.assertTrue(r1.thinking_budget_forced)
+      self.assertEqual(r1.last_tok, think_close_id)
+      self.assertTrue(r2.in_thinking)
+      self.assertFalse(r2.thinking_budget_forced)
+      eng_df2._step_active()
+      idx_s1 = m_df2.df2_batch_calls[1][0].index(s1)
+      self.assertEqual(m_df2.df2_batch_calls[1][1][idx_s1], think_close_id)
+      self.assertAlmostEqual(float(m_df2.df2_batch_calls[1][3][s1]["temperature"]), 0.6)
+      self.assertAlmostEqual(float(m_df2.df2_batch_calls[1][3][s2]["temperature"]), 0.9)
+    finally:
+      eng_df2.close()
+
+    # 4. MTP: tail replacement updates _mtp_prev_emitted_slots[-1] for next draft
+    m_mtp = _FakeBudgetModel(with_mtp=True)
+    eng_mtp = Qwen4ServerEngine(
+      m_mtp,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-mtp-budget",
+      max_batch=2,
+      use_mtp=True,
+      use_dflash2=False,
+      default_temperature=0.6,
+      default_thinking_temperature=0.9,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    try:
+      m_mtp.prefill_tok = 42
+      rm = eng_mtp.submit(
+        [10, 11], max_tokens=20, temperature=0.6, top_p=0.95, top_k=20, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+        cancel_ev=threading.Event(), req_id="mtp-cap", expect_think=True, max_thinking_tokens=2,
+      )
+      eng_mtp._admit_and_prefill_tick()
+      sm = rm.slot
+      m_mtp.mtp_emits = [
+        ({sm: [50, 51]}, {sm: 1}),
+        ({sm: [60, eot_id]}, {sm: 1}),
+      ]
+      eng_mtp._step_active()
+      self.assertAlmostEqual(float(m_mtp.mtp_calls[0][2][sm]["temperature"]), 0.9)
+      self.assertFalse(rm.in_thinking)
+      self.assertTrue(rm.thinking_budget_forced)
+      self.assertEqual(rm.reasoning_tokens, 2)
+      self.assertEqual(rm.last_tok, think_close_id)
+      self.assertEqual(m_mtp._mtp_prev_emitted_slots[sm][-1], think_close_id)
+      eng_mtp._step_active()
+      self.assertEqual(m_mtp.mtp_calls[1][1][0][-1], think_close_id)
+      self.assertAlmostEqual(float(m_mtp.mtp_calls[1][2][sm]["temperature"]), 0.6)
+    finally:
+      eng_mtp.close()
 
 
 if __name__ == "__main__":

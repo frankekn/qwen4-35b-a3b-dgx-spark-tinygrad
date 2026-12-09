@@ -1209,6 +1209,7 @@ class Qwen4BatchMTPGraphRunner:
     num_ple_heads: int = 16,
     ple_row_bytes: int = 132,
     top_k_out: int = 64,
+    ple_n_prev: int = 0,
   ):
     self.device = device
     self.batch_size = int(batch_size)
@@ -1229,6 +1230,8 @@ class Qwen4BatchMTPGraphRunner:
     self.cand_toks_buf = None
     self.mid_hx_buf = None
     self.ple_raw_buf = None
+    self.ple_prev_buf = None
+    self._h_ple_prev = self._p_ple_prev = None
     self.v_topv_buf = None
     self.v_topi_buf = None
     self.v_logits_buf = None
@@ -1272,7 +1275,13 @@ class Qwen4BatchMTPGraphRunner:
       self.mtp_in_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
       self.cand_toks_buf = Tensor.zeros((self.batch_size, self.t_v), dtype=dtypes.int32, device=device).realize()
       self.mid_hx_buf = Tensor.zeros((self.batch_size, self.t_v, self.hyper_dim), dtype=dtypes.float32, device=device).realize()
-      self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+      if ple_n_prev:
+        shape = (self.batch_size, ple_n_prev)
+        self.ple_prev_buf = Tensor.zeros(shape, dtype=dtypes.int64, device=device).realize()
+        self._h_ple_prev, self._p_ple_prev = _alloc_pinned_np(self.dev, shape, np.int64)
+      else:
+        self.ple_raw_buf = Tensor.zeros((ple_rows, self.ple_row_bytes), dtype=dtypes.uint8, device=device).realize()
+        self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
       self.v_topv_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.float32, device=device).realize()
       self.v_topi_buf = Tensor.zeros((self.bt, self.top_k_out), dtype=dtypes.int32, device=device).realize()
       self.v_logits_buf = Tensor.zeros((self.bt, self.vocab_size), dtype=dtypes.float32, device=device).realize()
@@ -1287,7 +1296,6 @@ class Qwen4BatchMTPGraphRunner:
       self._h_cand, self._p_cand = _alloc_pinned_np(self.dev, (self.batch_size, self.t_v), np.int32)
       self._h_vtopv, self._p_vtopv = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.float32)
       self._h_vtopi, self._p_vtopi = _alloc_pinned_np(self.dev, (self.bt, self.top_k_out), np.int32)
-      self._h_ple, self._p_ple = _alloc_pinned_np(self.dev, (ple_rows, self.ple_row_bytes), np.uint8)
       self._h_vmeta, self._p_vmeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
       self._h_smeta, self._p_smeta = _alloc_pinned_np(self.dev, (self.batch_size, 4), np.int32)
       for _ in range(self.k_draft - 1):
@@ -1317,6 +1325,7 @@ class Qwen4BatchMTPGraphRunner:
     prev_emitted_list: list[list[int]],
     ple_lookup_fn,
     copy_outputs: bool = True,
+    ple_prev_arr: np.ndarray | None = None,
   ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Run one 3-graph overlapped batched MTP step across B_eff rows.
 
@@ -1386,7 +1395,15 @@ class Qwen4BatchMTPGraphRunner:
 
     draft_args = (self.v_hyper_x_buf, self.mtp_in_toks_buf, self.cand_toks_buf, self.mtp_sync_meta_buf, *self.mtp_step_meta_bufs)
     vpre_args = (self.cand_toks_buf, self.verify_meta_buf, self.mid_hx_buf)
-    vpost_args = (self.mid_hx_buf, self.ple_raw_buf, self.verify_meta_buf, self.v_hyper_x_buf, self.v_topv_buf, self.v_topi_buf, self.v_logits_buf)
+    if self.ple_prev_buf is not None:
+      assert ple_lookup_fn is None and ple_prev_arr is not None and ple_prev_arr.shape == self._h_ple_prev.shape
+      self._h_ple_prev[:] = ple_prev_arr
+      check(cuda.cuMemcpyHtoDAsync_v2(self.ple_prev_buf.uop.buffer._buf, self._h_ple_prev.ctypes.data, self._h_ple_prev.nbytes, self.stream))
+      ple_args = (self.cand_toks_buf, self.ple_prev_buf)
+    else:
+      assert ple_lookup_fn is not None
+      ple_args = (self.ple_raw_buf,)
+    vpost_args = (self.mid_hx_buf, *ple_args, self.verify_meta_buf, self.v_hyper_x_buf, self.v_topv_buf, self.v_topi_buf, self.v_logits_buf)
 
     t0 = time.perf_counter()
     if self.gexec_draft is None:
@@ -1403,17 +1420,15 @@ class Qwen4BatchMTPGraphRunner:
     else:
       check(cuda.cuGraphLaunch(self.gexec_draft, self.stream))
 
-    check(cuda.cuMemcpyDtoHAsync_v2(self._h_cand.ctypes.data, self.cand_toks_buf.uop.buffer._buf, self._h_cand.nbytes, self.stream))
-    check(cuda.cuStreamSynchronize(self.stream))
+    if ple_lookup_fn is not None:
+      check(cuda.cuMemcpyDtoHAsync_v2(self._h_cand.ctypes.data, self.cand_toks_buf.uop.buffer._buf, self._h_cand.nbytes, self.stream))
+      check(cuda.cuStreamSynchronize(self.stream))
     t1 = time.perf_counter()
-    cand = self._h_cand.copy()
 
     # Overlap Layer 0 verify_pre on GPU with multi-slot O_DIRECT PLE lookup on CPU
     if self.gexec_verify_pre is None:
       if self.warmup_calls < 2:
         verify_pre_jit(*vpre_args)
-        ple_raw_np = ple_lookup_fn(cand)
-        self.dev.synchronize()
       else:
         self.gexec_verify_pre, self.num_nodes_vpre, s_vp = _capture_strip_and_instantiate(
           self.dev, self.stream, lambda: verify_pre_jit(*vpre_args),
@@ -1421,12 +1436,13 @@ class Qwen4BatchMTPGraphRunner:
         self._captured_jits.append(verify_pre_jit)
         self.num_stripped_nodes += s_vp
         check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
-        cuda.cuStreamQuery(self.stream)
-        ple_raw_np = ple_lookup_fn(cand)
     else:
       check(cuda.cuGraphLaunch(self.gexec_verify_pre, self.stream))
+    if ple_lookup_fn is not None and self.gexec_verify_pre is not None:
       cuda.cuStreamQuery(self.stream)
-      ple_raw_np = ple_lookup_fn(cand)
+    ple_raw_np = ple_lookup_fn(self._h_cand) if ple_lookup_fn is not None else None
+    if self.gexec_verify_pre is None:
+      self.dev.synchronize()
     t2 = time.perf_counter()
 
     if ple_raw_np is not None and self.num_ple_heads > 0:
@@ -1455,6 +1471,8 @@ class Qwen4BatchMTPGraphRunner:
         sid = int(slot_ids[r])
         check(cuda.cuMemcpyDtoDAsync_v2(slots_base + sid * row_bytes, buf_base + r * row_bytes, row_bytes, self.stream))
 
+    if ple_lookup_fn is None:
+      check(cuda.cuMemcpyDtoHAsync_v2(self._h_cand.ctypes.data, self.cand_toks_buf.uop.buffer._buf, self._h_cand.nbytes, self.stream))
     check(cuda.cuMemcpyDtoHAsync_v2(self._h_vtopv.ctypes.data, self.v_topv_buf.uop.buffer._buf, self._h_vtopv.nbytes, self.stream))
     check(cuda.cuMemcpyDtoHAsync_v2(self._h_vtopi.ctypes.data, self.v_topi_buf.uop.buffer._buf, self._h_vtopi.nbytes, self.stream))
     check(cuda.cuStreamSynchronize(self.stream))
@@ -1466,7 +1484,7 @@ class Qwen4BatchMTPGraphRunner:
     else:
       topv = self._h_vtopv.reshape(B, self.t_v, self.top_k_out)
       topi = self._h_vtopi.reshape(B, self.t_v, self.top_k_out)
-    return cand, topv, topi, {
+    return self._h_cand.copy(), topv, topi, {
       "draft_s": t1 - t0,
       "ple_overlap_s": t2 - t1,
       "verify_post_s": t3 - t2,
@@ -1509,13 +1527,14 @@ class Qwen4BatchMTPGraphRunner:
     self._h_vtopi = None
     self._h_vlogits = None
     self._h_ple = None
+    self._h_ple_prev = None
     self._h_vmeta = None
     self._h_smeta = None
     step_meta = getattr(self, "_h_step_meta", [])
     step_ptrs = [p for _, p in step_meta]
     if isinstance(step_meta, list):
       step_meta.clear()
-    for p_attr in ("_p_mtp_in", "_p_cand", "_p_vtopv", "_p_vtopi", "_p_vlogits", "_p_ple", "_p_vmeta", "_p_smeta"):
+    for p_attr in ("_p_mtp_in", "_p_cand", "_p_vtopv", "_p_vtopi", "_p_vlogits", "_p_ple", "_p_ple_prev", "_p_vmeta", "_p_smeta"):
       _free_pinned_ptr(dev, getattr(self, p_attr, None))
       setattr(self, p_attr, None)
     for p in step_ptrs:

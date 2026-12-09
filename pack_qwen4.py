@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import gc
 import itertools
 import json
@@ -25,6 +26,7 @@ import re
 import shutil
 from statistics import median
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 
 import numpy as np
@@ -46,8 +48,10 @@ from safetensors_io import (
   drop_file_cache,
   f32_to_bf16_u16,
   np_array_to_st_dtype_and_bytes,
+  packed_parent_lock,
   write_safetensors,
 )
+from tokenizer_qwen4 import load_qwen4_tokenizer
 
 META_FILES = (
   "config.json",
@@ -755,6 +759,47 @@ def _pack_gguf_moe_block(
   _pack_gguf_experts_pair(entries, stem_g, f"{stem_h}.mlp.experts", num_experts, moe_inter, out_tensors, cos_experts, expert_fmt=expert_fmt)
 
 
+def _gguf_output_snapshot(out_dir: Path) -> dict[str, tuple[int, int]] | None:
+  if out_dir.is_symlink():
+    raise ValueError(f"Choose a real directory for GGUF output: {out_dir}")
+  if not out_dir.exists():
+    return None
+  index = out_dir / "model.safetensors.index.json"
+  owned = set(META_FILES[1:]) | {"tokenizer.json"}
+  if index.is_file() and not index.is_symlink():
+    idx = json.loads(index.read_text(encoding="utf-8"))
+    if idx.get("metadata", {}).get("format") == "qwen4_35b_a3b_sm121a_v1":
+      owned.update((index.name, "config.json", "ple_packed.json", "pack_report.json"))
+      owned.update(name for name in idx["weight_map"].values() if re.fullmatch(r"model-\d{5}-of-\d{5}\.safetensors", name))
+      fmt = idx["metadata"].get("ple_fmt")
+      if fmt in PLE_ROW_BYTES_BY_FMT:
+        owned.add(f"ple_packed_{fmt}.bin")
+  stat = out_dir.stat()
+  snapshot = {".": (stat.st_ino, stat.st_ctime_ns)}
+  for path in out_dir.iterdir():
+    if path.name not in owned or path.is_symlink() or not path.is_file():
+      raise ValueError(f"GGUF output contains a file outside this pack: {path}. Choose a new output directory.")
+    stat = path.stat()
+    snapshot[path.name] = (stat.st_ino, stat.st_ctime_ns)
+  return snapshot
+
+
+def _publish_gguf(stage_dir: Path, out_dir: Path, original: dict[str, tuple[int, int]] | None) -> None:
+  with packed_parent_lock(out_dir, exclusive=True) as parent_fd:
+    if _gguf_output_snapshot(out_dir) != original:
+      raise RuntimeError(f"GGUF output changed during conversion: {out_dir}")
+    if original is None:
+      stage_dir.rename(out_dir)
+      return
+    # RENAME_EXCHANGE publishes the complete new model without removing the live path.
+    exchange = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if exchange is None:
+      raise OSError("Atomic directory exchange is unavailable. Choose a new output directory.")
+    if exchange(parent_fd, os.fsencode(stage_dir.name), parent_fd, os.fsencode(out_dir.name), 2) != 0:
+      err = ctypes.get_errno()
+      raise OSError(err, os.strerror(err), str(out_dir))
+
+
 def pack_from_gguf(
   gguf_path: Path,
   out_dir: Path,
@@ -772,6 +817,9 @@ def pack_from_gguf(
 
   gguf_path = Path(gguf_path)
   out_dir = Path(out_dir)
+  if gguf_path.resolve().is_relative_to(out_dir.resolve()):
+    raise ValueError(f"Source GGUF must be outside the output directory: {gguf_path}")
+  original = _gguf_output_snapshot(out_dir)
   tok_copy_src: Path | None = None
   if tokenizer_dir is not None:
     tok_src = Path(tokenizer_dir)
@@ -789,43 +837,51 @@ def pack_from_gguf(
       "(pass --allow-missing-tokenizer to pack weights only)"
     )
 
+  if original and len(original) > 1 and "model.safetensors.index.json" not in original:
+    if tok_copy_src is None or not tok_copy_src.samefile(out_dir):
+      raise ValueError(f"Output directory contains existing files without a packed index: {out_dir}. Choose a new output directory.")
+
   t_all = time.perf_counter()
-  _ = Device["CUDA"]
-  kv, entries = gguf_parse(gguf_path)
-  arch = str(kv["general.architecture"])
-  cfg_obj = _gguf_build_config(kv, entries)
-
-  tc = cfg_obj["text_config"]
-  hidden_size = int(tc["hidden_size"])
-  num_layers = int(tc["num_hidden_layers"])
-  nextn_layers = int(kv.get(f"{arch}.nextn_predict_layers", 0))
-  hc_count = int(tc["hc_count"])
-  hc_lowrank = int(tc["hc_lowrank"])
-  h_k = int(tc["linear_num_key_heads"])
-  d_k = int(tc["linear_key_head_dim"])
-  h_v = int(tc["linear_num_value_heads"])
-  d_v = int(tc["linear_value_head_dim"])
-  qk_dim = h_k * d_k * 2
-  conv_dim = qk_dim + h_v * d_v
-  num_experts = int(tc["num_experts"])
-  moe_inter = int(tc["moe_intermediate_size"])
-  ple_layer_set = set(int(x) for x in tc["ple_layer_ids"])
-
-  exp_cos_key = "mxfp8_experts" if expert_fmt == "mxfp8" else "nvfp4_experts"
-  cos: dict[str, list[float]] = {exp_cos_key: [], "mxfp8_dense": [], "ple": []}
-  packed_shards: list[tuple[str, list[str], int]] = []
-
   out_dir.parent.mkdir(parents=True, exist_ok=True)
   stage_dir = out_dir.parent / f".{out_dir.name}.staging.{os.getpid()}.{time.time_ns()}"
   stage_dir.mkdir(parents=True, exist_ok=False)
   has_mtp = False
   try:
+    for fn in (*META_FILES[1:], "tokenizer.json"):
+      src_p = tok_copy_src / fn if tok_copy_src is not None else out_dir / fn
+      if fn not in REQUIRED_GGUF_TOKENIZER_FILES and not src_p.is_file() and original and fn in original:
+        src_p = out_dir / fn
+      if src_p.is_file():
+        shutil.copy2(src_p, stage_dir / fn)
+
+    if require_tokenizer:
+      load_qwen4_tokenizer(stage_dir)
+
+    _ = Device["CUDA"]
+    kv, entries = gguf_parse(gguf_path)
+    arch = str(kv["general.architecture"])
+    cfg_obj = _gguf_build_config(kv, entries)
+
+    tc = cfg_obj["text_config"]
+    hidden_size = int(tc["hidden_size"])
+    num_layers = int(tc["num_hidden_layers"])
+    nextn_layers = int(kv.get(f"{arch}.nextn_predict_layers", 0))
+    hc_count = int(tc["hc_count"])
+    hc_lowrank = int(tc["hc_lowrank"])
+    h_k = int(tc["linear_num_key_heads"])
+    d_k = int(tc["linear_key_head_dim"])
+    h_v = int(tc["linear_num_value_heads"])
+    d_v = int(tc["linear_value_head_dim"])
+    qk_dim = h_k * d_k * 2
+    conv_dim = qk_dim + h_v * d_v
+    num_experts = int(tc["num_experts"])
+    moe_inter = int(tc["moe_intermediate_size"])
+    ple_layer_set = set(int(x) for x in tc["ple_layer_ids"])
+
+    exp_cos_key = "mxfp8_experts" if expert_fmt == "mxfp8" else "nvfp4_experts"
+    cos: dict[str, list[float]] = {exp_cos_key: [], "mxfp8_dense": [], "ple": []}
+    packed_shards: list[tuple[str, list[str], int]] = []
     (stage_dir / "config.json").write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
-    if tok_copy_src is not None:
-      for fn in (*META_FILES[1:], "tokenizer.json"):
-        src_p = tok_copy_src / fn
-        if src_p.is_file():
-          shutil.copy2(src_p, stage_dir / fn)
 
     # 1. Stream PLE table into flat aligned binary + ple_packed.json
     row_dim = PLE_ROW_DIM
@@ -1075,18 +1131,15 @@ def pack_from_gguf(
     shutil.rmtree(stage_dir, ignore_errors=True)
     raise
 
-  if not out_dir.exists():
-    stage_dir.rename(out_dir)
-  else:
-    backup_dir = out_dir.parent / f".{out_dir.name}.old.{os.getpid()}.{time.time_ns()}"
-    out_dir.rename(backup_dir)
-    try:
-      stage_dir.rename(out_dir)
-    except BaseException:
-      backup_dir.rename(out_dir)
-      shutil.rmtree(stage_dir, ignore_errors=True)
-      raise
-    shutil.rmtree(backup_dir, ignore_errors=True)
+  try:
+    _publish_gguf(stage_dir, out_dir, original)
+  except (OSError, ValueError, RuntimeError):
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    raise
+  if original is not None:
+    for name in original.keys() - {"."}:
+      (stage_dir / name).unlink()
+    stage_dir.rmdir()
   return report
 
 
@@ -1118,6 +1171,18 @@ def pack_vision_only(
   """Stream-pack only `model.visual.*` tensors via HTTP Range into `<out_dir>/visual.safetensors`."""
   t0 = time.perf_counter()
   out_dir.mkdir(parents=True, exist_ok=True)
+  config_path = out_dir / "config.json"
+  merged_config = None
+  if config_path.is_file():
+    packed_config = json.loads(config_path.read_text(encoding="utf-8"))
+    if "vision_config" not in packed_config:
+      vision_config = fetch_json("config.json", checkpoint=checkpoint).get("vision_config")
+      if not isinstance(vision_config, dict) or not vision_config:
+        raise ValueError("Checkpoint config.json is missing a nonempty vision_config")
+      hidden_size = packed_config.get("text_config", {}).get("hidden_size")
+      if hidden_size is not None and vision_config.get("out_hidden_size", hidden_size) != hidden_size:
+        raise ValueError("Checkpoint vision_config.out_hidden_size differs from packed text_config.hidden_size")
+      merged_config = {**packed_config, "vision_config": vision_config}
   for fn in VISION_META_FILES:
     dst = out_dir / fn
     if not dst.is_file():
@@ -1192,6 +1257,17 @@ def pack_vision_only(
     vis_tensors,
     metadata={"format": "qwen4_35b_a3b_vision_v1", "source_model": checkpoint.model},
   )
+  if merged_config is not None:
+    tmp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_dir, delete=False)
+    config_tmp = Path(tmp.name)
+    try:
+      with tmp:
+        json.dump(merged_config, tmp, indent=2)
+        tmp.write("\n")
+        os.fchmod(tmp.fileno(), config_path.stat().st_mode & 0o777)
+      config_tmp.replace(config_path)
+    finally:
+      config_tmp.unlink(missing_ok=True)
   del vis_tensors
   gc.collect()
 

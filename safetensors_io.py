@@ -5,6 +5,8 @@ Zero dependency on torch or the safetensors package. Supports BF16/F16/F32/U8/I3
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -28,6 +30,17 @@ DTYPE_BYTES = {
   "I64": 8,
   "U64": 8,
 }
+
+
+@contextmanager
+def packed_parent_lock(packed_dir: Path, *, exclusive: bool = False):
+  """Lock the stable parent inode across packed directory exchanges."""
+  fd = os.open(packed_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    yield fd
+  finally:
+    os.close(fd)
 
 
 def drop_file_cache(path: str | Path) -> None:

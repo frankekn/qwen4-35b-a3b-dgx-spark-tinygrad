@@ -8,9 +8,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from model_qwen4 import load_qwen4_packed, read_meminfo_gib
+from model_qwen4 import load_qwen4_with_tokenizer, read_meminfo_gib
 from ple_nvme import count_resident_pages
-from tokenizer_qwen4 import load_qwen4_tokenizer
 
 
 def _gpu_vram_mib() -> str:
@@ -54,8 +53,7 @@ def main() -> None:
   mi0 = read_meminfo_gib()
   print(f"[sys] before load: VRAM={_gpu_vram_mib()} | MemAvail={mi0.get('MemAvailable', 0):.2f} GiB | Cached={mi0.get('Cached', 0):.2f} GiB", flush=True)
 
-  tok = load_qwen4_tokenizer(args.model_dir)
-  model = load_qwen4_packed(
+  tok, model = load_qwen4_with_tokenizer(
     args.model_dir,
     max_context=args.max_context,
     ple_cache_mb=args.ple_cache_mb,

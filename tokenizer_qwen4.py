@@ -214,6 +214,10 @@ def load_qwen4_tokenizer(checkpoint_dir: str | Path) -> Qwen4Tokenizer:
   final_vocab = first_special + NUM_RESERVED_SPECIAL_TOKENS
   if final_vocab != EXPECTED_VOCAB_SIZE:
     raise ValueError(f"Unexpected Qwen4 vocab size: {final_vocab} != {EXPECTED_VOCAB_SIZE}")
+  if not all(bytes([i]) in ranks for i in range(256)):
+    raise ValueError("Qwen4 tokenizer is missing single-byte tokens required for BPE fallback")
+  if set(ranks.values()) != set(range(first_special)):
+    raise ValueError("Qwen4 tokenizer mergeable ranks must cover contiguous IDs starting at zero")
 
   tok_cfg = json.loads((root / "tokenizer_config.json").read_text(encoding="utf-8"))
   known_specials: dict[int, str] = {}

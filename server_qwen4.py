@@ -51,13 +51,13 @@ from model_qwen4 import (
   PrefillCancelledError,
   Qwen4TinygradModel,
   _certify_penalized_topk,
-  load_qwen4_packed,
+  load_qwen4_with_tokenizer,
   sample_from_topk,
   sample_logits,
 )
 from ple_nvme import batch_row_ids, count_resident_pages
 from prefix_radix import BLOCK_TOKENS
-from tokenizer_qwen4 import Qwen4Tokenizer, load_qwen4_tokenizer
+from tokenizer_qwen4 import Qwen4Tokenizer
 from vision_qwen4 import (
   compute_interleaved_mrope_cos_sin,
   compute_rope_index,
@@ -76,6 +76,32 @@ def _validate_temperature(val: typing.Any, name: str = "temperature") -> float:
   if not math.isfinite(fval) or fval < 0.0:
     raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
   return fval
+
+
+def _validate_thinking_budget(val: typing.Any, name: str = "thinking_token_budget") -> int | None:
+  """Validate a per-request or default thinking token budget (`>= 0` cap, or `-1`/`None` for unlimited)."""
+  if val is None:
+    return None
+  if isinstance(val, bool) or not isinstance(val, int):
+    raise ValueError(f"{name} must be an integer >= 0 or -1/null, got {val!r}")
+  if val == -1:
+    return None
+  if val < -1:
+    raise ValueError(f"{name} must be >= 0 or -1 (unlimited), got {val!r}")
+  return int(val)
+
+
+def _resolve_thinking_budget_pair(mapping: dict[str, typing.Any]) -> typing.Any:
+  """Resolve `thinking_token_budget` / `max_thinking_tokens` from a request dict, or `_UNSET` if absent."""
+  ttb = mapping.get("thinking_token_budget", _UNSET)
+  mtt = mapping.get("max_thinking_tokens", _UNSET)
+  if ttb is _UNSET and mtt is _UNSET:
+    return _UNSET
+  v_ttb = _validate_thinking_budget(ttb, "thinking_token_budget") if ttb is not _UNSET else _UNSET
+  v_mtt = _validate_thinking_budget(mtt, "max_thinking_tokens") if mtt is not _UNSET else _UNSET
+  if v_ttb is not _UNSET and v_mtt is not _UNSET and v_ttb != v_mtt:
+    raise ValueError("Conflicting thinking_token_budget and max_thinking_tokens")
+  return v_mtt if v_ttb is _UNSET else v_ttb
 
 
 _REASONING_EFFORT_MAP: dict[str, str] = {
@@ -310,6 +336,7 @@ class _GenRequest:
   cancel_ev: threading.Event
   expect_think: bool = False
   thinking_temperature: float | None = None
+  max_thinking_tokens: int | None = None
   out_q: queue.Queue[tuple[str, typing.Any]] = field(default_factory=queue.Queue)
 
   # Worker-owned state
@@ -318,6 +345,7 @@ class _GenRequest:
   generated: int = 0
   reasoning_tokens: int = 0
   in_thinking: bool = False
+  thinking_budget_forced: bool = False
   cached_tokens: int = 0
   prefill_tokens_run: int = 0
   prefill_suffix: list[int] | None = None
@@ -373,6 +401,7 @@ class Qwen4ServerEngine:
     default_max_tokens: int = 16384,
     default_temperature: float = 0.6,
     default_thinking_temperature: float | None = None,
+    default_max_thinking_tokens: int | None = None,
     default_top_p: float = 0.95,
     default_top_k: int = 20,
     draft_lm_head_mode: str = "nvfp4",
@@ -400,6 +429,10 @@ class Qwen4ServerEngine:
     self.default_thinking_temperature = (
       _validate_temperature(default_thinking_temperature, "default_thinking_temperature")
       if default_thinking_temperature is not None else None
+    )
+    self.default_max_thinking_tokens = (
+      _validate_thinking_budget(default_max_thinking_tokens, "default_max_thinking_tokens")
+      if default_max_thinking_tokens is not None else None
     )
     self.default_top_p = float(default_top_p)
     self.default_top_k = int(default_top_k)
@@ -452,6 +485,7 @@ class Qwen4ServerEngine:
     self._df2_batch_tv: dict[int, int] = {2: 4, self.max_batch: 4}
     self._df2_batch_ema_acc: dict[int, float] = {2: 1.5, self.max_batch: 1.5}
     self._length_truncations = 0
+    self._thinking_budget_forced_count = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
     self._worker_started = False
@@ -704,6 +738,7 @@ class Qwen4ServerEngine:
       tot_df2_tv6 = self._total_dflash2_tv6_steps
       tot_df2_tv8 = self._total_dflash2_tv8_steps
       length_truncs = self._length_truncations
+      thinking_budget_forced = self._thinking_budget_forced_count
       worker_err = self._worker_error
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
@@ -733,6 +768,7 @@ class Qwen4ServerEngine:
       "device_accept": self.model.use_device_accept,
       "vision": bool(self.model.vision is not None),
       "default_thinking_temperature": self.default_thinking_temperature,
+      "default_max_thinking_tokens": self.default_max_thinking_tokens,
       "mtp": self.use_mtp,
       "mtp_k": self.model.mtp_k if self.use_mtp else 0,
       "dflash2": self.use_dflash2,
@@ -769,6 +805,7 @@ class Qwen4ServerEngine:
         "context_copy_hybrid_steps": int(getattr(self.model, "context_copy_hybrid_steps", 0)),
         "context_copy_accepted": int(getattr(self.model, "context_copy_accepted", 0)),
         "length_truncations": length_truncs,
+        "thinking_budget_forced": thinking_budget_forced,
       },
     }
     if worker_err is not None:
@@ -792,6 +829,7 @@ class Qwen4ServerEngine:
     expect_think: bool = False,
     ignore_eos: bool = False,
     thinking_temperature: typing.Any = _UNSET,
+    max_thinking_tokens: typing.Any = _UNSET,
     pixel_values: np.ndarray | None = None,
     image_grid_thw: np.ndarray | None = None,
     mrope_cos: np.ndarray | None = None,
@@ -817,6 +855,10 @@ class Qwen4ServerEngine:
     else:
       t_val = _validate_temperature(thinking_temperature, "thinking_temperature")
       eff_think_temp = 0.0 if int(top_k) == 1 else t_val
+    if max_thinking_tokens is _UNSET:
+      eff_think_budget = self.default_max_thinking_tokens
+    else:
+      eff_think_budget = _validate_thinking_budget(max_thinking_tokens, "thinking_token_budget")
     rng = np.random.default_rng(int(seed) if seed is not None else None)
     is_mm = bool(
       (pixel_values is not None and len(pixel_values) > 0)
@@ -837,6 +879,7 @@ class Qwen4ServerEngine:
       cancel_ev=cancel_ev,
       expect_think=bool(expect_think),
       thinking_temperature=eff_think_temp,
+      max_thinking_tokens=eff_think_budget,
       in_thinking=bool(expect_think),
       pixel_values=pixel_values,
       image_grid_thw=image_grid_thw,
@@ -868,6 +911,49 @@ class Qwen4ServerEngine:
     req.last_tok = tid
     req.seen_tokens.add(tid)
     req.out_q.put(("token", tid))
+
+  def _maybe_force_think_close(self, req: _GenRequest, tid: int) -> int:
+    """Replace an uncommitted token with </think> once a request reaches its reasoning budget."""
+    if (
+      req.in_thinking
+      and req.max_thinking_tokens is not None
+      and req.reasoning_tokens >= req.max_thinking_tokens
+      and self._think_close_id is not None
+      and tid != self._think_close_id
+      and tid not in req.stop_ids
+    ):
+      req.thinking_budget_forced = True
+      return int(self._think_close_id)
+    return tid
+
+  @staticmethod
+  def _thinking_near_budget(req: _GenRequest, margin: int = 4) -> bool:
+    return (
+      req.in_thinking
+      and req.max_thinking_tokens is not None
+      and (req.max_thinking_tokens - req.reasoning_tokens) <= margin
+    )
+
+  def _apply_emitted_tokens(self, req: _GenRequest, slot: int, emitted: list[int]) -> bool:
+    """Record speculative emitted tokens for one slot, forcing </think> on the uncommitted tail token if budgeted."""
+    last_idx = len(emitted) - 1
+    for i, tid in enumerate(emitted):
+      if i == last_idx:
+        orig_tid = tid
+        tid = self._maybe_force_think_close(req, tid)
+        if tid != orig_tid and self.model._mtp_prev_emitted_slots[slot]:
+          self.model._mtp_prev_emitted_slots[slot][-1] = tid
+      if tid in req.stop_ids:
+        self._finish_req(req, "stop")
+        return True
+      self._record_tok(req, tid)
+      if req.cancel_ev.is_set():
+        self._finish_req(req, "cancelled")
+        return True
+      if req.generated >= req.max_tokens:
+        self._finish_req(req, "length")
+        return True
+    return False
 
   @staticmethod
   def _active_temperature(req: _GenRequest) -> float:
@@ -1013,17 +1099,23 @@ class Qwen4ServerEngine:
       self._total_dflash2_tv8_steps += req.dflash2_tv8_steps
       if finish_reason == "length":
         self._length_truncations += 1
+      if req.thinking_budget_forced:
+        self._thinking_budget_forced_count += 1
 
     spec_log = (
       f"df2={req.dflash2_steps}(acc={df2_acc:.2f},tv4={req.dflash2_tv4_steps}/tv6={req.dflash2_tv6_steps}/tv8={req.dflash2_tv8_steps})"
       if req.dflash2_steps > 0 else f"mtp={req.mtp_steps}(acc={avg_acc:.2f})"
     )
     tt_log = f" think_temp={req.thinking_temperature}" if req.thinking_temperature is not None else ""
+    tb_log = (
+      f" think_cap={req.max_thinking_tokens}{'(forced)' if req.thinking_budget_forced else ''}"
+      if req.max_thinking_tokens is not None else ""
+    )
     print(
       f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
       f"comp={req.generated} think={req.reasoning_tokens} "
       f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
-      f"{spec_log}{tt_log} finish={finish_reason}",
+      f"{spec_log}{tt_log}{tb_log} finish={finish_reason}",
       flush=True,
     )
 
@@ -1039,6 +1131,9 @@ class Qwen4ServerEngine:
     }
     if req.thinking_temperature is not None:
       timings_obj["thinking_temperature"] = req.thinking_temperature
+    if req.max_thinking_tokens is not None:
+      timings_obj["max_thinking_tokens"] = req.max_thinking_tokens
+      timings_obj["thinking_budget_forced"] = bool(req.thinking_budget_forced)
     if self.use_dflash2 or req.dflash2_steps > 0:
       timings_obj["dflash2_steps"] = req.dflash2_steps
       timings_obj["dflash2_avg_accepted"] = round(df2_acc, 3)
@@ -1129,6 +1224,7 @@ class Qwen4ServerEngine:
     if req.repetition_penalty != 1.0 or req.presence_penalty != 0.0:
       req.seen_tokens.update(req.prompt_ids)
     first_tok = self._sample_for(req, logits_np)
+    first_tok = self._maybe_force_think_close(req, first_tok)
     req.last_tok = first_tok
     req.mtp_eligible = bool(self.use_mtp)
     req.dflash2_eligible = bool(
@@ -1396,6 +1492,9 @@ class Qwen4ServerEngine:
             if seq_pos + req.dflash2_tv > self.model.cfg.max_context:
               req.dflash2_tv = 4
             cur_tv = req.dflash2_tv
+          if cur_tv > 4 and self._thinking_near_budget(req, 4):
+            cur_tv = 4
+            copy_promoted = False
           param_dict = self._spec_params_for(req)
           try:
             emitted, n_acc, _timing = self.model.dflash2_decode_step(
@@ -1442,21 +1541,7 @@ class Qwen4ServerEngine:
                   req.dflash2_tv = 6
                   if n_acc == 3:
                     req.dflash2_ema_acc = max(req.dflash2_ema_acc, 2.4)
-            done_slot = False
-            for tid in emitted:
-              if tid in req.stop_ids:
-                self._finish_req(req, "stop")
-                done_slot = True
-                break
-              self._record_tok(req, tid)
-              if req.cancel_ev.is_set():
-                self._finish_req(req, "cancelled")
-                done_slot = True
-                break
-              if req.generated >= req.max_tokens:
-                self._finish_req(req, "length")
-                done_slot = True
-                break
+            done_slot = self._apply_emitted_tokens(req, s, emitted)
             if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
               self._finish_req(req, "length")
               done_slot = True
@@ -1491,6 +1576,9 @@ class Qwen4ServerEngine:
                 if int(self.model.seq_positions[s]) + cur_tv_b > self.model.cfg.max_context:
                   cur_tv_b = 4
                   break
+          if cur_tv_b > 4 and any(self._thinking_near_budget(self._active[s], 4) for s in df2_slots):
+            cur_tv_b = 4
+            copy_promoted_b = False
           try:
             emitted_by_slot, acc_by_slot, _timing = self.model.dflash2_decode_batch_step(
               df2_slots, pending_toks, cur_tv=cur_tv_b, params_by_slot=params_by_slot,
@@ -1545,21 +1633,7 @@ class Qwen4ServerEngine:
                 req.dflash2_tv6_steps += 1
               else:
                 req.dflash2_tv8_steps += 1
-              done_slot = False
-              for tid in emitted_by_slot[s]:
-                if tid in req.stop_ids:
-                  self._finish_req(req, "stop")
-                  done_slot = True
-                  break
-                self._record_tok(req, tid)
-                if req.cancel_ev.is_set():
-                  self._finish_req(req, "cancelled")
-                  done_slot = True
-                  break
-                if req.generated >= req.max_tokens:
-                  self._finish_req(req, "length")
-                  done_slot = True
-                  break
+              done_slot = self._apply_emitted_tokens(req, s, emitted_by_slot[s])
               if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
                 self._finish_req(req, "length")
                 done_slot = True
@@ -1617,21 +1691,7 @@ class Qwen4ServerEngine:
             req.mode = b_tag
           req.mtp_steps += 1
           req.mtp_accepted += acc_by_slot[s]
-          done_slot = False
-          for tid in emitted_by_slot[s]:
-            if tid in req.stop_ids:
-              self._finish_req(req, "stop")
-              done_slot = True
-              break
-            self._record_tok(req, tid)
-            if req.cancel_ev.is_set():
-              self._finish_req(req, "cancelled")
-              done_slot = True
-              break
-            if req.generated >= req.max_tokens:
-              self._finish_req(req, "length")
-              done_slot = True
-              break
+          done_slot = self._apply_emitted_tokens(req, s, emitted_by_slot[s])
           if (not done_slot) and self.model.seq_positions[s] >= self.model.cfg.max_context:
             self._finish_req(req, "length")
 
@@ -1698,6 +1758,7 @@ class Qwen4ServerEngine:
           )
         else:
           next_tok = int(greedy_toks[idx])
+        next_tok = self._maybe_force_think_close(req, next_tok)
         if next_tok in req.stop_ids:
           self._finish_req(req, "stop")
           continue
@@ -1915,6 +1976,7 @@ def _make_handler(engine: Qwen4ServerEngine):
         thinking_temperature: typing.Any = (
           _UNSET if raw_tt is _UNSET else (None if raw_tt is None else _validate_temperature(raw_tt, "thinking_temperature"))
         )
+        top_think_budget = _resolve_thinking_budget_pair(body)
       except ValueError as e:
         self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
         return
@@ -1955,6 +2017,9 @@ def _make_handler(engine: Qwen4ServerEngine):
           effort = normalize_reasoning_effort(
             raw_effort, en_think, default_effort=engine.default_reasoning_effort,
           )
+          max_thinking_tokens = top_think_budget
+          if max_thinking_tokens is _UNSET:
+            max_thinking_tokens = _resolve_thinking_budget_pair(ctk)
           preserve_thinking = bool(body.get("preserve_thinking", ctk.get("preserve_thinking", True)))
           image_refs, video_refs = engine.tok.chat_encoder.collect_visuals(
             messages, preserve_thinking=preserve_thinking,
@@ -2001,6 +2066,7 @@ def _make_handler(engine: Qwen4ServerEngine):
             )
           expect_think = (effort != "off")
         else:
+          max_thinking_tokens = None if top_think_budget is _UNSET else top_think_budget
           prompt = body.get("prompt")
           if isinstance(prompt, list) and prompt and all(isinstance(x, int) for x in prompt):
             prompt_ids = [int(x) for x in prompt]
@@ -2031,6 +2097,7 @@ def _make_handler(engine: Qwen4ServerEngine):
           expect_think=expect_think,
           ignore_eos=ignore_eos,
           thinking_temperature=thinking_temperature,
+          max_thinking_tokens=max_thinking_tokens,
           pixel_values=req_pixel_values,
           image_grid_thw=req_image_grid_thw,
           mrope_cos=req_mrope_cos,
@@ -2479,6 +2546,14 @@ def main() -> None:
   ap.add_argument("--default-max-tokens", type=int, default=16384)
   ap.add_argument("--default-temperature", type=float, default=0.6)
   ap.add_argument("--default-thinking-temperature", type=float, default=None)
+  ap.add_argument(
+    "--default-max-thinking-tokens",
+    "--default-thinking-token-budget",
+    dest="default_max_thinking_tokens",
+    type=int,
+    default=None,
+    help="Default reasoning token cap before forcing </think> on chat completions (None or -1 for unlimited)",
+  )
   ap.add_argument("--default-top-p", type=float, default=0.95)
   ap.add_argument("--default-top-k", type=int, default=20)
   ap.add_argument("--max-checkpoints", type=int, default=48)
@@ -2499,6 +2574,9 @@ def main() -> None:
     raise ValueError(f"--prefill-chunk must be >= 1, got {args.prefill_chunk}")
   if args.default_thinking_temperature is not None:
     _validate_temperature(args.default_thinking_temperature, "--default-thinking-temperature")
+  default_max_thinking_tokens = _validate_thinking_budget(
+    args.default_max_thinking_tokens, "--default-max-thinking-tokens",
+  )
   use_dflash2 = args.dflash2 is not None
   enable_mtp = bool(args.mtp and not use_dflash2)
   allow_local_images = (
@@ -2506,8 +2584,7 @@ def main() -> None:
     if args.allow_local_images is not None
     else (args.host in ("127.0.0.1", "localhost", "::1"))
   )
-  tok = load_qwen4_tokenizer(args.model)
-  model = load_qwen4_packed(
+  tok, model = load_qwen4_with_tokenizer(
     args.model,
     max_context=args.max_context,
     ple_cache_mb=args.ple_cache_mb,
@@ -2544,6 +2621,7 @@ def main() -> None:
     default_max_tokens=args.default_max_tokens,
     default_temperature=args.default_temperature,
     default_thinking_temperature=args.default_thinking_temperature,
+    default_max_thinking_tokens=default_max_thinking_tokens,
     default_top_p=args.default_top_p,
     default_top_k=args.default_top_k,
     draft_lm_head_mode=args.draft_lm_head,
@@ -2568,7 +2646,8 @@ def main() -> None:
     f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, tree={engine.dflash2_tree}, "
     f"draft_lm_head={args.draft_lm_head}, "
     f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens}, "
-    f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature})",
+    f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature}, "
+    f"default_max_think={engine.default_max_thinking_tokens})",
     flush=True,
   )
   rc = serve_http_until_exit(

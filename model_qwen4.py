@@ -148,7 +148,8 @@ from dflash2_qwen4 import DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids, batch_tree_row_ids
 from prefix_radix import RadixPrefixCache
 from quant_sm121 import quantize_mxfp8_cuda, quantize_nvfp4_cuda
-from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32
+from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32, packed_parent_lock
+from tokenizer_qwen4 import Qwen4Tokenizer, load_qwen4_tokenizer
 from vision_qwen4 import (
   Qwen4VisionModel,
   compute_interleaved_mrope_cos_sin,
@@ -1800,13 +1801,14 @@ class Qwen4TinygradModel:
 
   @property
   def ple_resident_gpu(self) -> bool:
+    ple_storage = getattr(self, "ple_storage", None)
     return bool(
-      self.ple_storage is not None
-      and self.ple_storage.resident_gpu_active
-      and self.ple_meta is not None
-      and self._ple_meta_gpu_t is not None
-      and self._ple_n_prev > 0
-      and self.num_ple_heads > 0
+      ple_storage is not None
+      and getattr(ple_storage, "resident_gpu_active", False)
+      and getattr(self, "ple_meta", None) is not None
+      and getattr(self, "_ple_meta_gpu_t", None) is not None
+      and getattr(self, "_ple_n_prev", 0) > 0
+      and getattr(self, "num_ple_heads", 0) > 0
     )
 
   @property
@@ -3824,6 +3826,13 @@ class Qwen4TinygradModel:
     tv_after, ti_after = cuda_topk_batch_f32(logits, v_topv_buf, v_topi_buf, k_out=int(v_topi_buf.shape[1]))
     Tensor.realize(vhx_after, tv_after, ti_after, logits, *extra)
 
+  def _batch_mtp_verify_post_body_res(
+    self, mid_hx_buf: Tensor, cand_toks_buf: Tensor, ple_prev_buf: Tensor, verify_meta_buf: Tensor,
+    v_hyper_x_buf: Tensor, v_topv_buf: Tensor, v_topi_buf: Tensor, v_logits_buf: Tensor,
+  ) -> None:
+    ple_raw = self._gather_ple_resident_t(cand_toks_buf, ple_prev_buf)
+    self._batch_mtp_verify_post_body(mid_hx_buf, ple_raw, verify_meta_buf, v_hyper_x_buf, v_topv_buf, v_topi_buf, v_logits_buf)
+
   def _dflash2_verify_pre_body(
     self, cand_toks_buf: Tensor, verify_meta_buf: Tensor, gdn_prev_meta_buf: Tensor, mid_hx_buf: Tensor,
   ) -> None:
@@ -4298,12 +4307,13 @@ class Qwen4TinygradModel:
         self.device, b_eff, self.cfg.hidden_size, self.cfg.vocab_size,
         hc_count=self.cfg.hc_count, k_draft=self.mtp_k,
         num_ple_heads=self.num_ple_heads, ple_row_bytes=self.ple_row_bytes,
+        ple_n_prev=self._ple_n_prev if self.ple_resident_gpu else 0,
       )
       entry = (
         runner,
         TinyJit(self._batch_mtp_draft_body),
         TinyJit(self._batch_mtp_verify_pre_body),
-        TinyJit(self._batch_mtp_verify_post_body),
+        TinyJit(self._batch_mtp_verify_post_body_res if self.ple_resident_gpu else self._batch_mtp_verify_post_body),
       )
       self._batch_mtp_runners[b_eff] = entry
     return entry
@@ -6037,7 +6047,8 @@ class Qwen4TinygradModel:
       prev_slots=padded_prev,
       mtp_base_positions=padded_mbase,
       prev_emitted_list=padded_pe,
-      ple_lookup_fn=lambda cand_arr: self._lookup_ple_raw(cand_arr.tolist(), slot_ids=padded_sids),
+      ple_lookup_fn=None if self.ple_resident_gpu else lambda cand_arr: self._lookup_ple_raw(cand_arr.tolist(), slot_ids=padded_sids),
+      ple_prev_arr=self._get_ple_prev_arr(padded_sids) if self.ple_resident_gpu else None,
     )
 
     v_logits_full: np.ndarray | None = None
@@ -8678,6 +8689,48 @@ def load_qwen4_packed(
   ple_resident: bool = False,
 ) -> Qwen4TinygradModel:
   """Stream-load packed Qwen4-35B-A3B safetensors + O_DIRECT PLE with page-cache eviction."""
+  root = Path(packed_dir).resolve()
+  with packed_parent_lock(root):
+    return _load_qwen4_packed(
+      root, max_context=max_context, ple_cache_mb=ple_cache_mb, ple_dir=ple_dir, device=device,
+      use_cuda_graph=use_cuda_graph, prefill_chunk_size=prefill_chunk_size, use_bf16x_head=use_bf16x_head,
+      enable_mtp=enable_mtp, mtp_k=mtp_k, dflash2_dir=dflash2_dir, dflash2_weight_fmt=dflash2_weight_fmt,
+      draft_lm_head_mode=draft_lm_head_mode, verify_moe_grouped=verify_moe_grouped, prefill_w4a4_moe=prefill_w4a4_moe,
+      batch_size=batch_size, verbose=verbose, kv_format=kv_format, use_device_accept=use_device_accept,
+      use_context_copy=use_context_copy, enable_vision=enable_vision, ple_resident=ple_resident,
+    )
+
+
+def load_qwen4_with_tokenizer(packed_dir: str | Path, **model_options) -> tuple[Qwen4Tokenizer, Qwen4TinygradModel]:
+  root = Path(packed_dir).resolve()
+  with packed_parent_lock(root):
+    return load_qwen4_tokenizer(root), _load_qwen4_packed(root, **model_options)
+
+
+def _load_qwen4_packed(
+  packed_dir: str | Path,
+  max_context: int = 32768,
+  ple_cache_mb: int = 2048,
+  ple_dir: str | Path | None = None,
+  device: str = "CUDA",
+  use_cuda_graph: bool = True,
+  prefill_chunk_size: int = 1024,
+  use_bf16x_head: bool = True,
+  enable_mtp: bool = False,
+  mtp_k: int = 2,
+  dflash2_dir: str | Path | None = None,
+  dflash2_weight_fmt: str = "mxfp8",
+  draft_lm_head_mode: str = "nvfp4",
+  verify_moe_grouped: bool = True,
+  prefill_w4a4_moe: bool = False,
+  batch_size: int = 1,
+  verbose: bool = True,
+  kv_format: str = "fp16",
+  use_device_accept: bool = True,
+  use_context_copy: bool = True,
+  enable_vision: bool = True,
+  ple_resident: bool = False,
+) -> Qwen4TinygradModel:
   t0 = time.perf_counter()
   root = Path(packed_dir)
   ple_root = Path(ple_dir) if ple_dir is not None else root

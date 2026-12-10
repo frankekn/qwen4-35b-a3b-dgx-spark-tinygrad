@@ -321,6 +321,38 @@ Evaluated on the live `v0.10.1` `:8892` service (`Official MXFP8 + Context Copy 
 
 Verification: **266/266** `sm_121a` kernels (`test_m0_qwen4.py`: `264` main + `2` quant) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **53/53** core tests and **96/96** across all **14** offline/synthetic suites PASS (`0` skipped: `test_m0_qwen4` `10/10`, `test_model_qwen4` `1/1`, `test_mtp_qwen4` `3/3`, `test_batch_multiway_qwen4` `9/9`, `test_dflash2_qwen4` `18/18`, `test_server_qwen4` `12/12`, `test_hibana_ideas_qwen4` `10/10`, `test_vision_qwen4` `10/10`, `test_ple_resident_qwen4` `4/4`, `test_conv_ring_qwen4` `3/3`, `test_gguf_oracle_qwen4` `5/5`, `test_mxfp8_moe_qwen4` `5/5`, `test_context_copy_dflash2_qwen4` `4/4`, `test_packed_reader_qwen4` `2/2`); **3/3** MXFP8 (`345.122s`) and **3/3** NVFP4 (`295.448s`) real 40L `test_parity_real_qwen4.py` PASS (`0` skipped) and Gate 3 (`verify_bf16_ref_40l.py`) PASS on both formats (Section 6); `PLE mincore_pages = 0`.
 
+### M. `v0.11.0` V2 Register-Weight MXFP8 MoE Prefill/Verify, Hardened Context Copy & NVMe PLE
+
+`v0.11.0` delivers three targeted throughput and reliability upgrades across the live MXFP8 + DFlash2 Tree stack on GB10 (`sm_121a`):
+
+1. **V2 Register-Weight MXFP8 Prefill MoE (`K_STEP=128`, `TILE_M in {64, 128}`, `stripes=8`)**: Replaces shared-memory weight staging in `_MXFP8_MOE_GROUPED_TC_GU_Q_V2_TMPL` (`N_TILE=64`, `K_STEP=128`, `126–128` regs, `0B/0B` spills) and `_MXFP8_MOE_GROUPED_TC_DOWN_V2_TMPL` (`N_TILE=128`, `K_STEP=128`, `128` regs, `0B/0B` spills) with `ldg_nc_evict_v8` register weight loads + 4-shuffle in-warp `mxfp8_transpose_4x4_lanes` + 1 barrier per `K=128` chunk, wiring `tile_m=128` (`M >= 512`) and `stripes=8` (`(D // 8) % 128 == 0`) in `model_qwen4.py`. Isolated `@TinyJit` `M=1024, E=256, K=8, D=2048, I=512` CUDA Graph benchmark (`0-ULP` bit-exact vs unfused reference):
+   - **Skewed routing** (`act_e=219`, `710.4 MB` active weights, `tiles 288->244`): `gu_q 4.193 -> 2.268 ms` (`t64=2.201 ms`, `215.2 GB/s`), `dn_st8 + wsum 2.505 -> 1.564 ms`, **full MoE layer `7.003 -> 4.066 ms` (`-41.9%`, `1.72x`, `174.7 GB/s`)**.
+   - **Near-uniform routing** (`act_e=256`, `830.5 MB` active weights, `tiles 268->256`): `gu_q = 2.524 ms` (`219.4 GB/s`), **full MoE layer `t128_st8 = 4.547 ms` (`182.6 GB/s`)** vs `t128_st4 = 4.616 ms` vs `t64_st4 = 5.001 ms` (and vs pre-V2 `~7.73 ms/L`).
+2. **64-Lane `ITERS=1` `R=2` MXFP8 Verify MoE (`compact_gu_silu` V2)**: Isolated profiling showed `cuda_mxfp8_moe_compact_down` (`R=4`) already saturates GB10 DRAM (`243–258.6 GB/s` @ `M=4..16`) and `cuda_moe_weighted_sum_add` adds `0–4 us/layer`, whereas `compact_gu_silu` (`R=1`, `32`-lane `ITERS=2`, `168` regs) bottlenecked skewed verify batches. Switching `1024 < I <= 2048` (`32 < NB <= 64`) to `_MXFP8_MOE_COMPACT_GU_SILU_V2_64L_R2_TMPL` (`256` threads = 4 × 64-lane groups, `TB=2/1` token reuse, `179` regs, `10,240B` smem, **`0B/0B` spills**, **`0-ULP` bit-exact** across `M=1..32` vs `gate_up_silu`) cuts isolated latency on `compact_gu_silu`:
+   - **Uniform routing**: `M=4 0.280 -> 0.279 ms` (`+0.5%`), `M=8 0.527 -> 0.527 ms` (`-0.1%`), `M=16 0.953 -> 0.893 ms` (**`+6.3%`**, `242.1 GB/s`), `M=32 1.524 -> 1.410 ms` (**`+7.5%`**, `233.2 GB/s`).
+   - **Skewed routing**: `M=4 0.239 -> 0.235 ms` (`+1.4%`), `M=8 0.426 -> 0.418 ms` (`+2.0%`), `M=16 0.683 -> 0.631 ms` (**`+7.7%`**, `212.6 GB/s`), `M=32 1.106 -> 0.920 ms` (**`+16.8%`**, `171.6 GB/s`).
+3. **Hardened Context Copy, Server Knobs, `--ple-dir` NVMe Offload & Drafter A/B**:
+   - Upgraded `ContextCopyIndex` (`model_qwen4.py`) from 3-gram/`max_bucket=8` to 6-gram/`max_bucket=16`, `min_match=10` + `len(cont)>=4`, all-slot `nv==cur_tv-1` gating on `B>=2` (removing dead Mode B hybrid grafting & `context_copy_hybrid_*` counters), bounded `max_window=32768`; added `--max-reasoning-effort`, `--prefill-decode-steps`, `--ple-dir` / `PLE_DIR` (with `ple_bin_path` resolved against `--ple-dir`), and fixed SIGTERM worker pool hang / `--no-warmup` pool termination.
+   - Live `:8892` cold-cache drafter A/B on `MXFP8 + MAX_BATCH=2` (`P1..P7`): `bf16 + bf16x` changed `B=1` decode avg `-0.37%` (non-copy `-0.39%`) and `B=2` avg `-8.75%` (`P6 -3.55%`, `P7 -13.96%`) vs `mxfp8 + nvfp4`, confirming `DFLASH2_FMT=mxfp8` + `DRAFT_LM_HEAD=nvfp4` remains the optimal default.
+
+#### Live `:8892` Before (`Arm A`: V1 + USB PLE) vs After (`Post-Opt`: V2 MoE + Local NVMe `--ple-dir` + 32 GB SSD + `PREFILL_DECODE_STEPS=2`)
+
+Cold prefix cache after clean restart (`MAX_BATCH=2`, `DFLASH2_FMT=mxfp8`, `DRAFT_LM_HEAD=nvfp4`, `CONTEXT_COPY=1`, `PLE mincore_pages=0`, `mem_avail_gib=56.98`):
+
+| Workload | Metric | `Arm A` (V1 + USB PLE) | `Post-Opt` (V2 + NVMe + PDS=2) | Delta | `Avg Acc A -> P` / Greedy Parity |
+|---|---|---:|---:|---:|---|
+| **`P5_long8k_reason_t1`** (`8,949` tok) | `prefill_s` | `4.63 s` | **`3.39 s`** | **`-26.64%`** | TTFT |
+| **`P5_long8k_reason_t1`** (`8,949` tok) | `pf_tok/s` | `1,934.7` | **`2,637.1`** | **`+36.31%`** | Cold `8,949` tok |
+| `P1_code_greedy` (`T=0`, `off`) | `dec_tps` | `127.52` | **`132.66`** | **`+4.03%`** | `4.47 -> 4.47` / **EXACT** |
+| `P2_zhtw_reason_t1` (`T=1.0`, `low`) | `dec_tps` | `66.90` | **`69.71`** | **`+4.20%`** | `1.37 -> 1.37` / `T=1.0` |
+| `P3_code_edit_t0` (`T=0`, `low`) | `dec_tps` | `191.46` | **`194.71`** | **`+1.70%`** | `6.88 -> 6.88` / **EXACT** |
+| `P4_verbatim_copy_off` (`T=0`, `off`) | `dec_tps` | `195.87` | **`199.26`** | **`+1.73%`** | `6.96 -> 6.96` / **EXACT** |
+| `P5_long8k_reason_t1` (`T=1.0`, `low`) | `dec_tps` | `165.12` | **`167.40`** | **`+1.38%`** | `6.17 -> 6.17` / `T=1.0` |
+| `P6_b2_mixed` (`B=2`, `T=0`, `off`) | `agg_tps` | `107.08` | **`112.98`** | **`+5.51%`** | `2.93 -> 2.93` / **EXACT** |
+| `P7_b2_dual_reason_t1` (`B=2`, `T=1.0`) | `agg_tps` | `94.15` | **`99.86`** | **`+6.06%`** | `1.30 -> 1.30` / `T=1.0` |
+
+Verification (after final `.py`/`.sh` edits): **269/269** `sm_121a` kernels (`test_m0_qwen4.TestM0Qwen4.test_02_sm121a_zero_spill_audit`: `71.806s`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); `test_mxfp8_moe_qwen4.py` (`5/5`, `97.181s`, incl. Qwen4-dim `tile_m=128` 0-ULP parity & `t128` spill audits) PASS; `test_server_qwen4.py` (`14/14`, `143.804s`) PASS; `test_context_copy_dflash2_qwen4.py` (`5/5`, `77.727s`) & `test_dflash2_qwen4.py` (`18/18`, `88.254s`) passed on `3bf4dac`; real 40L parity (`test_parity_real_qwen4.py` `3/3` MXFP8 & NVFP4 + Gate 3) verified at `v0.10.1` (`cfcd268`) plus live `:8892` 40L `P1..P7` greedy `EXACT` parity and `PLE mincore_pages = 0` after all `v0.11.0` edits.
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep

@@ -766,23 +766,34 @@ def _append_step_tokens(
   return added, False
 
 
-class ContextCopyIndex:
-  """Incremental 3-gram suffix index over a slot's committed history for lossless copy speculation."""
+_CONTEXT_COPY_NGRAM: int = 6
+_CONTEXT_COPY_MIN_MATCH: int = 10
 
-  def __init__(self, max_bucket: int = 8, max_match_scan: int = 32, max_window: int = 32768):
+
+class ContextCopyIndex:
+  """Incremental k-gram suffix index over a slot's committed history for lossless copy speculation."""
+
+  def __init__(
+    self,
+    max_bucket: int = 16,
+    max_match_scan: int = 32,
+    max_window: int = 32768,
+    ngram: int = _CONTEXT_COPY_NGRAM,
+  ):
     self._max_bucket = max(1, int(max_bucket))
     self._max_match_scan = max(4, int(max_match_scan))
     self._max_window = max(64, int(max_window)) if (max_window is not None and int(max_window) > 0) else 0
+    self._ngram = max(3, int(ngram))
     self._tokens: list[int] = []
     self._base_offset: int = 0
     self._head_sig: tuple[int, ...] = ()
-    self._idx3: dict[tuple[int, int, int], deque[int]] = {}
+    self._idx: dict[tuple[int, ...], int | deque[int]] = {}
 
   def reset(self) -> None:
     self._tokens.clear()
     self._base_offset = 0
     self._head_sig = ()
-    self._idx3.clear()
+    self._idx.clear()
 
   def sync(self, history: list[int]) -> None:
     n_cur = len(self._tokens)
@@ -815,51 +826,85 @@ class ContextCopyIndex:
     if not self._head_sig and len(self._tokens) >= 3:
       self._head_sig = (self._tokens[0], self._tokens[1], self._tokens[2])
     toks = self._tokens
-    idx3 = self._idx3
+    idx = self._idx
     mb = self._max_bucket
-    for pos in range(max(3, start + 1), len(toks) + 1):
-      key = (toks[pos - 3], toks[pos - 2], toks[pos - 1])
-      b = idx3.get(key)
-      if b is None:
-        b = deque(maxlen=mb)
-        idx3[key] = b
-      b.append(pos)
+    k = self._ngram
+    if k == 6:
+      for pos in range(max(6, start + 1), len(toks) + 1):
+        key: tuple[int, ...] = (
+          toks[pos - 6],
+          toks[pos - 5],
+          toks[pos - 4],
+          toks[pos - 3],
+          toks[pos - 2],
+          toks[pos - 1],
+        )
+        b = idx.get(key)
+        if b is None:
+          idx[key] = pos
+        elif type(b) is int:
+          idx[key] = deque((b, pos), maxlen=mb) if mb > 1 else pos
+        else:
+          b.append(pos)
+    else:
+      for pos in range(max(k, start + 1), len(toks) + 1):
+        key = tuple(toks[pos - k : pos])
+        b = idx.get(key)
+        if b is None:
+          idx[key] = pos
+        elif type(b) is int:
+          idx[key] = deque((b, pos), maxlen=mb) if mb > 1 else pos
+        else:
+          b.append(pos)
 
-  def query(self, history: list[int], anchor: int, min_match: int = 3, max_cont: int = 7) -> tuple[int, list[int]]:
+  def query(
+    self,
+    history: list[int],
+    anchor: int,
+    min_match: int = _CONTEXT_COPY_MIN_MATCH,
+    max_cont: int = 7,
+  ) -> tuple[int, list[int]]:
     """Return (best_match_len, continuation_tokens[:max_cont]) ending with suffix history + [anchor]."""
     self.sync(history)
     toks = self._tokens
     n = len(toks)
-    if n < 2 or max_cont <= 0:
+    k = self._ngram
+    if n < (k - 1) or max_cont <= 0:
       return 0, []
     anc = int(anchor)
-    bucket = self._idx3.get((toks[-2], toks[-1], anc))
-    if not bucket:
+    if k == 6:
+      key: tuple[int, ...] = (toks[n - 5], toks[n - 4], toks[n - 3], toks[n - 2], toks[n - 1], anc)
+    else:
+      key = (*toks[n - k + 1 :], anc)
+    bucket = self._idx.get(key)
+    if bucket is None:
       return 0, []
+    candidates: tuple[int, ...] | typing.Iterator[int] = (bucket,) if type(bucket) is int else reversed(bucket)
+    eff_min_match = max(k, int(min_match))
     best_len = 0
     best_rank = (-1, -1, -1)
     best_cont: list[int] = []
     scan_lim = min(self._max_match_scan, n + 1)
-    for pos in reversed(bucket):
+    for pos in candidates:
       if pos >= n:
         continue
       avail = min(max_cont, n - pos)
       if avail < 2:
         continue
-      mlen = 3
-      hi_idx = pos - 4
-      ctx_idx = n - 3
+      mlen = k
+      hi_idx = pos - k - 1
+      ctx_idx = n - k
       while mlen < scan_lim and hi_idx >= 0 and ctx_idx >= 0 and toks[hi_idx] == toks[ctx_idx]:
         mlen += 1
         hi_idx -= 1
         ctx_idx -= 1
-      if mlen < min_match:
+      if mlen < eff_min_match:
         continue
-      rank = (1 if (mlen >= 4 and avail >= 3) else 0, mlen, min(avail, 3))
+      rank = (int(avail == max_cont), mlen, avail)
       if rank > best_rank:
         best_rank = rank
         best_len = mlen
-        best_cont = [toks[pos + k] for k in range(avail)]
+        best_cont = [toks[pos + j] for j in range(avail)]
         if mlen >= scan_lim and avail >= max_cont:
           break
     return best_len, best_cont
@@ -7054,27 +7099,17 @@ class Qwen4TinygradModel:
         self.ple_storage.cancel_spec_prefetch()
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
-    copy_modes: list[int] = [0] * b_eff
-    copy_conts: list[list[int]] = [[] for _ in range(b_eff)]
-    if self.use_context_copy and cur_tv_i >= 4:
-      max_copy_cont = max(1, cur_tv_i - 1)
-      for r in range(n_act):
+    copy_conts: list[list[int]] = []
+    if self.use_context_copy:
+      for r, sid in enumerate(slot_ids):
         if padded_anchors[r] < 0:
-          continue
-        sid = padded_sids[r]
-        idx_c = self._copy_indices.get(sid)
-        if idx_c is None:
-          idx_c = ContextCopyIndex()
-          self._copy_indices[sid] = idx_c
-        mlen, cont = idx_c.query(self.token_histories[sid], padded_pends[r], min_match=3, max_cont=max_copy_cont)
-        if mlen >= 4 and len(cont) >= min(3, max_copy_cont):
-          copy_modes[r] = 2
-          copy_conts[r] = cont
-        elif cur_tv_i >= 8 and mlen >= 3 and len(cont) >= 2:
-          copy_modes[r] = 1
-          copy_conts[r] = cont
-    any_copy = any(copy_modes[r] > 0 for r in range(n_act))
-    all_bypass = bool(self.use_context_copy and n_act > 0 and all(copy_modes[r] == 2 for r in range(n_act)))
+          break
+        cont = self._context_copy_continuation(sid, padded_pends[r], cur_tv_i - 1)
+        if cont is None:
+          break
+        copy_conts.append(cont)
+    # A partial batch still pays for drafting every slot. Keep its GPU chain intact.
+    all_bypass = n_act > 0 and len(copy_conts) == n_act
 
     want_ple_spec = bool(
       (not is_res_ple)
@@ -7087,7 +7122,7 @@ class Qwen4TinygradModel:
     )
     can_chain_vpre = bool(
       is_native_tree
-      and (not any_copy)
+      and (not all_bypass)
       and can_dev_acc
       and n_pad == 0
       and v_runner is not None
@@ -7168,11 +7203,9 @@ class Qwen4TinygradModel:
           walks, tmeta_raw = dt_out
           cids_np = None
           cprobs_np = None
-        if any_copy or n_pad > 0:
+        if n_pad > 0:
           cand_arr = np.array(walks[:, :cur_tv_i], dtype=np.int32, copy=True)
           tmeta_arr = np.array(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32, copy=True)
-          if any_copy and cprobs_np is not None:
-            cprobs_np = np.array(cprobs_np, copy=True)
         else:
           cand_arr = (
             walks if (walks.shape == (b_eff, cur_tv_i) and walks.dtype == np.int32 and walks.flags.c_contiguous)
@@ -7182,23 +7215,6 @@ class Qwen4TinygradModel:
             tmeta_raw if (tmeta_raw.shape == (b_eff, cur_tv_i, 4) and tmeta_raw.dtype == np.int32 and tmeta_raw.flags.c_contiguous)
             else np.ascontiguousarray(tmeta_raw[:, :cur_tv_i, :4], dtype=np.int32)
           )
-        if any_copy:
-          for r in range(n_act):
-            if copy_modes[r] == 2:
-              cand_arr[r], tmeta_arr[r] = _build_copy_linear_tree(padded_pends[r], copy_conts[r], cur_tv_i)
-              if cprobs_np is not None:
-                cprobs_np[r, :, :] = 0.0
-              if is_native_tree and can_dev_acc:
-                df.zero_draft_tree_cprobs_nodes(b_eff, cur_tv_i - 1, r, start_node=0)
-            elif copy_modes[r] == 1:
-              n_graft = _graft_copy_branch_into_tree(cand_arr[r], tmeta_arr[r], copy_conts[r])
-              if n_graft <= 0:
-                copy_modes[r] = 0
-              else:
-                if cprobs_np is not None:
-                  cprobs_np[r, 4:, :] = 0.0
-                if is_native_tree and can_dev_acc:
-                  df.zero_draft_tree_cprobs_nodes(b_eff, cur_tv_i - 1, r, start_node=4)
         if n_pad > 0:
           cand_arr[n_act:, :] = 0
           tmeta_arr[n_act:, :, :] = 0
@@ -7231,10 +7247,7 @@ class Qwen4TinygradModel:
       if prepacked_acc_params is not None:
         acc_params = prepacked_acc_params
       else:
-        has_q_flags = [
-          0 if (t_r <= 0.0 or copy_modes[r] == 2) else (2 if copy_modes[r] == 1 else 1)
-          for r, t_r in enumerate(padded_temps)
-        ]
+        has_q_flags = [int(t_r > 0.0 and not all_bypass) for t_r in padded_temps]
         acc_params = self._pack_dflash2_accept_params(
           padded_sids, padded_anchors, padded_temps, padded_top_ps, padded_min_ps, padded_top_ks,
           padded_acc_seeds, has_q_flags,
@@ -7297,13 +7310,9 @@ class Qwen4TinygradModel:
         self._invalidate_slot_last_hx(sid)
         emitted_by_slot[sid] = emitted
         acc_by_slot[sid] = n_acc
-        if copy_modes[r] == 2:
+        if all_bypass:
           self.context_copy_bypass_steps += 1
           self.context_copy_accepted += n_acc
-        elif copy_modes[r] == 1:
-          self.context_copy_hybrid_steps += 1
-          self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
-          self.context_copy_hybrid_total_accepted += n_acc
 
       ti0 = time.perf_counter()
       df.record_ring_update(padded_sids, padded_anchors, padded_nkeeps)
@@ -7430,13 +7439,12 @@ class Qwen4TinygradModel:
         p.get("seen_tokens"),
         top_k_out,
         slot_rngs[r],
-        cand_ids=(None if copy_modes[r] == 2 else (cids_np[r] if cids_np is not None else None)),
-        cand_probs=(None if copy_modes[r] == 2 else (cprobs_np[r] if cprobs_np is not None else None)),
+        cand_ids=(cids_np[r] if cids_np is not None else None),
+        cand_probs=(cprobs_np[r] if cprobs_np is not None else None),
         alt_temperature=alt_r,
         in_thinking=in_thk_r,
         think_close_id=tc_r,
         think_open_id=to_r,
-        q_node_limit=(4 if copy_modes[r] == 1 else None),
       )
       anchor = padded_anchors[r]
       n_keep = n_acc + 1
@@ -7454,13 +7462,9 @@ class Qwen4TinygradModel:
       self._slot_mtp_synced_pos[sid] = -1
       emitted_by_slot[sid] = emitted
       acc_by_slot[sid] = n_acc
-      if copy_modes[r] == 2:
+      if all_bypass:
         self.context_copy_bypass_steps += 1
         self.context_copy_accepted += n_acc
-      elif copy_modes[r] == 1:
-        self.context_copy_hybrid_steps += 1
-        self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
-        self.context_copy_hybrid_total_accepted += n_acc
 
     ti0 = time.perf_counter()
     do_sync = bool(sync_commit or not self.use_cuda_graph)
@@ -7491,20 +7495,19 @@ class Qwen4TinygradModel:
   def clear_context_copy_index(self, slot: int) -> None:
     self._copy_indices.pop(int(slot), None)
 
-  def peek_context_copy_tv(self, slot: int, anchor: int, *, strict: bool = False) -> int:
-    """Return 8 when context copy qualifies for Mode A (or Mode B when strict=False) at cur_tv=8, else 4."""
+  def _context_copy_continuation(self, slot: int, anchor: int, width: int) -> list[int] | None:
     if not self.use_context_copy or slot < 0 or slot >= len(self.token_histories):
-      return 4
+      return None
     idx_c = self._copy_indices.get(slot)
     if idx_c is None:
       idx_c = ContextCopyIndex()
       self._copy_indices[slot] = idx_c
-    mlen, cont = idx_c.query(self.token_histories[slot], int(anchor), min_match=3, max_cont=7)
-    if mlen >= 4 and len(cont) >= 3:
-      return 8
-    if (not strict) and mlen >= 3 and len(cont) >= 2:
-      return 8
-    return 4
+    _, cont = idx_c.query(self.token_histories[slot], anchor, max_cont=width)
+    return cont if len(cont) == width else None
+
+  def peek_context_copy_tv(self, slot: int, anchor: int, *, strict: bool = False) -> int:
+    """Return 8 when a history match can fill the wider verifier."""
+    return 8 if self._context_copy_continuation(slot, anchor, 7) is not None else 4
 
   def dflash2_decode_step(
     self,

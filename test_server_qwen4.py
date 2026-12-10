@@ -3084,6 +3084,56 @@ class TestQwen4ServerHTTP(unittest.TestCase):
     eng_b2._step_active()
     self.assertEqual(m_b2.batch_tv_calls, [4, 8])
 
+    # 6. _terminate_tinygrad_worker_pool(disable_future=False) preserves PARALLEL and main() passes bool(args.warmup)
+    sub_nofut_code = (
+      "import tinygrad.engine.worker as tg_worker\n"
+      "from tinygrad.engine.worker import get_worker_pool\n"
+      "from tinygrad.helpers import PARALLEL\n"
+      "from server_qwen4 import _terminate_tinygrad_worker_pool\n"
+      "p = get_worker_pool()\n"
+      "if p is not None: p.apply(abs, (-1,))\n"
+      "_terminate_tinygrad_worker_pool(disable_future=False)\n"
+      "assert tg_worker.worker_pool is None, 'pool still active after terminate'\n"
+      "assert PARALLEL.value > 0, f'PARALLEL.value disabled unexpectedly: {PARALLEL.value}'\n"
+    )
+    sub_nf = subprocess.Popen(
+      [sys.executable, "-c", sub_nofut_code],
+      cwd=str(repo_dir),
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      text=True,
+      start_new_session=True,
+    )
+    try:
+      rc_nf = sub_nf.wait(timeout=5.0)
+      self.assertEqual(rc_nf, 0, f"disable_future=False test failed: {sub_nf.stderr.read() if sub_nf.stderr else ''}")
+    finally:
+      if sub_nf.poll() is None:
+        os.killpg(sub_nf.pid, signal.SIGKILL)
+        sub_nf.wait(timeout=5.0)
+
+    import server_qwen4 as srv_mod
+    for cli_flag, exp_disable in (("--no-warmup", False), ("--warmup", True)):
+      fake_model = _StubModel()
+      fake_eng = mock.MagicMock()
+      fake_eng.use_mtp = False
+      fake_eng.use_dflash2 = False
+      fake_eng.dflash2_adaptive_tv = False
+      fake_eng.dflash2_tree = False
+      fake_eng.prefill_decode_steps = 1
+      fake_eng.max_reasoning_effort = None
+      fake_eng.default_max_thinking_tokens = None
+      with (
+        mock.patch.object(sys, "argv", ["server_qwen4.py", "--model", str(repo_dir), cli_flag]),
+        mock.patch.object(srv_mod, "load_qwen4_with_tokenizer", return_value=(tok, fake_model)),
+        mock.patch.object(srv_mod, "Qwen4ServerEngine", return_value=fake_eng),
+        mock.patch.object(srv_mod, "create_http_server", return_value=mock.MagicMock()),
+        mock.patch.object(srv_mod, "serve_http_until_exit", return_value=0),
+        mock.patch.object(srv_mod, "_terminate_tinygrad_worker_pool") as m_term_main,
+      ):
+        srv_mod.main()
+      m_term_main.assert_called_once_with(disable_future=exp_disable)
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

@@ -2816,7 +2816,7 @@ def main() -> None:
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:
     engine.warmup()
-  _terminate_tinygrad_worker_pool(disable_future=True)
+  _terminate_tinygrad_worker_pool(disable_future=bool(args.warmup))
   engine.start()
 
   srv = create_http_server(args.host, args.port, engine)

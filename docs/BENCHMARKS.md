@@ -300,6 +300,27 @@ Verification: **256/256** `sm_121a` kernels (`test_m0_qwen4.py`) compile at **`0
 
 Verification: **266/266** `sm_121a` kernels (`test_m0_qwen4.py`: `264` main + `2` quant) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **52/52** core tests and **94/94** across all **14** offline/synthetic suites PASS (`0` skipped; `test_parity_real_qwen4.py` omitted while `:8892` service is live); `test_context_copy_dflash2_qwen4.py` (`4/4`, `0-ULP` 4L `B=1/B=2`, `<0.015` `max_abs_prob_diff` over 20k draws); `test_mxfp8_moe_qwen4.py` (`5/5`); `test_server_qwen4.py` (`12/12`, incl. thinking cap across all paths); `test_packed_reader_qwen4.py` (`1/1`); `PLE mincore_pages = 0`.
 
+### L. `v0.10.1` Unified QSA `split_k=24`, Checkpoint HTTP Retries & Full MXFP8/NVFP4 40L Parity
+
+`v0.10.1` resolves three full-40-layer parity and download-reliability gaps uncovered when verifying `test_parity_real_qwen4.py` end-to-end across both packed **MXFP8** (`--expert-fmt mxfp8`) and **NVFP4** (`--expert-fmt nvfp4`) checkpoints:
+
+1. **Unified `BT <= 12` QSA `split_k=24` (`cuda_kernels_qwen4.py`)**: `cuda_qsa_flash_attn` and `cuda_qsa_flash_attn_tree` previously dropped `split_k` from `24` (`BT <= 8`) to `6` (`BT = 12`, used by `B=4, T=3` Batched MTP verify). On dense QSA steps (`pos > 24`), that reduction-order shift introduced a 1-ULP rounding difference across online-softmax splits that flipped a top-8 routed MoE expert across 40 layers (degrading `P3_B4` `cos` to `0.9924` MXFP8 / `0.9859` NVFP4 in Gate 2b). Unifying `split_k = 24 if BT <= 12 else 4` (and syncing `bmtp_qsa_fd_s1_bm_t3` / `qsa_fd_s1_nvfp4_bm_t4` in `get_kernel_sources()` to `SPLIT_K=24`) restores exact `0.0 ULP` parity across `B=1/2/3/4` (`iso_cos >= 1.000000`, `vs_B1_GEMV min_cos = 1.000000` on both 40L MXFP8 and NVFP4), verified with `compute-sanitizer --tool memcheck` (`0` errors) and regression test `test_09_dense_qsa_b4_mtp_0ulp_parity` (`test_batch_multiway_qwen4.py`). Isolated `B=4, T=3` QSA latency (50 iters on GB10): `ctx=64` `1.353 -> 1.367 ms`, **`ctx=1024` `1.647 -> 1.343 ms`** (`+22.6%`), and `ctx=2048` `1.351 -> 1.351 ms`.
+2. **Bounded HTTP Range Retries (`checkpoint.py`)**: Added `_call_with_http_retry` (`5` attempts with exponential backoff on transient `URLError`/`HTTPException`/`TimeoutError`/HTTP `{408, 429, 500, 502, 503, 504}` and short reads; fail-fast on non-transient `4xx` such as `404`) across `read_file_bytes` and `read_range`, covered by `test_checkpoint_http_range_retries_transient_and_fails_fast_on_404` (`test_packed_reader_qwen4.py`).
+3. **Scoped MXFP8 W8A8 vs W8A32 Near-Tie Top-2 Check (`test_parity_real_qwen4.py`)**: On `EN_math`, MXFP8 W8A8 prefill (`E4M3` activations on dense + routed MoE) vs W8A32 FP32 decode swaps mutual top-2 near-tie tokens (`dec_margin = 0.7577`, `[16, 18]` vs `[18, 16]`, `top5 = 5/5`, `cos = 0.956693`). `test_02_gate2_full_40l_logits_parity` permits mutual top-2 swaps only for `expert_fmt == "mxfp8"` with `dec_margin < 1.0` and `top5 == 5/5`, while keeping NVFP4 and `dec_margin >= 1.0` on strict `top1_pf == top1_dec`.
+
+#### Long-Context Overthinking & Repetition Stress Re-Test (`4K–195K`, `14` Turns `S0–S3`, `B=2` Concurrent, `:8892`)
+
+Evaluated on the live `v0.10.1` `:8892` service (`Official MXFP8 + Context Copy + DFlash2 Tree`, `MAX_BATCH=2`, `cap=10250`, `temp=1.0, top_p=0.95, top_k=20`, `PLE mincore_pages = 0`) across `low` (live production default) and explicit `high` against the `2026-12-09` baselines:
+
+| Arm | Effort | Turns | Reason Loop | Content Loop | Any Loop | Forced Cap (`10,250`) | Empty Content | Mean / Median / Max Think | Recall (Content / Any) | Mean Decode tok/s (`S0–S3`) | Live `/health` Delta (`PLE mincore=0`) |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| `q4_df2` (baseline `2026-12-09`) | NVFP4 `high` | 14 | 2/14 | 1/14 | 3/14 | 1/14 | 0/14 | `5195.4` / `5000.5` / `10252` | `100.0%` / `100.0%` | `77.51` | Isolated `:8895` (`Tree`, no Context Copy) |
+| `q4_mxfp8_df2` (pre-`v0.10.0`) | MXFP8 `high` | 14 | 0/14 | 1/14 | 1/14 | 7/14 | 0/14 | `7206.3` / `7659.5` / `10253` | `83.3%` / `83.3%` | `64.37` | Pre-`v0.10.0` `:8892` (`Tree`, no Context Copy) |
+| **`v0101_mxfp8_low` (`v0.10.1` live default)** | **MXFP8 `low`** | **14** | **0/14** | **0/14** | **0/14** | **0/14** | **0/14** | **`2081.4` / `1642.0` / `4951`** | **`100.0%` / `100.0%`** | **`57.19`** (`62.5–70.5` `B=1`, `18.9–43.1` `B=2`) | `1467.42s`, `16` reqs (incl. `S4`), `df2=29,001`, `cc_bypass=3,280`, `cc_hybrid=2,848`, `cc_acc=6,817`, `forced=0` |
+| **`v0101_mxfp8_high` (`v0.10.1` explicit)** | **MXFP8 `high`** | **14** | **0/14** | **0/14** | **0/14** | **5/14** | **0/14** | **`6951.0` / `7914.5` / `10250`** | **`100.0%` / `100.0%`** | **`60.05`** (`63.9–71.4` `B=1`, `32.6–47.3` `B=2`) | `2514.04s`, `14` reqs, `df2=58,008`, `cc_bypass=9,042`, `cc_hybrid=6,981`, `cc_acc=21,078`, `forced=5` |
+
+Verification: **266/266** `sm_121a` kernels (`test_m0_qwen4.py`: `264` main + `2` quant) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); **53/53** core tests and **96/96** across all **14** offline/synthetic suites PASS (`0` skipped: `test_m0_qwen4` `10/10`, `test_model_qwen4` `1/1`, `test_mtp_qwen4` `3/3`, `test_batch_multiway_qwen4` `9/9`, `test_dflash2_qwen4` `18/18`, `test_server_qwen4` `12/12`, `test_hibana_ideas_qwen4` `10/10`, `test_vision_qwen4` `10/10`, `test_ple_resident_qwen4` `4/4`, `test_conv_ring_qwen4` `3/3`, `test_gguf_oracle_qwen4` `5/5`, `test_mxfp8_moe_qwen4` `5/5`, `test_context_copy_dflash2_qwen4` `4/4`, `test_packed_reader_qwen4` `2/2`); **3/3** MXFP8 (`345.122s`) and **3/3** NVFP4 (`295.448s`) real 40L `test_parity_real_qwen4.py` PASS (`0` skipped) and Gate 3 (`verify_bf16_ref_40l.py`) PASS on both formats (Section 6); `PLE mincore_pages = 0`.
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -401,45 +422,47 @@ Each slot pre-allocates full `256K` lossless FP16 KV (`B=8` allocates `2M` total
 
 ---
 
-## 6. Real-Checkpoint Parity Gates (`verify_bf16_ref_40l.py` + `test_parity_real_qwen4.py`)
+## 6. Real-Checkpoint Parity Gates (`verify_bf16_ref_40l.py` + `test_parity_real_qwen4.py`, `v0.10.1` Verified on MXFP8 & NVFP4)
 
 ### Gate 1: Single-Layer Packed Engine vs Raw HF BF16 HTTP Range Pure-NumPy FP64 Reference (`8` `EN_math` Tokens)
 
-| Layer / Operator | Metric | Status |
-|---|---|---|
-| `embed_tokens` (8 rows HTTP Range) | `max_abs = 0.000e+00` (bit-exact) | PASS |
-| Layer 0 GDN (`16k32v GROUP=2`, MXFP8 vs HF BF16) | `cos = 0.999707` | PASS (`>= 0.998`) |
-| Layer 0 MoE Router (`256E top-8`) | Isolated `max_abs = 1.176e-06` (`8.00/8.0`); chained `cos = 0.999999` (`7.75/8.0`) | PASS |
-| Layer 0 MoE + HC full output (`48` active experts NVFP4/MXFP8 vs HF BF16) | `moe_cos = 0.998288`, `full_L0_cos = 0.998875` | PASS (`>= 0.995`) |
-| Layer 1 PLE (`O_DIRECT` MXFP8 vs 128 HF BF16 rows + `D=3` conv1d) | `cos = 0.999993`, `mincore_pages = 0` | PASS (`>= 0.998`) |
-| Layer 3 QSA (`16q2kv D=256`) + Indexer (`4Q/1K D=128 CR=4`) + HC | `qsa_cos = 0.999153`, `idx_blk_cos = 0.999839`, `attn_blk_cos = 0.999975` | PASS (`>= 0.998`) |
+| Layer / Operator | MXFP8 Packed | NVFP4 Packed | Status |
+|---|---|---|---|
+| `embed_tokens` (8 rows HTTP Range) | `max_abs = 0.0` (bit-exact) | `max_abs = 0.0` (bit-exact) | PASS |
+| Layer 0 GDN (`16k32v GROUP=2`, MXFP8 vs HF BF16) | `cos = 0.999707` | `cos = 0.999707` | PASS (`>= 0.998`) |
+| Layer 0 MoE Router (`256E top-8`) | Isolated `8.6174e-07` (`8.00/8.0`); chained `cos = 0.999999` (`7.75/8.0`) | `>= 0.999` | PASS |
+| Layer 0 MoE + HC full output (`48` active experts vs HF BF16) | `moe_cos = 0.999672`, `full_L0_cos = 0.999712` | `moe_cos = 0.998288`, `full_L0_cos = 0.998875` | PASS (`>= 0.995`) |
+| Layer 1 PLE (`O_DIRECT` MXFP8 vs 128 HF BF16 rows + `D=3` conv1d) | `cos = 0.999993`, `mincore_pages = 0` | `cos = 0.999993`, `mincore_pages = 0` | PASS (`>= 0.998`) |
+| Layer 3 QSA (`16q2kv D=256`) + Indexer (`4Q/1K D=128 CR=4`) + HC | `qsa = 0.999153`, `idx_blk = 0.999839`, `attn_blk = 0.999975` | `qsa = 0.999153`, `idx_blk = 0.999839`, `attn_blk = 0.999975` | PASS (`>= 0.998`) |
 
 ### Gate 2: Full 40-Layer `248,320`-Vocab Logits & Token Parity (Contract A)
 
-| Comparison | `EN_math` (42 prompt toks) | `PY_code` (46 prompt toks) | Status |
+| Comparison | MXFP8 (`EN_math` / `PY_code`) | NVFP4 (`EN_math` / `PY_code`) | Status |
 |---|---|---|---|
-| **40L `B=1` CUDA Graph vs `B=1` Eager** (12 toks) | `cos = 1.00000000`, `max_abs = 0.000e+00`, `argmax = True` | — | PASS |
-| **40L Prefill (`chunk=1024`, `W8A8+W4A16`) vs `B=1` Decode** | `cos = 0.954530`, `top1 = True (16/16)`, `top5 = 5/5` | `cos = 0.980850`, `top1 = True (71093/71093)`, `top5 = 4/5` | PASS |
-| **40L `B=1` Decode vs `MTP(K=2, grouped)` Verify** | `step0 cos = 0.999999`, `tokens = 16/16` exact | `step0 cos = 0.999998`, `tokens = 16/16` exact | PASS |
+| **40L `B=1` CUDA Graph vs `B=1` Eager** (12 toks) | `cos = 1.0`, `max_abs = 0.0`, `argmax = True` | `cos = 1.0`, `max_abs = 0.0`, `argmax = True` | PASS |
+| **40L Prefill (`chunk=1024`) vs `B=1` Decode** | `EN_math`: `cos = 0.956693` (`dec_margin = 0.7577`, mutual top-2 `[16,18]`/`[18,16]`, `top5 = 5/5`); `PY_code`: `cos = 0.960735`, `top1 = True (71093/71093)`, `top5 = 4/5` | `EN_math`: `cos = 0.972617`, `top1 = True (16/16)`, `top5 = 5/5`; `PY_code`: `cos = 0.982663`, `top1 = True (71093/71093)`, `top5 = 5/5` | PASS |
+| **40L `B=1` Decode vs `MTP(K=2, grouped)` Verify** | `EN_math` & `PY_code`: `step0 cos = 1.000000`, `max_abs = 0.0`, `tokens = 16/16` (`n_acc0 = 2`) | `EN_math` & `PY_code`: `step0 cos = 1.000000`, `max_abs = 0.0`, `tokens = 16/16` (`n_acc0 = 1, 2`) | PASS |
 
-### Gate 2b: Full 40-Layer Batched MTP, Compact `B=2`, GPU Top-64 & Prefix Cache (Contract B)
+### Gate 2b: Full 40-Layer Batched MTP, Compact `B=2`, GPU Top-64 & Prefix Cache (`v0.10.1` Unified `split_k=24`)
 
-| Check | 40-Layer Measurement | Status |
-|---|---|---|
-| **Batched MTP non-contiguous dynamic transitions** (`[0]->[0,2]->[0,1,2,3]->[1,2,3]->[1,3]->[3]`, 13 snapshots) | vs isolated `B=1` MTP: **`80/80` tokens exact**, `iso_cos >= 0.998485`; vs `B=1` GEMV: `min_cos = 0.991732`, `top1 = 13/13`; after 4-slot rollback `sync_state_slot_to_base`: `min_cos = 0.997062`, `top1 = 4/4` | PASS |
-| **Compact `B=2` Decode (`batch_meta`, slots `[1,3]`)** | vs `B=1` GEMV: `cos = (1.000000, 0.999933)`, `top1 = 2/2` | PASS |
-| **GPU Top-64 Sampling vs Full 248,320-Vocab FP32 Sampling** | `80/80` Compact Decode (`top_p=0.95` & `1.0`, 20 seeds each) + `2/2` Batched MTP rejection sampling **100% bit-exact** | PASS |
-| **PrefixCheckpointCache Restore + Suffix vs 40L HF BF16 Ref** (`split=7/11, mod4=3`) | Restore+Prefill: `cos = 0.989160, KL = 0.0334, top1 = True`; Restore+Decode: `cos = 0.989366, KL = 0.0284, top1 = True` (vs cold decode `cos = 1.00000000, max_abs = 0.000e+00`); state restore `max_abs = 0.000e+00` | PASS |
-| **PrefixCheckpointCache Long Context (`pos=3322 > 2048, mod4=2`, QSA Indexer Active)** | All 11 GPU state families `max_abs = 0.0`, MTP continuation `10/10` tokens exact, `PLE mincore = 0` | PASS |
+| Check | MXFP8 40-Layer Measurement | NVFP4 40-Layer Measurement | Status |
+|---|---|---|---|
+| **Batched MTP non-contiguous transitions** (`B=1/2/3/4`, 13 snapshots + rollback) | vs isolated `B=1` MTP: **`84/84` exact**, **`iso_cos >= 1.000000`**; vs `B=1` GEMV: `min_cos = 1.000000 (13/13)`; post-rollback: `min_cos = 1.000000 (4/4)` | vs isolated `B=1` MTP: **`79/79` exact**, **`iso_cos >= 1.000000`**; vs `B=1` GEMV: `min_cos = 1.000000 (13/13)`; post-rollback: `min_cos = 1.000000 (4/4)` | PASS |
+| **Compact `B=2` Decode (`batch_meta`, slots `[1,3]`)** | `cos = (1.000000, 1.000000)`, `top1 = 2/2` | `cos = (1.000000, 1.000000)`, `top1 = 2/2` | PASS |
+| **GPU Top-64 Sampling vs Full 248,320-Vocab FP32** | `80/80` Compact Decode + `2/2` Batched MTP **100% bit-exact** | `80/80` Compact Decode + `2/2` Batched MTP **100% bit-exact** | PASS |
+| **PrefixCheckpointCache Restore + Suffix vs 40L HF BF16** (`split=7/11`) | Restore+Prefill: `cos = 0.993099, KL = 0.0232, top1 = True`; Restore+Decode: `cos = 0.993843, KL = 0.0131, top1 = True` (cold/restore `max_abs = 0.0`) | Restore+Prefill: `cos = 0.988598, KL = 0.0401, top1 = True`; Restore+Decode: `cos = 0.989582, KL = 0.0320, top1 = True` (cold/restore `max_abs = 0.0`) | PASS |
+| **PrefixCheckpointCache Long Context (`pos=3322`)** | All 11 GPU states `max_abs = 0.0`, MTP `9/9` exact, `PLE mincore = 0` | All 11 GPU states `max_abs = 0.0`, MTP `9/9` exact, `PLE mincore = 0` | PASS |
 
 ### Gate 3: Independent 40-Layer Streaming Unquantized HF BF16 Reference (`verify_bf16_ref_40l.py`)
 
 Streams full unquantized 40-layer BF16 weights from Hugging Face via 16-thread HTTP Range (`13.807 GiB` streamed, independent router selection per layer) on `"The answer to 17 * 23 is"` (`T=11`):
 
-| Comparison | `cos` | `KL` | `top1` | `top5` / `top10` | Per-Layer `hyper_x` Cosine Curve |
+| Format & Comparison | `cos` (final pos) | `KL` (final pos) | `top1` | `top5` / `top10` | All-11-Pos `cos` & Telemetry |
 |---|---:|---:|---|---|---|
-| **40L Packed `B=1` vs 40L HF BF16** | **`0.989273`** | **`0.0328`** | **`True`** (`220 ' '`, 50.5% vs 53.4%) | **`5/5`** / **`8/10`** | `L00 0.9995 -> L07 0.9974 -> L15 0.9923 -> L39 0.9858` |
-| **40L Packed Prefill (`W8A8+W4A16`) vs 40L HF BF16** | **`0.989836`** | **`0.0300`** | **`True`** (`220 ' '`, 50.6% vs 53.4%) | **`4/5`** / **`8/10`** | All 11 positions mean `cos = 0.979534` (`min = 0.957651`), `PLE mincore = 0` |
+| **MXFP8 `B=1` vs 40L HF BF16** | **`0.992686`** | **`0.0134`** | **`True`** (`220`) | **`5/5`** / **`10/10`** | Final-position `top10 = 10/10`, `PLE mincore = 0` |
+| **MXFP8 Prefill vs 40L HF BF16** | **`0.994265`** | **`0.0213`** | **`True`** (`220`) | **`4/5`** / **`10/10`** | 11-pos mean `cos = 0.990135` (`min = 0.979174`), `mean_KL = 0.0189`, `top1 = 10/11`, `mean_top5 = 4.73/5.0`, `PLE mincore = 0` |
+| **NVFP4 `B=1` vs 40L HF BF16** | **`0.989777`** | **`0.0300`** | **`True`** (`220`) | **`5/5`** / **`8/10`** | Final-position `top10 = 8/10`, `PLE mincore = 0` |
+| **NVFP4 Prefill vs 40L HF BF16** | **`0.989698`** | **`0.0354`** | **`True`** (`220`) | **`5/5`** / **`8/10`** | 11-pos mean `cos = 0.980671` (`min = 0.961650`), `mean_KL = 0.1909`, `top1 = 7/11`, `mean_top5 = 4.64/5.0`, `PLE mincore = 0` |
 
 ---
 

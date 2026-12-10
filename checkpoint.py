@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import struct
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+_TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class _ShortRemoteReadError(ValueError):
+  pass
+
+
+def _call_with_http_retry(fn, *, retries: int = 5, base_delay_s: float = 0.5):
+  for attempt in range(retries):
+    try:
+      return fn()
+    except HTTPError as exc:
+      if exc.code not in _TRANSIENT_HTTP_STATUS or attempt + 1 >= retries:
+        raise
+    except (http.client.HTTPException, TimeoutError, ConnectionError, URLError, OSError, _ShortRemoteReadError):
+      if attempt + 1 >= retries:
+        raise
+    time.sleep(min(4.0, base_delay_s * (2 ** attempt)))
 
 
 @dataclass(frozen=True)
@@ -75,8 +97,12 @@ def read_file_bytes(rel_path: str, local_dir: str | Path | None = None,
     return (root / rel_path).read_bytes()
   url = f"https://huggingface.co/{checkpoint.model}/resolve/{checkpoint.revision}/{rel_path}"
   req = Request(url, headers=_auth_headers())
-  with urlopen(req, timeout=60) as resp:
-    return resp.read()
+
+  def _fetch() -> bytes:
+    with urlopen(req, timeout=60) as resp:
+      return resp.read()
+
+  return _call_with_http_retry(_fetch)
 
 
 def fetch_json(rel_path: str, local_dir: str | Path | None = None,
@@ -103,14 +129,18 @@ def read_range(rel_path: str, start: int, size: int, local_dir: str | Path | Non
   headers = _auth_headers()
   headers["Range"] = f"bytes={start}-{end}"
   req = Request(url, headers=headers)
-  with urlopen(req, timeout=60) as resp:
-    interval = resp.headers.get("Content-Range", "")
-    if resp.status != 206 or not re.fullmatch(rf"bytes {start}-{end}/\d+", interval):
-      raise ValueError(f"{rel_path} HTTP Range failed: status={resp.status}, Content-Range={interval!r}")
-    data = resp.read(size + 1)
-  if len(data) != size:
-    raise ValueError(f"{rel_path} short HTTP read: expected {size}, got {len(data)}")
-  return data
+
+  def _fetch() -> bytes:
+    with urlopen(req, timeout=60) as resp:
+      interval = resp.headers.get("Content-Range", "")
+      if resp.status != 206 or not re.fullmatch(rf"bytes {start}-{end}/\d+", interval):
+        raise ValueError(f"{rel_path} HTTP Range failed: status={resp.status}, Content-Range={interval!r}")
+      data = resp.read(size + 1)
+    if len(data) != size:
+      raise _ShortRemoteReadError(f"{rel_path} short HTTP read: expected {size}, got {len(data)}")
+    return data
+
+  return _call_with_http_retry(_fetch)
 
 
 class Shard:

@@ -936,6 +936,51 @@ class TestBatchMultiwayQwen4(unittest.TestCase):
       m_mtp.close()
       p_mtp.unlink(missing_ok=True)
 
+  def test_09_dense_qsa_b4_mtp_0ulp_parity(self):
+    """Dense QSA batched MTP at B=4 (BT=12) must match standalone B=1 MTP to 0.0 ULP."""
+    m, ple_bin = _build_synthetic_4l(seed=2027, max_context=256, prefill_chunk=128, with_mtp=True)
+    m.cfg.indexer_budget = 2048
+    try:
+      prompts = [list(range(5, 47)), list(range(10, 56)), list(range(20, 62)), list(range(30, 68))]
+      alone: dict[int, list[np.ndarray]] = {}
+      for s in range(4):
+        m.reset(batch_size=4)
+        lg = m.prefill_slot(0, prompts[s], reset_slot=True, sync_mtp=True).numpy()[0]
+        m.seed_mtp_slot(0, int(np.argmax(lg)))
+        steps = []
+        for _ in range(10):
+          m.mtp_decode_batch_step([0])
+          steps.append(m._batch_mtp_runners[1][0].read_vlogits()[0, 0].copy())
+        alone[s] = steps
+
+      m.reset(batch_size=4)
+      sidx = {s: 0 for s in range(4)}
+
+      def admit(slot: int) -> None:
+        lg = m.prefill_slot(slot, prompts[slot], reset_slot=True, sync_mtp=True).numpy()[0]
+        m.seed_mtp_slot(slot, int(np.argmax(lg)))
+
+      def run_phase(tag: str, active_sids: list[int], n_steps: int) -> None:
+        b_eff = 1 if len(active_sids) == 1 else (2 if len(active_sids) == 2 else 4)
+        for st in range(n_steps):
+          m.mtp_decode_batch_step(active_sids)
+          vl = m._batch_mtp_runners[b_eff][0].read_vlogits()
+          for r, s in enumerate(active_sids):
+            ma = float(np.max(np.abs(vl[r, 0] - alone[s][sidx[s]])))
+            self.assertEqual(ma, 0.0, f"{tag} st={st} slot={s} BT={len(active_sids)*3} diverged max_abs={ma:.3e}")
+            sidx[s] += 1
+
+      admit(0)
+      run_phase("P1", [0], 3)
+      admit(2)
+      run_phase("P2", [0, 2], 3)
+      admit(1)
+      admit(3)
+      run_phase("P3", [0, 1, 2, 3], 3)
+    finally:
+      m.close()
+      ple_bin.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
   unittest.main(verbosity=2)

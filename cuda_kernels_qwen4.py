@@ -12764,7 +12764,7 @@ def cuda_qsa_flash_attn(
 
   if (T == 1 or batch_meta) and head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
     BT = B * T
-    split_k = 24 if BT <= 8 else (6 if BT <= 12 else 4)
+    split_k = 24 if BT <= 12 else 4
     n1, s1, n2, s2, threads1 = build_qsa_flash_decode_gqa_src(
       h_q, h_kv, head_dim, max_ctx, compress_ratio, split_k,
       BLOCK_TOPK=block_topk, use_slot_id=use_slot_id,
@@ -26574,7 +26574,7 @@ def cuda_qsa_flash_attn_tree(
     return out.custom_kernel(res1[0], res1[1], g_c, fxn=fxn2)[0]
 
   if head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
-    split_k = 24 if BT <= 8 else (6 if BT <= 12 else 4)
+    split_k = 24 if BT <= 12 else 4
     n1, s1, n2, s2, threads1 = build_qsa_flash_decode_gqa_tree_src(
       h_q, h_kv, head_dim, max_ctx, compress_ratio, split_k,
       BLOCK_TOPK=block_topk, T_per_req=T, kv_format=kv_fmt,
@@ -27185,7 +27185,7 @@ def get_kernel_sources() -> dict[str, str]:
     "bmtp_qsa_idx_blks_bm_t3": build_qsa_update_idx_blks_src(3, 4, 128, 64, 65536, 1040, 1e-6, batch_meta=True)[1],
     "bmtp_qsa_idx_score_bm_t3": build_qsa_idx_score_batch_src(2048, 4, 4, 128, 65536, T_per_req=3, batch_meta=True)[1],
     "bmtp_qsa_idx_topk_bm_t3": build_qsa_idx_radix_topk_src(2048, 4, 65536, 0, T_per_req=3, batch_meta=True)[1],
-    "bmtp_qsa_fd_s1_bm_t3": build_qsa_flash_decode_gqa_src(16, 2, 256, 262144, 4, 6, 512, T_per_req=3, batch_meta=True)[1],
+    "bmtp_qsa_fd_s1_bm_t3": build_qsa_flash_decode_gqa_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=3, batch_meta=True)[1],
     "bm_gdn_fused_ip_16k32v": build_gdn_recurrence_fused_inplace_src(1, 16, 32, 12352, 12288, 12320, batch_meta=True)[1],
     "bm_conv1d_silu_ip_d1": build_causal_conv1d_silu_inplace_src(2, 1, 8192, 4, 1, 12352, batch_meta=True)[1],
     "topk_batch_s1_248320_k64": build_topk_batch_f32_srcs(248320, 64, 16)[1],
@@ -27203,7 +27203,7 @@ def get_kernel_sources() -> dict[str, str]:
     "df2_sel_cap0_ks7": build_dflash2_top16_srcs(248320, 248320, 0.0, keys_stride=7)[5],
     "df2_write_tap_bf16": build_write_tap_slice_bf16_src(5, 0, 2048, True)[1],
     "qsa_prep_nvfp4_bm_t4": build_qsa_prep_cache_fused_src(4, 16, 2, 256, 64, 4, 128, 262144, 1040, 1e-6, batch_meta=True, kv_format="nvfp4")[1],
-    "qsa_fd_s1_nvfp4_bm_t4": build_qsa_flash_decode_gqa_src(16, 2, 256, 262144, 4, 6, 512, T_per_req=4, batch_meta=True, kv_format="nvfp4")[1],
+    "qsa_fd_s1_nvfp4_bm_t4": build_qsa_flash_decode_gqa_src(16, 2, 256, 262144, 4, 24, 512, T_per_req=4, batch_meta=True, kv_format="nvfp4")[1],
     "qsa_fp_gqa_tc_nvfp4_1m": build_qsa_flash_prefill_gqa_tc_src(16, 2, 256, 1048576, 4, 512, use_slot_id=True, kv_format="nvfp4")[1],
     "qsa_fa_nvfp4_bm_t4": build_qsa_flash_attn_src(16, 2, 256, 262144, 4, 512, T_per_req=4, batch_meta=True, kv_format="nvfp4")[1],
     "df2_accept_block_t4_k64": build_dflash2_accept_block_src(4, k_out=64, q_w=16)[1],

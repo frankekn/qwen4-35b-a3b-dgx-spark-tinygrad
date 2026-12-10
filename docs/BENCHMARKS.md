@@ -1,8 +1,8 @@
 # Benchmarks, Roofline Profiles & Parity Verification
 
-All measurements were recorded on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** with 128 GiB unified LPDDR5X (`273 GB/s` theoretical peak; practical DRAM ceiling `~235–244 GB/s`), stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ), full 40-layer `Qwen/Qwen4-35B-A3B` packed weights (`21.347 GiB` GPU + `19.670 GiB` NVMe PLE), lossless FP16 QSA KV cache, full `248,320`-token vocabulary, and `PLE mincore_pages = 0`.
+All measurements were recorded on a single **NVIDIA DGX Spark (GB10, `sm_121a`)** with 128 GiB unified LPDDR5X (`273 GB/s` theoretical peak; practical DRAM ceiling `~235–244 GB/s`), stock upstream TinyGrad (`tinygrad/tinygrad@bbb064c`, unmodified HCQ), full 40-layer `Qwen/Qwen4-35B-A3B` packed weights (`21.347 GiB` NVFP4 or `26.269 GiB` Mixed `L0..L13` GPU + `19.670 GiB` NVMe PLE), lossless FP16 QSA KV cache, full `248,320`-token vocabulary, and `PLE mincore_pages = 0`.
 
-The `test_m0_qwen4.py` audit reports **`0B/0B` PTXAS register spills** across **226/226 `sm_121a` CUDA/PTX kernels** (`224` in `get_kernel_sources()` + `2` in `quant_sm121.py`). **`compute-sanitizer`** checks (`memcheck`, `racecheck`, `synccheck`) report **0 errors / 0 hazards**.
+The `test_m0_qwen4.py` audit reports **`0B/0B` PTXAS register spills** across **269/269 `sm_121a` CUDA/PTX kernels**. **`compute-sanitizer`** checks (`memcheck`, `racecheck`, `synccheck`) report **0 errors / 0 hazards**.
 
 ---
 
@@ -384,6 +384,49 @@ Clean `:8892` restart (`MAX_BATCH=2`, `PREFILL_DECODE_STEPS=2`, `DFLASH2_FMT=mxf
 
 Verification (after final `v0.11.1` `.py` edits): **269/269** `sm_121a` kernels (`test_m0_qwen4.TestM0Qwen4.test_02_sm121a_zero_spill_audit`) compile at **`0B/0B`** PTXAS spills (`df2_accept_tree_*` `47–80` regs, `928B` smem); `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); `test_dflash2_qwen4.py` (**19/19**) + `test_context_copy_dflash2_qwen4.py` (**5/5**) = **24/24** PASS (`315.7s`); `test_mxfp8_moe_qwen4.py` (**6/6**) PASS; synthetic `E=256, K=8, D=2048, I=512` V2 MXFP8 MoE (`compact_gu_silu` `M=4/8/16/32` & prefill `t128+st8` `M=1024`) `0-ULP` (`max_abs=0.000e+00`) and sparse QSA `tr_union` (`pos=5500/6103`, `B=2, T=8`) `<= 1.79e-6` vs `B=1` / `<= 3.92e-4` vs FP32; **full 40-layer offline real MXFP8 parity (`test_parity_real_qwen4.py` with `QWEN4_PLE_DIR`) PASS `3/3` (`393.0s`)** — Gate 1 (`cos >= 0.9991`, `PLE mincore_pages=0`), Gate 2 (Graph vs Eager `max_abs=0.000e+00`, `B=1 vs MTP 1.000000` `16/16`), Gate 2b (`84/84` EXACT, `80/80 + 2/2` Top-64 EXACT, PrefixCache `pos=3322 max_abs=0.0`, plus cached HF BF16 Gate 3 reference `cos 0.9938 / KL 0.0131`). Baseline references: `test_server_qwen4.py` (`14/14`, `143.804s` on `v0.11.0` `15f12c5`), `99/99` across 14 offline/synthetic suites (`3bf4dac`), and NVFP4 40L parity `3/3` (`v0.10.1` `cfcd268`).
 
+### O. `v0.12.0` Per-Layer Mixed MXFP8-NVFP4 MoE (`L0..L13` MXFP8, `L14..L39` NVFP4)
+
+Promotes first-class per-layer mixed precision for 256-expert routed MoE so the quality-critical early layers retain native **MXFP8** precision (`L0..L13`) while the remaining depth (`L14..L39`) uses compact **NVFP4** weights — cutting `9.14 GiB` vs full MXFP8 (`26.269 GiB` GPU weights across 23 shards) and recovering NVFP4-class decode throughput inside the same captured 40-layer CUDA Graph:
+
+1. **40-Layer Sensitivity Sweep & Pareto Selection (`sweep_mixed_moe_40l.py` -> `mixed_moe_sensitivity_40l.json`, `779.76 s`)**:
+   - Single-layer NVFP4 replacement across all 40 layers proved quantization sensitivity is strongly front-loaded by layer depth rather than QSA vs GDN attention type (`L00..L13` multi-prompt `mp_mean_kl = 0.01297–0.01843`, led by `L02=0.01843`, `L01=0.01766`, `L06=0.01713`, `L05=0.01701`, `L04=0.01700`, `L00=0.01688`, tapering smoothly down to `L26..L39` `0.00090–0.00402`).
+
+| Recipe | MXFP8 Layers | Saved vs Full MXFP8 | Multi-Prompt `top1_agree` | Multi-Prompt `KL` vs MXFP8 | Gate 3 `B=1` `cos` / `KL` | Gate 3 11-Pos `mean_cos` / `mean_KL` |
+|---|---|---:|---:|---:|---:|---:|
+| `all_nvfp4` | `0` (none) | `14.06 GiB` | `93.44%` | `0.05096` | `0.989777` / `0.0300` | `0.980671` / `0.1909` |
+| `mp_top8` | `0–7` | `11.25 GiB` | `95.00%` | `0.03053` | `0.988558` / `0.0280` | `0.982135` / `0.0728` |
+| `mp_top12` | `0–9,11–12` | `9.84 GiB` | `96.88%` | `0.02482` | `0.989816` / `0.0309` | `0.983057` / `0.0887` |
+| `heur_fl_qsa_k13` | `0,1,all_qsa,38,39` | `9.49 GiB` | `93.75%` | `0.02822` | `0.988817` / `0.0185` | `0.980500` / `0.1556` |
+| **`mp_top14` (selected)** | **`0–13`** (`14` MX / `26` NV) | **`9.14 GiB`** | **`96.25%`** | **`0.02367`** | **`0.991952` / `0.0220`** | **`0.984338` / `0.0432`** |
+| `mp_top16` | `0–15` | `8.44 GiB` | `97.19%` | `0.02317` | `0.989639` / `0.0263` | `0.985530` / `0.1039` |
+| `mp_top20` | `0–19` | `7.03 GiB` | `95.94%` | `0.01533` | `0.990845` / `0.0289` | `0.985444` / `0.1092` |
+
+2. **Packer, Runtime Detection & Parity Tooling (`pack_qwen4.py`, `model_qwen4.py`, `verify_bf16_ref_40l.py`, `test_parity_real_qwen4.py`)**:
+   - `pack_qwen4.py`: Adds `parse_layer_spec` / `_resolve_mxfp8_layer_set`, `--expert-fmt mixed`, `--mxfp8-layers <spec>`, lossless packed shard remixing (`pack_mixed_from_packed` via `--mix-from-mxfp8` + `--mix-from-nvfp4`), GGUF (`--gguf`) & HF mixed packing, and `--skip-ple`. Remixed standalone zero-symlink `qwen4-35b-a3b-mixed-l0l13/packed` (`76.6 s`, `23` shards, `1,578` tensors, `26.269 GiB` GPU weights, `0` symlinks, `expert_fmt="mixed(14mxfp8/26nvfp4)"`), verified **1,578/1,578 tensors** plus config/tokenizer/`visual.safetensors` **bit-exact** via pure-CPU SHA-256 against the symlink prototype.
+   - `model_qwen4.py`: `Qwen4TinygradModel.expert_fmt` inspects loaded `lyr.moe.gate_exps` across all 40 layers, reporting `"mixed(14mxfp8/26nvfp4)"` while preserving `"mxfp8"` / `"nvfp4"` on uniform models.
+   - `verify_bf16_ref_40l.py`: Adds `--ple-dir` (`PLE_DIR`) for decoupled internal NVMe PLE parity runs (`mincore_pages=0`); `test_parity_real_qwen4.py` updates Gate 2 W8A8-vs-W8A32 near-tie tolerance to match `m.expert_fmt.startswith("mixed(")`.
+
+#### Live `:8892` `v0.11.1` (Full MXFP8) vs `v0.12.0` (`Mixed L0..L13` MXFP8+NVFP4, Same Server Stack)
+
+Clean `:8892` restart (`MAX_BATCH=2`, `PREFILL_DECODE_STEPS=2`, `DFLASH2_FMT=mxfp8`, `DRAFT_LM_HEAD=nvfp4`, internal NVMe `PLE_DIR`, `PLE mincore_pages=0`; `MemAvail`: `53.56 GiB` Full MXFP8 -> `58.93->57.69 GiB` Mixed):
+
+| Workload | Metric | `v0.11.1` (Full MXFP8) | **`v0.12.0` (Mixed `L0..L13`)** | Delta | `Avg Acc` (`v0.11.1 -> v0.12.0`) |
+|---|---|---:|---:|---:|---|
+| **`P5_long8k_reason_t1`** (`8,949` tok) | `pf_tok/s` | `2,664.7` | **`2,901.2`** | **`+8.88%`** | Cold `8,949` tok (`mincore=0`) |
+| **`P1_code_greedy`** (`T=0`, `off`) | `dec_tps` | `131.79` | **`169.18`** | **`+28.37%`** | `4.47 -> 5.08` |
+| **`P2_zhtw_reason_t1`** (`T=1.0`, `low`) | `dec_tps` | `76.60` | **`80.42`** | **`+4.99%`** | `1.37–1.78 -> 1.43` (`T=1.0`) |
+| **`P3_code_edit_t0`** (`T=0`, `low`) | `dec_tps` | `193.94` | **`224.04`** | **`+15.52%`** | `6.88 -> 6.80` |
+| **`P4_verbatim_copy_off`** (`T=0`, `off`) | `dec_tps` | `198.47` | **`231.60`** | **`+16.69%`** | `6.96 -> 6.96` |
+| **`P5_long8k_reason_t1`** (`T=1.0`, `low`) | `dec_tps` | `166.55` | **`178.36`** | **`+7.09%`** | `6.18 -> 5.49` (`T=1.0`) |
+| **`P6_b2_mixed`** (`B=2`, `T=0`, `off`) | `agg_tps` | `110.50` | **`138.75`** | **`+25.57%`** | `a=5.15, b=2.57` |
+| **`P7_b2_dual_reason_t1`** (`B=2`, `T=1.0`) | `agg_tps` | `96.35` | **`118.23`** | **`+22.71%`** | `a=1.49, b=1.33` (`T=1.0`) |
+
+> **14-Turn Long-Context Overthinking & Repetition Stress Test (`4K–195K`)**:
+> - `mixed_low`: **`0/14`** reason loops, **`0/14`** content loops, **`1/14`** forced caps (`max_think=10,251`, `mean_think=2,150.5`), `0/14` empty, **`100.0%/100.0%` recall**, **`70.31 tok/s`** mean decode (**`+22.9%`** vs `v0.10.1` Full MXFP8 `low` `57.19 tok/s`).
+> - `mixed_high`: **`100.0%/100.0%` recall**, **`75.90 tok/s`** mean decode, `6/14` forced caps (`mean_think=7,652.3`), `3/14` any-loop flags (`2/14` reason, `1/14` content, `0` consecutive b64 repeats) — confirming `DEFAULT_REASONING_EFFORT=low` stays optimal on Mixed `L0..L13`.
+
+Offline, Parity & Needlefish Verification (`v0.12.0`): **269/269** `sm_121a` kernels (`0B/0B` PTXAS spills); `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25`, `max_regs=102`); `test_mxfp8_moe_qwen4.py` (**7/7**, `2,045.9s`, incl. new `test_06_mixed_per_layer_moe_pack_remix_and_graph_parity`), `test_packed_reader_qwen4.py` (**2/2**), and `test_server_qwen4.py` (**14/14**, `211.9s`) PASS (`0` skipped); **40-layer Mixed `L0..L13` Gate 3 (`verify_bf16_ref_40l.py --reuse-cache`, `53s`) & Parity (`test_parity_real_qwen4.py`, `304.083s`) PASS `3/3`** (Gate 1 `L0 GDN 0.999707 / MoE 0.999672 / PLE 0.999993 / L3 QSA 0.999153`, Gate 2 Graph vs Eager `0.000e+00`, `EN_math`/`PY_code` strict `top1=True`, `16/16` MTP exact, Gate 2b `81/81` batched MTP exact, `80/80 + 2/2` Top-64 exact, PrefixCache `rest_pf KL=0.0171 / rest_dec KL=0.0166`, `pos=3322 max_abs=0.0`, `PLE mincore=0`); and **`public87 low-x3` (`261` draws)** reaches **`83.06%`** recall (`152/183`, **`+4.37 pp`** over pooled Full MXFP8 `low` `78.69%`), **`0.00%` FP (`0/75`)**, **`91.53%` Balanced**, **`91.19%` Verdict Match**, **`61.37 tok/s`** weighted decode, and `PLE mincore=0` (see [Section 7](#7-needlefish-public87-end-to-end-agent-evaluation)).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -516,6 +559,8 @@ Each slot pre-allocates full `256K` lossless FP16 KV (`B=8` allocates `2M` total
 | **PrefixCheckpointCache Restore + Suffix vs 40L HF BF16** (`split=7/11`) | Restore+Prefill: `cos = 0.993099, KL = 0.0232, top1 = True`; Restore+Decode: `cos = 0.993843, KL = 0.0131, top1 = True` (cold/restore `max_abs = 0.0`) | Restore+Prefill: `cos = 0.988598, KL = 0.0401, top1 = True`; Restore+Decode: `cos = 0.989582, KL = 0.0320, top1 = True` (cold/restore `max_abs = 0.0`) | PASS |
 | **PrefixCheckpointCache Long Context (`pos=3322`)** | All 11 GPU states `max_abs = 0.0`, MTP `9/9` exact, `PLE mincore = 0` | All 11 GPU states `max_abs = 0.0`, MTP `9/9` exact, `PLE mincore = 0` | PASS |
 
+> **`v0.12.0` Mixed `L0..L13` (`MXFP8` `L0..L13` + `NVFP4` `L14..L39`) Gates 1/2/2b (`3/3` PASS, `304.083s`, `PLE mincore = 0`)**: Gate 1 (`L0 GDN 0.999707`, `L0 MoE 0.999672`, `L1 PLE 0.999993`, `L3 QSA 0.999153`), Gate 2 (Graph vs Eager `max_abs=0.000e+00`, `EN_math` `16/16` & `PY_code` `71093/71093` strict `top1=True`, `16/16` MTP exact), Gate 2b (`81/81` batched MTP exact, `80/80 + 2/2` GPU Top-64 exact, PrefixCache vs HF BF16 `rest_pf KL=0.0171 / rest_dec KL=0.0166`, `pos=3322 max_abs=0.0`).
+
 ### Gate 3: Independent 40-Layer Streaming Unquantized HF BF16 Reference (`verify_bf16_ref_40l.py`)
 
 Streams full unquantized 40-layer BF16 weights from Hugging Face via 16-thread HTTP Range (`13.807 GiB` streamed, independent router selection per layer) on `"The answer to 17 * 23 is"` (`T=11`):
@@ -526,6 +571,8 @@ Streams full unquantized 40-layer BF16 weights from Hugging Face via 16-thread H
 | **MXFP8 Prefill vs 40L HF BF16** | **`0.994265`** | **`0.0213`** | **`True`** (`220`) | **`4/5`** / **`10/10`** | 11-pos mean `cos = 0.990135` (`min = 0.979174`), `mean_KL = 0.0189`, `top1 = 10/11`, `mean_top5 = 4.73/5.0`, `PLE mincore = 0` |
 | **NVFP4 `B=1` vs 40L HF BF16** | **`0.989777`** | **`0.0300`** | **`True`** (`220`) | **`5/5`** / **`8/10`** | Final-position `top10 = 8/10`, `PLE mincore = 0` |
 | **NVFP4 Prefill vs 40L HF BF16** | **`0.989698`** | **`0.0354`** | **`True`** (`220`) | **`5/5`** / **`8/10`** | 11-pos mean `cos = 0.980671` (`min = 0.961650`), `mean_KL = 0.1909`, `top1 = 7/11`, `mean_top5 = 4.64/5.0`, `PLE mincore = 0` |
+| **Mixed `L0..L13` `B=1` vs 40L HF BF16** (`v0.12.0`) | **`0.991952`** | **`0.0220`** | **`True`** (`220`) | **`4/5`** / **`9/10`** | 11-pos `mean_cos = 0.984338` (`min = 0.969390`), `mean_KL = 0.0432`, `top1 = 9/11`, `mean_top5 = 4.45/5.0`, `PLE mincore = 0` |
+| **Mixed `L0..L13` Prefill vs 40L HF BF16** (`v0.12.0`) | **`0.990755`** | **`0.0317`** | **`True`** (`220`) | **`5/5`** / **`9/10`** | Final-position `top5 = 5/5`, `top10 = 9/10`, `PLE mincore = 0` |
 
 ---
 
@@ -551,7 +598,14 @@ For rapid iteration on the **MXFP8 + DFlash2 Tree** serving stack, single-draw s
 | **`v0.11.0` (`fd73357`, `pi 1.9.0`)** | `B=2`, `PDS=2`, NVMe PLE | **`75.41%`** (`46/61` gate-R; `100.0% / 75.0% / 66.7%`) | **`0.00%`** (`0/25`) | `76.34%` | `104.5s` | `invalidJson = 1.15%` (`1/87`; `600s` timeout on `real-pr4-options-not-forwarded`), `verdictMatch = 87.36%`, `0/25` FP |
 | **`v0.11.1` (fixed, `pi 1.9.0`)** | `B=2`, `PDS=2`, NVMe PLE | **`73.77%`** (`45/61` gate-R; `100.0% / 75.0% / 61.1%`) | **`0.00%`** (`0/25`) | `74.73%` | **`101.4s` / `86.3s`** | **`37m21s`**; `500/500 finish=stop`, `invalidJson = 0.00%`, `0` errors, **`54.15 tok/s`** weighted decode (`df2_avg_acc = 1.729`, `tv4 72,443 / tv8 8,789`, `cc_bypass = 1,698 / cc_acc = 9,958`), `74.1%` prefix hit, `PLE mincore = 0`, `MemAvail = 46.82 GiB` |
 
-**Controlled 10-Fixture A/B Variance Audit**: Rerunning all 10 fixtures where `12-09` passed and `v0.11.1` missed against the exact same live `v0.11.1` server yielded **`6/10` (`60%`, `comp = 480.0`, `think = 160.2`, `41.0s` mean)** at `concurrency=1` (`dflash2_b1`) and **`7/10` (`70%`, `T3 2/2`, `comp = 501.4`, `think = 190.0`, `113.4s` mean)** at `concurrency=4` (`batch_dflash2_b2`, `PREFILL_DECODE_STEPS=2`), with **`9/10` union pass** (the sole dual miss `real-pr1-gh-cli-missing-repo-flag` also scored `0/3` under `12-06 high-x3`). Combined with sparse QSA `tr_union` (`B=2, T=8` vs `B=1, T=8` `<= 1.79e-6` at `pos=5500/6103`) and 40L offline MXFP8 parity (`3/3` PASS), this confirms no `B=2`/engine regression and motivates keeping `draws=3` (`261` draws) as the primary evaluation standard above.
+**Controlled 10-Fixture A/B Variance Audit**: Rerunning all 10 fixtures where `12-09` passed and `v0.11.1` missed against the exact same live `v0.11.1` server yielded **`6/10` (`60%`, `comp = 480.0`, `think = 160.2`, `41.0s` mean)** at `concurrency=1` (`dflash2_b1`) and **`7/10` (`70%`, `T3 2/2`, `comp = 501.4`, `think = 190.0`, `113.4s` mean)** at `concurrency=4` (`batch_dflash2_b2`, `PREFILL_DECODE_STEPS=2`), with **`9/10` union pass** (the sole dual miss `real-pr1-gh-cli-missing-repo-flag` also scored `0/3` under `12-06 high-x3`). Combined with sparse QSA `tr_union` (`B=2, T=8` vs `B=1, T=8` `<= 1.79e-6` at `pos=5500/6103`) and 40L offline MXFP8 parity (`3/3` PASS), this confirms no `B=2`/engine regression and motivates keeping `draws=3` (`261` draws) as the primary evaluation standard below.
+
+#### `effort=low` Primary 261-Draw (`low-x3`) Evaluation: Full MXFP8 Pooled vs Mixed `L0..L13` (`v0.12.0`)
+
+| Engine Profile (`effort=low`, `draws=3` / `261` Draws, `pi`) | Recall (`T1 / T2 / T3`) | False Positive | Balanced (`score-v2`) | Verdict / `mustFind` | Mean / Median | Wall Time & Server Telemetry |
+|---|---|---:|---:|---|---:|---|
+| **Full MXFP8 Pooled (`3x87 = 261` draws)** (`12-09` + `v0.11.0` + `v0.11.1`) | **`78.69%`** (`144/183`, CI `72.2–84.0%`; `95.24% / 80.56% / 68.52%`) | **`0.00%`** (`0/75`) | **`89.34%`** | `verdict = 86.21%` (`225/261`), `mustFind = 78.11%` (`157/201` item-weighted; `79.75%` 3-run mean) | `100.6s` | Combined 3x87 (`invJson = 0.38%`, `1/261` `600s` timeout) |
+| **`v0.12.0` Mixed `L0..L13` (`low-x3`, `261` draws, `pi 1.9.0`)** (`B=2`, `PDS=2`, NVMe PLE, DFlash2 Tree) | **`83.06%`** (`152/183`, CI `77.0–87.8%`; **`90.48% / 87.04% / 72.22%`**) | **`0.00%`** (`0/75`) | **`91.53%`** | **`verdict = 91.19%` (`238/261`)**, **`mustFind = 84.32%`** | **`101.6s` / `82.8s`** | **`1h52m16s`** runner (`6,748s` / `1h52m28s` health span); draws `[81.97%, 83.61%, 83.61%]`; `1,556` reqs (`1,555 stop`, `1 cancelled`, `0` errs/`len`/`forced`); **`61.37 tok/s`** weighted decode (`health 61.24`); `76.24%` prefix hit (`8.04M / 10.55M`), `df2_avg_acc = 1.73` (`tv4 240,643 / tv8 28,879`), `cc_bypass = 5,449 / cc_acc = 31,687`, `invJson = 0.77%` (`2/261` `spawn pi ETIMEDOUT`), `PLE mincore = 0`, `MemAvail 62.62 -> 53.20 GiB` |
 
 ---
 

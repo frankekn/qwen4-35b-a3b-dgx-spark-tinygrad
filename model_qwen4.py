@@ -1779,10 +1779,18 @@ class Qwen4TinygradModel:
 
   @property
   def expert_fmt(self) -> str:
+    n_mx = 0
+    n_nv = 0
     for lyr in self.layers:
-      if lyr.moe is not None and lyr.moe.gate_exps is not None:
-        return "mxfp8" if isinstance(lyr.moe.gate_exps, MXFP8ExpertStack) else "nvfp4"
-    return "nvfp4"
+      if lyr.moe is None or lyr.moe.gate_exps is None:
+        continue
+      if isinstance(lyr.moe.gate_exps, MXFP8ExpertStack):
+        n_mx += 1
+      else:
+        n_nv += 1
+    if n_mx > 0 and n_nv > 0:
+      return f"mixed({n_mx}mxfp8/{n_nv}nvfp4)"
+    return "mxfp8" if n_mx > 0 else "nvfp4"
 
   def _gather_ple_resident_t(
     self,

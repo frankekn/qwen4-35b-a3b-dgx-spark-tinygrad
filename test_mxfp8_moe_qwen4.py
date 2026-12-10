@@ -34,11 +34,14 @@ from cuda_kernels_qwen4 import (
   cuda_router_topk,
   get_kernel_sources,
 )
-from model_qwen4 import MXFP8ExpertStack, MoEWeights, PrefixCheckpointCache, Qwen4TinygradModel, load_qwen4_packed
+from model_qwen4 import MXFP8ExpertStack, NVFP4ExpertStack, MoEWeights, PrefixCheckpointCache, Qwen4TinygradModel, load_qwen4_packed
 from pack_qwen4 import (
   _pack_routed_down,
   _pack_routed_gate_up,
+  _resolve_mxfp8_layer_set,
   pack_from_gguf,
+  pack_mixed_from_packed,
+  parse_layer_spec,
   write_safetensors,
 )
 from quant_sm121 import dequant_mxfp8, quantize_mxfp8_np
@@ -937,6 +940,99 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
     finally:
       m_df.close()
       del m_df
+      _free_cuda()
+
+  def test_06_mixed_per_layer_moe_pack_remix_and_graph_parity(self):
+    self.assertEqual(parse_layer_spec("0-13", 40), set(range(14)))
+    self.assertEqual(parse_layer_spec("0, 1, 38-39", 40), {0, 1, 38, 39})
+    for bad in ("", "3-1", "40", "0,foo"):
+      with self.assertRaises(ValueError):
+        parse_layer_spec(bad, 40)
+    with self.assertRaises(ValueError):
+      _resolve_mxfp8_layer_set("mixed", "0-3", 4)
+    with self.assertRaises(ValueError):
+      _resolve_mxfp8_layer_set("nvfp4", "0-1", 4)
+
+    rng = np.random.default_rng(202612106)
+    gguf_path = self.work_dir / "synth_4l_mix.gguf"
+    dir_direct = self.work_dir / "packed_4l_mixed_direct"
+    dir_mx = self.work_dir / "packed_4l_mx_src"
+    dir_nv = self.work_dir / "packed_4l_nv_src"
+    dir_remix = self.work_dir / "packed_4l_mixed_remix"
+    df_dir = self.work_dir / "dflash2_2l_mix"
+    cfg_vals = _make_synth_4l_gguf(gguf_path, rng)
+    _make_synth_dflash2_dir(df_dir, rng, vocab_size=cfg_vals["vocab_size"])
+
+    rep_direct = pack_from_gguf(
+      gguf_path, dir_direct, ple_fmt="mxfp8", expert_fmt="mixed", mxfp8_layers="0-1", require_tokenizer=False,
+    )
+    self.assertEqual(rep_direct["expert_fmt"], "mixed(2mxfp8/2nvfp4)")
+    self.assertEqual(rep_direct["mxfp8_layers"], [0, 1])
+    self.assertEqual(rep_direct["nvfp4_layers"], [2, 3])
+    self.assertIn("mxfp8_experts", rep_direct["quant_cos"])
+    self.assertIn("nvfp4_experts", rep_direct["quant_cos"])
+    disk_rep = json.loads((dir_direct / "pack_report.json").read_text(encoding="utf-8"))
+    self.assertEqual(disk_rep["expert_fmt"], "mixed(2mxfp8/2nvfp4)")
+
+    pack_from_gguf(gguf_path, dir_mx, ple_fmt="mxfp8", expert_fmt="mxfp8", require_tokenizer=False)
+    pack_from_gguf(gguf_path, dir_nv, ple_fmt="mxfp8", expert_fmt="nvfp4", require_tokenizer=False)
+    gguf_path.unlink(missing_ok=True)
+
+    rep_remix = pack_mixed_from_packed(dir_mx, dir_nv, dir_remix, mxfp8_layers="0-1", skip_ple=False)
+    self.assertEqual(rep_remix["expert_fmt"], "mixed(2mxfp8/2nvfp4)")
+    self.assertEqual(rep_remix["mxfp8_layers"], [0, 1])
+    self.assertEqual(rep_remix["nvfp4_layers"], [2, 3])
+    self.assertEqual([p for p in dir_remix.rglob("*") if p.is_symlink()], [])
+
+    prompt = [11, 27, 45, 88, 123, 210, 305, 412, 501, 619, 77, 89, 102, 240, 311, 419]
+    prompts_2 = [prompt, [77, 99, 145, 256, 333, 444, 555, 666, 777, 888, 12, 34, 56, 78, 90, 101]]
+
+    m_dir = load_qwen4_packed(
+      dir_direct, max_context=128, ple_cache_mb=32, use_cuda_graph=True,
+      prefill_chunk_size=16, dflash2_dir=df_dir, dflash2_weight_fmt="mxfp8",
+      draft_lm_head_mode="nvfp4", verify_moe_grouped=True, batch_size=2, verbose=False,
+    )
+    try:
+      self.assertEqual(m_dir.expert_fmt, "mixed(2mxfp8/2nvfp4)")
+      self.assertIsInstance(m_dir.layers[0].moe.gate_exps, MXFP8ExpertStack)
+      self.assertIsInstance(m_dir.layers[1].moe.gate_exps, MXFP8ExpertStack)
+      self.assertIsInstance(m_dir.layers[2].moe.gate_exps, NVFP4ExpertStack)
+      self.assertIsInstance(m_dir.layers[3].moe.gate_exps, NVFP4ExpertStack)
+
+      lg_dir_pf = m_dir.prefill_slot(0, prompt, reset_slot=True, sync_dflash2=False).numpy()[0].copy()
+      b1_ref = [m_dir.generate_greedy(pr, max_new_tokens=12, stop_ids=set())["tokens"] for pr in prompts_2]
+      for cur_tv in (4, 8):
+        m_dir.reset(batch_size=2)
+        em_b2: dict[int, list[int]] = {}
+        cur_b2: list[int] = []
+        for s_i, pr in enumerate(prompts_2):
+          first_tok = int(np.argmax(m_dir.prefill_slot(s_i, pr, reset_slot=True, sync_dflash2=True).numpy()[0]))
+          em_b2[s_i] = [first_tok]
+          cur_b2.append(first_tok)
+        for _ in range(3):
+          em_map, _, _ = m_dir.dflash2_decode_batch_step([0, 1], cur_b2, cur_tv=cur_tv, sync_commit=True)
+          for idx_s, s_i in enumerate((0, 1)):
+            em_b2[s_i].extend(em_map[s_i])
+            cur_b2[idx_s] = em_map[s_i][-1]
+        for s_i in range(2):
+          self.assertEqual(em_b2[s_i], b1_ref[s_i][: len(em_b2[s_i])])
+    finally:
+      m_dir.close()
+      del m_dir
+      _free_cuda()
+
+    m_rem = load_qwen4_packed(
+      dir_remix, max_context=128, ple_cache_mb=32, use_cuda_graph=True,
+      prefill_chunk_size=16, batch_size=1, verbose=False,
+    )
+    try:
+      self.assertEqual(m_rem.expert_fmt, "mixed(2mxfp8/2nvfp4)")
+      lg_rem_pf = m_rem.prefill_slot(0, prompt, reset_slot=True, sync_dflash2=False).numpy()[0].copy()
+      np.testing.assert_array_equal(lg_rem_pf, lg_dir_pf)
+      self.assertEqual(m_rem.generate_greedy(prompt, max_new_tokens=12, stop_ids=set())["tokens"], b1_ref[0])
+    finally:
+      m_rem.close()
+      del m_rem
       _free_cuda()
 
 

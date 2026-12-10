@@ -44,6 +44,7 @@ from quant_sm121 import (
 from safetensors_io import (
   DTYPE_BYTES,
   SafetensorsReader,
+  ShardedSafetensorsReader,
   bf16_bytes_to_f32,
   drop_file_cache,
   f32_to_bf16_u16,
@@ -85,9 +86,84 @@ MXFP8_SUFFIXES = (
 
 PLE_SHARD_RE = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 PLE_WEIGHT_SCALE_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+LAYER_EXP_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.")
 MODELOPT_EXP_RE = re.compile(
   r"^(model\.language_model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2|input_scale)$"
 )
+
+
+def parse_layer_spec(spec: str | set[int] | list[int] | tuple[int, ...], num_layers: int) -> set[int]:
+  """Parse a layer selection spec such as '0-13' or '0-13,39' into validated layer indices."""
+  if num_layers < 1:
+    raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+  if not isinstance(spec, str):
+    out = {int(x) for x in spec}
+    if not out:
+      raise ValueError("mxfp8 layer selection cannot be empty")
+    bad = [x for x in sorted(out) if x < 0 or x >= num_layers]
+    if bad:
+      raise ValueError(f"Layer index out of range 0..{num_layers - 1}: {bad}")
+    return out
+  raw = spec.strip()
+  if not raw:
+    raise ValueError("mxfp8 layer specification string cannot be empty")
+  out_set: set[int] = set()
+  for tok in raw.split(","):
+    part = tok.strip()
+    if not part:
+      raise ValueError(f"Empty token in layer specification: {spec!r}")
+    if "-" in part:
+      bounds = part.split("-", 1)
+      try:
+        lo = int(bounds[0].strip())
+        hi = int(bounds[1].strip())
+      except ValueError as exc:
+        raise ValueError(f"Invalid layer range {part!r} in {spec!r}") from exc
+      if lo > hi or lo < 0 or hi >= num_layers:
+        raise ValueError(f"Layer range {part!r} out of valid bounds 0..{num_layers - 1}")
+      out_set.update(range(lo, hi + 1))
+    else:
+      try:
+        idx = int(part)
+      except ValueError as exc:
+        raise ValueError(f"Invalid layer index {part!r} in {spec!r}") from exc
+      if idx < 0 or idx >= num_layers:
+        raise ValueError(f"Layer index {idx} out of valid bounds 0..{num_layers - 1}")
+      out_set.add(idx)
+  return out_set
+
+
+def _resolve_mxfp8_layer_set(
+  expert_fmt: str,
+  mxfp8_layers: str | set[int] | list[int] | tuple[int, ...] | None,
+  num_layers: int,
+) -> set[int]:
+  if expert_fmt not in ("nvfp4", "mxfp8", "mixed"):
+    raise ValueError(f"Unsupported expert_fmt={expert_fmt!r}; expected 'nvfp4', 'mxfp8', or 'mixed'")
+  if expert_fmt != "mixed":
+    if mxfp8_layers is not None:
+      raise ValueError("--mxfp8-layers requires --expert-fmt mixed (or --mix-from-mxfp8)")
+    return set(range(num_layers)) if expert_fmt == "mxfp8" else set()
+  if mxfp8_layers is None:
+    if num_layers < 14:
+      raise ValueError(f"Default mixed recipe '0-13' requires num_layers >= 14 (got {num_layers}); pass mxfp8_layers explicitly")
+    spec: str | set[int] | list[int] | tuple[int, ...] = "0-13"
+  else:
+    spec = mxfp8_layers
+  mx_set = parse_layer_spec(spec, num_layers)
+  if len(mx_set) == 0 or len(mx_set) == num_layers:
+    raise ValueError(
+      f"Mixed format requires strictly 0 < len(mxfp8_layers) < {num_layers}; got {len(mx_set)}/{num_layers}"
+    )
+  return mx_set
+
+
+def _format_expert_fmt_label(expert_fmt: str, mxfp8_layers: set[int], num_layers: int) -> str:
+  if expert_fmt != "mixed":
+    return expert_fmt
+  if len(mxfp8_layers) == 0 or len(mxfp8_layers) == num_layers:
+    raise ValueError(f"Mixed format requires 0 < len(mxfp8_layers) < {num_layers}")
+  return f"mixed({len(mxfp8_layers)}mxfp8/{num_layers - len(mxfp8_layers)}nvfp4)"
 
 
 def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -800,20 +876,242 @@ def _publish_gguf(stage_dir: Path, out_dir: Path, original: dict[str, tuple[int,
       raise OSError(err, os.strerror(err), str(out_dir))
 
 
+def pack_mixed_from_packed(
+  mxfp8_dir: Path,
+  nvfp4_dir: Path,
+  out_dir: Path,
+  mxfp8_layers: str | set[int] | list[int] | tuple[int, ...] = "0-13",
+  *,
+  skip_ple: bool = False,
+) -> dict[str, object]:
+  """Assemble a standalone per-layer mixed MXFP8+NVFP4 checkpoint from existing local packed directories."""
+  t_all = time.perf_counter()
+  mxfp8_dir = Path(mxfp8_dir)
+  nvfp4_dir = Path(nvfp4_dir)
+  out_dir = Path(out_dir)
+
+  cfg_obj = json.loads((mxfp8_dir / "config.json").read_text(encoding="utf-8"))
+  tc = cfg_obj["text_config"]
+  num_layers = int(tc["num_hidden_layers"])
+  mx_set = _resolve_mxfp8_layer_set("mixed", mxfp8_layers, num_layers)
+  nv_set = set(range(num_layers)) - mx_set
+  fmt_label = _format_expert_fmt_label("mixed", mx_set, num_layers)
+
+  if out_dir.is_symlink():
+    raise ValueError(f"Output directory must not be a symlink: {out_dir}")
+  if out_dir.exists():
+    if any(out_dir.iterdir()):
+      raise FileExistsError(f"Output directory already exists and is not empty: {out_dir}")
+    stage_dir = out_dir
+    rename_on_done = False
+  else:
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir.parent / f".{out_dir.name}.staging.{os.getpid()}.{time.time_ns()}"
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    rename_on_done = True
+
+  mx_reader = ShardedSafetensorsReader(mxfp8_dir)
+  nv_reader = ShardedSafetensorsReader(nvfp4_dir)
+  mx_idx_path = mxfp8_dir / "model.safetensors.index.json"
+  mx_idx_meta = json.loads(mx_idx_path.read_text(encoding="utf-8")).get("metadata", {}) if mx_idx_path.is_file() else {}
+  ple_fmt = str(mx_idx_meta.get("ple_fmt", "mxfp8"))
+  source_model = str(mx_idx_meta.get("source_model", mxfp8_dir))
+
+  nv_layer_keys: dict[int, list[str]] = {}
+  nv_mtp_keys: list[str] = []
+  for nk in nv_reader.keys():
+    m_exp = LAYER_EXP_RE.match(nk)
+    if m_exp is not None:
+      nv_layer_keys.setdefault(int(m_exp.group(1)), []).append(nk)
+    elif nk.startswith("mtp.layers.0.mlp.experts."):
+      nv_mtp_keys.append(nk)
+
+  try:
+    copy_files = (
+      "config.json",
+      "generation_config.json",
+      "tiktoken.model",
+      "tokenizer_config.json",
+      "encoding_qwen4.py",
+      "preprocessor_config.json",
+      "processor_config.json",
+      "tokenizer.json",
+      "visual.safetensors",
+    )
+    for fn in copy_files:
+      src = (mxfp8_dir / fn) if (mxfp8_dir / fn).is_file() else ((nvfp4_dir / fn) if (nvfp4_dir / fn).is_file() else None)
+      if src is not None:
+        dst = stage_dir / fn
+        shutil.copy2(src, dst)
+        if fn == "visual.safetensors":
+          drop_file_cache(src)
+          drop_file_cache(dst)
+
+    if not skip_ple:
+      ple_src_dir = (
+        mxfp8_dir if (mxfp8_dir / "ple_packed.json").is_file()
+        else (nvfp4_dir if (nvfp4_dir / "ple_packed.json").is_file() else None)
+      )
+      if ple_src_dir is None:
+        raise FileNotFoundError(f"Missing ple_packed.json in {mxfp8_dir} and {nvfp4_dir} (pass --skip-ple to omit)")
+      ple_meta = json.loads((ple_src_dir / "ple_packed.json").read_text(encoding="utf-8"))
+      ple_fmt = str(ple_meta.get("fmt", ple_fmt))
+      bin_name = str(ple_meta["bin_file"])
+      shutil.copy2(ple_src_dir / "ple_packed.json", stage_dir / "ple_packed.json")
+      shutil.copy2(ple_src_dir / bin_name, stage_dir / bin_name)
+      drop_file_cache(ple_src_dir / bin_name)
+      drop_file_cache(stage_dir / bin_name)
+
+    mx_shards = mx_reader.shards_in_order()
+    n_out = len(mx_shards)
+    weight_map: dict[str, str] = {}
+    total_gpu_bytes = 0
+    emitted_nv_layers: set[int] = set()
+    emitted_nv_mtp = False
+    nv_shards_touched: set[str] = set()
+
+    for idx_s, sh_name in enumerate(mx_shards, 1):
+      out_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+      deferred_nv_layers: set[int] = set()
+      need_nv_mtp = False
+      mx_cnt = 0
+      nv_cnt = 0
+
+      for k in mx_reader.keys_in_shard(sh_name):
+        m_exp = LAYER_EXP_RE.match(k)
+        if m_exp is not None:
+          li = int(m_exp.group(1))
+          if li in mx_set:
+            meta = mx_reader.meta(k)
+            out_tensors[k] = (meta["dtype"], list(meta["shape"]), mx_reader.read_bytes(k))
+            mx_cnt += 1
+          else:
+            deferred_nv_layers.add(li)
+        elif k.startswith("mtp.layers.0.mlp.experts."):
+          need_nv_mtp = True
+        else:
+          meta = mx_reader.meta(k)
+          out_tensors[k] = (meta["dtype"], list(meta["shape"]), mx_reader.read_bytes(k))
+
+      mx_reader.drop_shard_cache(sh_name)
+
+      for li in sorted(deferred_nv_layers):
+        if li in emitted_nv_layers:
+          continue
+        for nk in sorted(nv_layer_keys.get(li, ())):
+          nv_shards_touched.add(nv_reader.weight_map[nk])
+          meta = nv_reader.meta(nk)
+          out_tensors[nk] = (meta["dtype"], list(meta["shape"]), nv_reader.read_bytes(nk))
+          nv_cnt += 1
+        emitted_nv_layers.add(li)
+
+      if need_nv_mtp and not emitted_nv_mtp and nv_mtp_keys:
+        for nk in sorted(nv_mtp_keys):
+          nv_shards_touched.add(nv_reader.weight_map[nk])
+          meta = nv_reader.meta(nk)
+          out_tensors[nk] = (meta["dtype"], list(meta["shape"]), nv_reader.read_bytes(nk))
+          nv_cnt += 1
+        emitted_nv_mtp = True
+
+      out_sh_name = f"model-{idx_s:05d}-of-{n_out:05d}.safetensors"
+      nbytes = write_safetensors(
+        stage_dir / out_sh_name,
+        out_tensors,
+        metadata={
+          "format": "qwen4_35b_a3b_sm121a_v1",
+          "ple_fmt": ple_fmt,
+          "expert_fmt": fmt_label,
+        },
+      )
+      for k in out_tensors:
+        weight_map[k] = out_sh_name
+      total_gpu_bytes += nbytes
+      print(
+        f"[mix {idx_s:2d}/{n_out}] -> {out_sh_name} ({len(out_tensors)} tensors, "
+        f"mx_exp={mx_cnt}, nv_exp={nv_cnt}, {nbytes / 1024**3:.2f} GiB)",
+        flush=True,
+      )
+      del out_tensors
+      gc.collect()
+
+    for nv_sh in sorted(nv_shards_touched):
+      nv_reader.drop_shard_cache(nv_sh)
+
+    if emitted_nv_layers != nv_set:
+      missing = sorted(nv_set - emitted_nv_layers)
+      raise RuntimeError(f"Mixed pack missing NVFP4 expert layers: {missing}")
+
+    index_obj = {
+      "metadata": {
+        "format": "qwen4_35b_a3b_sm121a_v1",
+        "source_model": source_model,
+        "source_mxfp8": str(mxfp8_dir),
+        "source_nvfp4": str(nvfp4_dir),
+        "ple_fmt": ple_fmt,
+        "expert_fmt": fmt_label,
+        "mxfp8_layers": sorted(mx_set),
+        "nvfp4_layers": sorted(nv_set),
+        "total_size": total_gpu_bytes,
+      },
+      "weight_map": weight_map,
+    }
+    (stage_dir / "model.safetensors.index.json").write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
+
+    # Verify per-layer format invariants on the materialized checkpoint
+    check_reader = ShardedSafetensorsReader(stage_dir)
+    for li in range(num_layers):
+      expect_nv = li in nv_set
+      for proj in ("gate_proj", "up_proj", "down_proj"):
+        pref = f"model.language_model.layers.{li}.mlp.experts.{proj}"
+        if not check_reader.has(pref + ".weight") or not check_reader.has(pref + ".weight_scale"):
+          raise RuntimeError(f"Mixed checkpoint missing tensor for {pref}")
+        has_s2 = check_reader.has(pref + ".weight_scale_2")
+        if has_s2 != expect_nv:
+          raise RuntimeError(f"Layer {li} {proj}: weight_scale_2={has_s2}, expected={expect_nv}")
+
+    report: dict[str, object] = {
+      "source_model": source_model,
+      "source_mxfp8": str(mxfp8_dir),
+      "source_nvfp4": str(nvfp4_dir),
+      "out_dir": str(out_dir),
+      "ple_fmt": ple_fmt,
+      "skip_ple": skip_ple,
+      "expert_fmt": fmt_label,
+      "mxfp8_layers": sorted(mx_set),
+      "nvfp4_layers": sorted(nv_set),
+      "k_mxfp8": len(mx_set),
+      "k_nvfp4": len(nv_set),
+      "gpu_shards": n_out,
+      "gpu_tensors": len(weight_map),
+      "gpu_bytes": total_gpu_bytes,
+      "gpu_gib": round(total_gpu_bytes / 1024**3, 3),
+      "elapsed_s": round(time.perf_counter() - t_all, 1),
+    }
+    (stage_dir / "pack_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if rename_on_done:
+      stage_dir.rename(out_dir)
+    return report
+  except BaseException:
+    if rename_on_done:
+      shutil.rmtree(stage_dir, ignore_errors=True)
+    raise
+
+
 def pack_from_gguf(
   gguf_path: Path,
   out_dir: Path,
   *,
   ple_fmt: str = "mxfp8",
   expert_fmt: str = "nvfp4",
+  mxfp8_layers: str | set[int] | list[int] | tuple[int, ...] | None = None,
   tokenizer_dir: Path | None = None,
   require_tokenizer: bool = True,
 ) -> dict[str, object]:
   """Stream-convert a local GGUF v2/v3 file into packed Blackwell sm_121a shards + PLE binary atomically."""
   from tinygrad.llm.gguf import gguf_parse
 
-  if expert_fmt not in ("nvfp4", "mxfp8"):
-    raise ValueError(f"Unsupported expert_fmt={expert_fmt!r}; expected 'nvfp4' or 'mxfp8'")
+  if expert_fmt not in ("nvfp4", "mxfp8", "mixed"):
+    raise ValueError(f"Unsupported expert_fmt={expert_fmt!r}; expected 'nvfp4', 'mxfp8', or 'mixed'")
 
   gguf_path = Path(gguf_path)
   out_dir = Path(out_dir)
@@ -878,8 +1176,15 @@ def pack_from_gguf(
     moe_inter = int(tc["moe_intermediate_size"])
     ple_layer_set = set(int(x) for x in tc["ple_layer_ids"])
 
-    exp_cos_key = "mxfp8_experts" if expert_fmt == "mxfp8" else "nvfp4_experts"
-    cos: dict[str, list[float]] = {exp_cos_key: [], "mxfp8_dense": [], "ple": []}
+    mx_set = _resolve_mxfp8_layer_set(expert_fmt, mxfp8_layers, num_layers)
+    nv_set = set(range(num_layers)) - mx_set
+    fmt_label = _format_expert_fmt_label(expert_fmt, mx_set, num_layers)
+
+    cos: dict[str, list[float]] = {"mxfp8_dense": [], "ple": []}
+    if mx_set:
+      cos["mxfp8_experts"] = []
+    if nv_set or expert_fmt == "nvfp4":
+      cos["nvfp4_experts"] = []
     packed_shards: list[tuple[str, list[str], int]] = []
     (stage_dir / "config.json").write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
 
@@ -994,16 +1299,18 @@ def pack_from_gguf(
         ck = _gguf_pick(entries, f"{g}.ple_conv1d.weight", f"{g}.ple.conv1d.weight")
         layer_tensors[f"{p}.ple.conv1d.weight"] = np_array_to_st_dtype_and_bytes(_read_gguf_full_f32(entries[ck]), "BF16")
 
+      layer_efmt = "mxfp8" if i in mx_set else "nvfp4"
+      layer_cos_key = "mxfp8_experts" if layer_efmt == "mxfp8" else "nvfp4_experts"
       _pack_gguf_moe_block(
         entries, g, p, hidden_size, num_experts, moe_inter, layer_tensors,
-        cos["mxfp8_dense"], cos[exp_cos_key], expert_fmt=expert_fmt,
+        cos["mxfp8_dense"], cos[layer_cos_key], expert_fmt=layer_efmt,
       )
 
       sh_name = f"packed-{i + 1:05d}.safetensors"
       sh_bytes = write_safetensors(
         stage_dir / sh_name,
         layer_tensors,
-        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": fmt_label},
       )
       packed_shards.append((sh_name, sorted(layer_tensors.keys()), sh_bytes))
       del layer_tensors
@@ -1017,9 +1324,11 @@ def pack_from_gguf(
       mtp_tensors: dict[str, tuple[str, list[int], bytes]] = {}
       _pack_gguf_hc_pair(entries, mtp_g, mp, hc_count, hc_lowrank, mtp_tensors)
       _pack_gguf_qsa_block(entries, mtp_g, mp, mtp_tensors, cos["mxfp8_dense"])
+      mtp_efmt = "nvfp4" if expert_fmt == "mixed" else expert_fmt
+      mtp_cos_key = "mxfp8_experts" if mtp_efmt == "mxfp8" else "nvfp4_experts"
       _pack_gguf_moe_block(
         entries, mtp_g, mp, hidden_size, num_experts, moe_inter, mtp_tensors,
-        cos["mxfp8_dense"], cos[exp_cos_key], expert_fmt=expert_fmt,
+        cos["mxfp8_dense"], cos[mtp_cos_key], expert_fmt=mtp_efmt,
       )
 
       mtp_tensors["mtp.pre_fc_norm_embedding.weight"] = np_array_to_st_dtype_and_bytes(
@@ -1052,7 +1361,7 @@ def pack_from_gguf(
       mtp_sh_bytes = write_safetensors(
         stage_dir / mtp_sh_name,
         mtp_tensors,
-        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
+        metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": fmt_label},
       )
       packed_shards.append((mtp_sh_name, sorted(mtp_tensors.keys()), mtp_sh_bytes))
       del mtp_tensors
@@ -1077,7 +1386,7 @@ def pack_from_gguf(
     top_bytes = write_safetensors(
       stage_dir / top_name,
       top_tensors,
-      metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": expert_fmt},
+      metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": fmt_label},
     )
     packed_shards.append((top_name, sorted(top_tensors.keys()), top_bytes))
     del top_tensors, kv, entries
@@ -1096,16 +1405,17 @@ def pack_from_gguf(
         weight_map[k] = final_name
       total_gpu_bytes += nbytes
 
-    index_obj = {
-      "metadata": {
-        "format": "qwen4_35b_a3b_sm121a_v1",
-        "source_model": str(gguf_path),
-        "ple_fmt": ple_fmt,
-        "expert_fmt": expert_fmt,
-        "total_size": total_gpu_bytes,
-      },
-      "weight_map": weight_map,
+    index_meta: dict[str, object] = {
+      "format": "qwen4_35b_a3b_sm121a_v1",
+      "source_model": str(gguf_path),
+      "ple_fmt": ple_fmt,
+      "expert_fmt": fmt_label,
+      "total_size": total_gpu_bytes,
     }
+    if expert_fmt == "mixed":
+      index_meta["mxfp8_layers"] = sorted(mx_set)
+      index_meta["nvfp4_layers"] = sorted(nv_set)
+    index_obj = {"metadata": index_meta, "weight_map": weight_map}
     (stage_dir / "model.safetensors.index.json").write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
 
     def _stats(vals: list[float]) -> dict[str, float]:
@@ -1115,7 +1425,7 @@ def pack_from_gguf(
       "source_model": str(gguf_path),
       "out_dir": str(out_dir),
       "ple_fmt": ple_fmt,
-      "expert_fmt": expert_fmt,
+      "expert_fmt": fmt_label,
       "ple_bytes": ple_aligned_bytes,
       "ple_gib": round(ple_aligned_bytes / 1024**3, 3),
       "has_mtp": has_mtp,
@@ -1126,6 +1436,9 @@ def pack_from_gguf(
       "quant_cos": {k: _stats(v) for k, v in cos.items()},
       "elapsed_s": round(time.perf_counter() - t_all, 1),
     }
+    if expert_fmt == "mixed":
+      report["mxfp8_layers"] = sorted(mx_set)
+      report["nvfp4_layers"] = sorted(nv_set)
     (stage_dir / "pack_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
   except BaseException:
     shutil.rmtree(stage_dir, ignore_errors=True)
@@ -1300,11 +1613,33 @@ def main() -> None:
     help="Allow --gguf conversion without tiktoken.model/tokenizer_config.json (weights-only output)",
   )
   ap.add_argument("--ple-fmt", choices=("mxfp8", "nvfp4", "bf16"), default="mxfp8")
-  ap.add_argument("--expert-fmt", choices=("nvfp4", "mxfp8"), default="nvfp4")
+  ap.add_argument("--expert-fmt", choices=("nvfp4", "mxfp8", "mixed"), default="nvfp4")
+  ap.add_argument("--mxfp8-layers", default=None, help="Layer spec kept in MXFP8 when --expert-fmt mixed or --mix-from-mxfp8 (e.g. '0-13')")
+  ap.add_argument("--mix-from-mxfp8", type=Path, default=None, help="Standalone remix source packed MXFP8 directory (requires --mix-from-nvfp4)")
+  ap.add_argument("--mix-from-nvfp4", type=Path, default=None, help="Standalone remix source packed NVFP4 directory (requires --mix-from-mxfp8)")
+  ap.add_argument("--skip-ple", action="store_true", default=False, help="Omit copying PLE table when assembling a mixed checkpoint (use --ple-dir at runtime)")
   ap.add_argument("--keep-raw", action="store_true", default=False, help="Keep raw BF16 shards instead of deleting after packing")
   ap.add_argument("--include-vision", action="store_true", default=False)
   ap.add_argument("--pack-vision", action="store_true", default=False, help="Stream-pack ONLY model.visual.* tensors via HTTP Range into <out-dir>/visual.safetensors")
   args = ap.parse_args()
+
+  if args.mix_from_mxfp8 is not None or args.mix_from_nvfp4 is not None:
+    if args.mix_from_mxfp8 is None or args.mix_from_nvfp4 is None:
+      raise ValueError("--mix-from-mxfp8 and --mix-from-nvfp4 must be passed together")
+    if args.gguf is not None or args.raw_dir is not None or args.pack_vision:
+      raise ValueError("--mix-from-* is mutually exclusive with --gguf, --raw-dir, and --pack-vision")
+    if args.expert_fmt not in ("nvfp4", "mixed"):
+      raise ValueError("--mix-from-* builds a mixed checkpoint; omit --expert-fmt or pass --expert-fmt mixed")
+    report = pack_mixed_from_packed(
+      args.mix_from_mxfp8,
+      args.mix_from_nvfp4,
+      args.out_dir,
+      mxfp8_layers=args.mxfp8_layers if args.mxfp8_layers is not None else "0-13",
+      skip_ple=args.skip_ple,
+    )
+    print("\n=== MIX PACK COMPLETE ===", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
+    return
 
   if args.gguf is not None:
     if args.raw_dir is not None:
@@ -1316,6 +1651,7 @@ def main() -> None:
       args.out_dir,
       ple_fmt=args.ple_fmt,
       expert_fmt=args.expert_fmt,
+      mxfp8_layers=args.mxfp8_layers,
       tokenizer_dir=args.tokenizer_dir,
       require_tokenizer=not args.allow_missing_tokenizer,
     )
@@ -1353,6 +1689,10 @@ def main() -> None:
 
   cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
   tc = cfg["text_config"]
+  num_layers = int(tc.get("num_hidden_layers", 40))
+  mx_set = _resolve_mxfp8_layer_set(args.expert_fmt, args.mxfp8_layers, num_layers)
+  nv_set = set(range(num_layers)) - mx_set
+  fmt_label = _format_expert_fmt_label(args.expert_fmt, mx_set, num_layers)
   num_experts = int(tc.get("num_experts", 256))
   eos = tc["eos_token_id"]
   eos = int(eos[0] if isinstance(eos, list) else eos)
@@ -1370,18 +1710,21 @@ def main() -> None:
     os.ftruncate(ple_fd, ple_aligned_bytes)
 
   # 2. Load resume progress
-  exp_cos_key = "mxfp8_experts" if args.expert_fmt == "mxfp8" else "nvfp4_experts"
   prog_path = out_dir / "pack_progress.json"
   if prog_path.is_file():
     prog = json.loads(prog_path.read_text(encoding="utf-8"))
-    prog.setdefault("cos", {}).setdefault(exp_cos_key, [])
   else:
-    prog = {"done": {}, "ple_meta": {}, "cos": {exp_cos_key: [], "mxfp8_dense": [], "ple": []}}
+    prog = {"done": {}, "ple_meta": {}, "cos": {"mxfp8_dense": [], "ple": []}}
+  prog_cos = prog.setdefault("cos", {})
+  if mx_set:
+    prog_cos.setdefault("mxfp8_experts", [])
+  if nv_set or args.expert_fmt == "nvfp4":
+    prog_cos.setdefault("nvfp4_experts", [])
 
   shard_sizes = _fetch_shard_sizes(ckpt)
   all_shards = sorted(set(src_idx_data["weight_map"].values()))
   pending_shards = [sh for sh in all_shards if sh not in prog["done"]]
-  print(f"[pack] {ckpt.model} -> {out_dir} | expert_fmt={args.expert_fmt} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
+  print(f"[pack] {ckpt.model} -> {out_dir} | expert_fmt={fmt_label} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
 
   t_all = time.perf_counter()
   try:
@@ -1431,11 +1774,17 @@ def main() -> None:
               prog["cos"]["ple"], ple_weight_scale=prog["ple_meta"].get("weight_scale"),
             )
             ple_count += 1
-          elif tname.endswith(".mlp.experts.gate_up_proj"):
-            _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"][exp_cos_key], expert_fmt=args.expert_fmt)
-            exp_count += 1
-          elif tname.endswith(".mlp.experts.down_proj"):
-            _pack_routed_down(reader, tname, out_tensors, prog["cos"][exp_cos_key], expert_fmt=args.expert_fmt)
+          elif tname.endswith(".mlp.experts.gate_up_proj") or tname.endswith(".mlp.experts.down_proj"):
+            m_lay = LAYER_EXP_RE.match(tname)
+            if args.expert_fmt == "mixed":
+              l_efmt = "mxfp8" if (m_lay is not None and int(m_lay.group(1)) in mx_set) else "nvfp4"
+            else:
+              l_efmt = args.expert_fmt
+            l_cos_key = "mxfp8_experts" if l_efmt == "mxfp8" else "nvfp4_experts"
+            if tname.endswith(".gate_up_proj"):
+              _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"][l_cos_key], expert_fmt=l_efmt)
+            else:
+              _pack_routed_down(reader, tname, out_tensors, prog["cos"][l_cos_key], expert_fmt=l_efmt)
             exp_count += 1
           elif tname.endswith(MXFP8_SUFFIXES):
             _pack_dense_mxfp8(reader, tname, out_tensors, prog["cos"]["mxfp8_dense"])
@@ -1470,7 +1819,7 @@ def main() -> None:
           packed_bytes = write_safetensors(
             out_dir / packed_shard_name,
             out_tensors,
-            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": args.ple_fmt, "expert_fmt": args.expert_fmt},
+            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": args.ple_fmt, "expert_fmt": fmt_label},
           )
           packed_keys = sorted(out_tensors.keys())
         del out_tensors, reader
@@ -1524,16 +1873,17 @@ def main() -> None:
       weight_map[k] = final_name
     total_gpu_bytes += nbytes
 
-  index_obj = {
-    "metadata": {
-      "format": "qwen4_35b_a3b_sm121a_v1",
-      "source_model": ckpt.model,
-      "ple_fmt": args.ple_fmt,
-      "expert_fmt": args.expert_fmt,
-      "total_size": total_gpu_bytes,
-    },
-    "weight_map": weight_map,
+  index_meta: dict[str, object] = {
+    "format": "qwen4_35b_a3b_sm121a_v1",
+    "source_model": ckpt.model,
+    "ple_fmt": args.ple_fmt,
+    "expert_fmt": fmt_label,
+    "total_size": total_gpu_bytes,
   }
+  if args.expert_fmt == "mixed":
+    index_meta["mxfp8_layers"] = sorted(mx_set)
+    index_meta["nvfp4_layers"] = sorted(nv_set)
+  index_obj = {"metadata": index_meta, "weight_map": weight_map}
   (out_dir / "model.safetensors.index.json").write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
 
   ple_meta_out = {
@@ -1556,11 +1906,11 @@ def main() -> None:
       return {}
     return {"count": len(vals), "min": min(vals), "median": median(vals), "max": max(vals)}
 
-  report = {
+  report: dict[str, object] = {
     "source_model": ckpt.model,
     "out_dir": str(out_dir),
     "ple_fmt": args.ple_fmt,
-    "expert_fmt": args.expert_fmt,
+    "expert_fmt": fmt_label,
     "ple_bytes": ple_aligned_bytes,
     "ple_gib": round(ple_aligned_bytes / 1024**3, 3),
     "gpu_shards": n_out,
@@ -1570,6 +1920,9 @@ def main() -> None:
     "quant_cos": {k: _stats(v) for k, v in prog["cos"].items()},
     "elapsed_s": round(time.perf_counter() - t_all, 1),
   }
+  if args.expert_fmt == "mixed":
+    report["mxfp8_layers"] = sorted(mx_set)
+    report["nvfp4_layers"] = sorted(nv_set)
   (out_dir / "pack_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
   prog_path.unlink(missing_ok=True)
   if stream_delete_raw:

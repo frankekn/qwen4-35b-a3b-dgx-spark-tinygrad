@@ -590,7 +590,7 @@ class TestParityRealQwen4(unittest.TestCase):
       ord_pf = np.argsort(-lg_pf)[:2]
       ord_dec = np.argsort(-lg_dec)[:2]
       dec_margin = float(lg_dec[ord_dec[0]] - lg_dec[ord_dec[1]])
-      if m.expert_fmt == "mxfp8" and top1_pf != top1_dec:
+      if (m.expert_fmt == "mxfp8" or m.expert_fmt.startswith("mixed(")) and top1_pf != top1_dec:
         print(
           f"[Gate 2] 40L MXFP8 near-tie check [{pname}]: dec_margin={dec_margin:.4f} "
           f"ord_pf={ord_pf.tolist()} ord_dec={ord_dec.tolist()} top5_ov={top5_ov}/5",

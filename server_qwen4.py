@@ -117,19 +117,53 @@ _REASONING_EFFORT_MAP: dict[str, str] = {
   "max": "xhigh",
 }
 
+_REASONING_EFFORT_RANK: dict[str, int] = {
+  "off": 0,
+  "low": 1,
+  "high": 2,
+  "xhigh": 3,
+}
+
+
+def _validate_max_reasoning_effort(
+  val: typing.Any, name: str = "max_reasoning_effort"
+) -> str | None:
+  if val is None:
+    return None
+  key = str(val).strip().lower()
+  if key not in _REASONING_EFFORT_RANK:
+    raise ValueError(
+      f"Unsupported {name}={val!r}; expected one of off/low/high/xhigh"
+    )
+  return key
+
+
+def clamp_reasoning_effort(effort: str, max_effort: str | None) -> str:
+  if effort not in _REASONING_EFFORT_RANK:
+    raise ValueError(
+      f"Unsupported reasoning_effort={effort!r}; expected one of off/low/high/xhigh"
+    )
+  cap = _validate_max_reasoning_effort(max_effort)
+  if cap is None:
+    return effort
+  return cap if _REASONING_EFFORT_RANK[effort] > _REASONING_EFFORT_RANK[cap] else effort
+
 
 def normalize_reasoning_effort(
   reasoning_effort: typing.Any = None,
   enable_thinking: typing.Any = None,
   default_effort: str = "high",
+  max_effort: str | None = None,
 ) -> str:
   """Map OpenAI / Qwen reasoning parameters onto Qwen4ChatEncoder's {off, low, high, xhigh}."""
+  cap = _validate_max_reasoning_effort(max_effort)
   if enable_thinking is False:
     return "off"
   if enable_thinking is not None and not isinstance(enable_thinking, bool):
     raise ValueError(f"Unsupported enable_thinking value: {enable_thinking!r}")
   if reasoning_effort is None:
-    return "high" if (enable_thinking is True and default_effort == "off") else default_effort
+    base = "high" if (enable_thinking is True and default_effort == "off") else default_effort
+    return clamp_reasoning_effort(base, cap)
   key = str(reasoning_effort).strip().lower()
   mapped = _REASONING_EFFORT_MAP.get(key)
   if mapped is None:
@@ -138,7 +172,7 @@ def normalize_reasoning_effort(
     )
   if enable_thinking is True and mapped == "off":
     raise ValueError("Conflicting enable_thinking=True and reasoning_effort='off'")
-  return mapped
+  return clamp_reasoning_effort(mapped, cap)
 
 
 def _mem_avail_gib() -> float | None:
@@ -337,6 +371,8 @@ class _GenRequest:
   expect_think: bool = False
   thinking_temperature: float | None = None
   max_thinking_tokens: int | None = None
+  reasoning_effort: str | None = None
+  reasoning_effort_capped_from: str | None = None
   out_q: queue.Queue[tuple[str, typing.Any]] = field(default_factory=queue.Queue)
 
   # Worker-owned state
@@ -398,6 +434,7 @@ class Qwen4ServerEngine:
     dflash2_tree: bool = False,
     ple_bin_path: Path | None = None,
     default_reasoning_effort: str = "high",
+    max_reasoning_effort: str | None = None,
     default_max_tokens: int = 16384,
     default_temperature: float = 0.6,
     default_thinking_temperature: float | None = None,
@@ -424,6 +461,7 @@ class Qwen4ServerEngine:
     self.use_mtp = False if self.use_dflash2 else bool(use_mtp and model.mtp is not None)
     self.ple_bin_path = ple_bin_path
     self.default_reasoning_effort = default_reasoning_effort
+    self.max_reasoning_effort = _validate_max_reasoning_effort(max_reasoning_effort)
     self.default_max_tokens = int(default_max_tokens)
     self.default_temperature = float(default_temperature)
     self.default_thinking_temperature = (
@@ -486,6 +524,7 @@ class Qwen4ServerEngine:
     self._df2_batch_ema_acc: dict[int, float] = {2: 1.5, self.max_batch: 1.5}
     self._length_truncations = 0
     self._thinking_budget_forced_count = 0
+    self._reasoning_effort_capped_count = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
     self._worker_started = False
@@ -739,6 +778,7 @@ class Qwen4ServerEngine:
       tot_df2_tv8 = self._total_dflash2_tv8_steps
       length_truncs = self._length_truncations
       thinking_budget_forced = self._thinking_budget_forced_count
+      reasoning_effort_capped = self._reasoning_effort_capped_count
       worker_err = self._worker_error
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
@@ -767,6 +807,8 @@ class Qwen4ServerEngine:
       "expert_fmt": getattr(self.model, "expert_fmt", "nvfp4"),
       "device_accept": self.model.use_device_accept,
       "vision": bool(self.model.vision is not None),
+      "default_reasoning_effort": self.default_reasoning_effort,
+      "max_reasoning_effort": self.max_reasoning_effort,
       "default_thinking_temperature": self.default_thinking_temperature,
       "default_max_thinking_tokens": self.default_max_thinking_tokens,
       "mtp": self.use_mtp,
@@ -806,6 +848,7 @@ class Qwen4ServerEngine:
         "context_copy_accepted": int(getattr(self.model, "context_copy_accepted", 0)),
         "length_truncations": length_truncs,
         "thinking_budget_forced": thinking_budget_forced,
+        "reasoning_effort_capped": reasoning_effort_capped,
       },
     }
     if worker_err is not None:
@@ -830,6 +873,8 @@ class Qwen4ServerEngine:
     ignore_eos: bool = False,
     thinking_temperature: typing.Any = _UNSET,
     max_thinking_tokens: typing.Any = _UNSET,
+    reasoning_effort: str | None = None,
+    reasoning_effort_capped_from: str | None = None,
     pixel_values: np.ndarray | None = None,
     image_grid_thw: np.ndarray | None = None,
     mrope_cos: np.ndarray | None = None,
@@ -880,6 +925,8 @@ class Qwen4ServerEngine:
       expect_think=bool(expect_think),
       thinking_temperature=eff_think_temp,
       max_thinking_tokens=eff_think_budget,
+      reasoning_effort=reasoning_effort,
+      reasoning_effort_capped_from=reasoning_effort_capped_from,
       in_thinking=bool(expect_think),
       pixel_values=pixel_values,
       image_grid_thw=image_grid_thw,
@@ -1101,6 +1148,8 @@ class Qwen4ServerEngine:
         self._length_truncations += 1
       if req.thinking_budget_forced:
         self._thinking_budget_forced_count += 1
+      if req.reasoning_effort_capped_from is not None:
+        self._reasoning_effort_capped_count += 1
 
     spec_log = (
       f"df2={req.dflash2_steps}(acc={df2_acc:.2f},tv4={req.dflash2_tv4_steps}/tv6={req.dflash2_tv6_steps}/tv8={req.dflash2_tv8_steps})"
@@ -1111,11 +1160,17 @@ class Qwen4ServerEngine:
       f" think_cap={req.max_thinking_tokens}{'(forced)' if req.thinking_budget_forced else ''}"
       if req.max_thinking_tokens is not None else ""
     )
+    if req.reasoning_effort_capped_from is not None:
+      eff_log = f" effort={req.reasoning_effort}(capped_from={req.reasoning_effort_capped_from})"
+    elif req.reasoning_effort is not None:
+      eff_log = f" effort={req.reasoning_effort}"
+    else:
+      eff_log = ""
     print(
       f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
       f"comp={req.generated} think={req.reasoning_tokens} "
       f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
-      f"{spec_log}{tt_log}{tb_log} finish={finish_reason}",
+      f"{spec_log}{tt_log}{tb_log}{eff_log} finish={finish_reason}",
       flush=True,
     )
 
@@ -1134,6 +1189,10 @@ class Qwen4ServerEngine:
     if req.max_thinking_tokens is not None:
       timings_obj["max_thinking_tokens"] = req.max_thinking_tokens
       timings_obj["thinking_budget_forced"] = bool(req.thinking_budget_forced)
+    if req.reasoning_effort is not None:
+      timings_obj["reasoning_effort"] = req.reasoning_effort
+    if req.reasoning_effort_capped_from is not None:
+      timings_obj["reasoning_effort_capped_from"] = req.reasoning_effort_capped_from
     if self.use_dflash2 or req.dflash2_steps > 0:
       timings_obj["dflash2_steps"] = req.dflash2_steps
       timings_obj["dflash2_avg_accepted"] = round(df2_acc, 3)
@@ -2003,6 +2062,8 @@ def _make_handler(engine: Qwen4ServerEngine):
       req_mrope_cos: np.ndarray | None = None
       req_mrope_sin: np.ndarray | None = None
       req_next_rope_pos: int | None = None
+      req_effort: str | None = None
+      req_effort_capped_from: str | None = None
       try:
         if is_chat:
           messages = body.get("messages")
@@ -2014,9 +2075,13 @@ def _make_handler(engine: Qwen4ServerEngine):
             raise ValueError("`chat_template_kwargs` must be an object")
           en_think = body.get("enable_thinking", ctk.get("enable_thinking"))
           raw_effort = body.get("reasoning_effort", ctk.get("reasoning_effort"))
-          effort = normalize_reasoning_effort(
+          requested_effort = normalize_reasoning_effort(
             raw_effort, en_think, default_effort=engine.default_reasoning_effort,
           )
+          effort = clamp_reasoning_effort(requested_effort, engine.max_reasoning_effort)
+          req_effort = effort
+          if effort != requested_effort:
+            req_effort_capped_from = requested_effort
           max_thinking_tokens = top_think_budget
           if max_thinking_tokens is _UNSET:
             max_thinking_tokens = _resolve_thinking_budget_pair(ctk)
@@ -2098,6 +2163,8 @@ def _make_handler(engine: Qwen4ServerEngine):
           ignore_eos=ignore_eos,
           thinking_temperature=thinking_temperature,
           max_thinking_tokens=max_thinking_tokens,
+          reasoning_effort=req_effort,
+          reasoning_effort_capped_from=req_effort_capped_from,
           pixel_values=req_pixel_values,
           image_grid_thw=req_image_grid_thw,
           mrope_cos=req_mrope_cos,
@@ -2543,6 +2610,12 @@ def main() -> None:
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
   ap.add_argument("--ple-resident", action="store_true", default=False)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
+  ap.add_argument(
+    "--max-reasoning-effort",
+    choices=["off", "low", "high", "xhigh"],
+    default=None,
+    help="Upper bound on reasoning_effort (clamps higher request levels while preserving lower levels such as off)",
+  )
   ap.add_argument("--default-max-tokens", type=int, default=16384)
   ap.add_argument("--default-temperature", type=float, default=0.6)
   ap.add_argument("--default-thinking-temperature", type=float, default=None)
@@ -2618,6 +2691,7 @@ def main() -> None:
     dflash2_tree=args.dflash2_tree,
     ple_bin_path=ple_bin_path,
     default_reasoning_effort=args.default_reasoning_effort,
+    max_reasoning_effort=args.max_reasoning_effort,
     default_max_tokens=args.default_max_tokens,
     default_temperature=args.default_temperature,
     default_thinking_temperature=args.default_thinking_temperature,
@@ -2645,7 +2719,8 @@ def main() -> None:
     f"mtp={engine.use_mtp}, mtp_k={args.mtp_k if engine.use_mtp else 0}, "
     f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, tree={engine.dflash2_tree}, "
     f"draft_lm_head={args.draft_lm_head}, "
-    f"default_reasoning_effort={args.default_reasoning_effort}, default_max_tokens={args.default_max_tokens}, "
+    f"default_reasoning_effort={args.default_reasoning_effort}, max_reasoning_effort={engine.max_reasoning_effort}, "
+    f"default_max_tokens={args.default_max_tokens}, "
     f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature}, "
     f"default_max_think={engine.default_max_thinking_tokens})",
     flush=True,

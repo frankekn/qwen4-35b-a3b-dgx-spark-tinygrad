@@ -35,6 +35,7 @@ from server_qwen4 import (
   Qwen4ServerEngine,
   Qwen4TokenStreamParser,
   _validate_thinking_budget,
+  clamp_reasoning_effort,
   create_http_server,
   normalize_reasoning_effort,
   serve_http_until_exit,
@@ -117,6 +118,28 @@ class TestQwen4ServerUnit(unittest.TestCase):
       normalize_reasoning_effort("invalid_level", None)
     with self.assertRaises(ValueError):
       normalize_reasoning_effort("off", True)
+    self.assertEqual(clamp_reasoning_effort("high", "low"), "low")
+    self.assertEqual(clamp_reasoning_effort("xhigh", "low"), "low")
+    self.assertEqual(clamp_reasoning_effort("low", "low"), "low")
+    self.assertEqual(clamp_reasoning_effort("off", "low"), "off")
+    self.assertEqual(clamp_reasoning_effort("high", None), "high")
+    self.assertEqual(normalize_reasoning_effort("high", None, max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort("medium", None, max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort("xhigh", None, max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort(None, True, "off", max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort(None, None, "high", max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort("low", None, max_effort="low"), "low")
+    self.assertEqual(normalize_reasoning_effort("off", None, max_effort="low"), "off")
+    self.assertEqual(normalize_reasoning_effort("none", None, max_effort="low"), "off")
+    self.assertEqual(normalize_reasoning_effort("minimal", None, max_effort="low"), "off")
+    self.assertEqual(normalize_reasoning_effort("high", False, max_effort="low"), "off")
+    self.assertEqual(normalize_reasoning_effort("high", None, max_effort="off"), "off")
+    with self.assertRaises(ValueError):
+      normalize_reasoning_effort("low", None, max_effort="invalid_cap")
+    with self.assertRaises(ValueError):
+      clamp_reasoning_effort("medium", "low")
+    with self.assertRaises(ValueError):
+      normalize_reasoning_effort("off", True, max_effort="low")
 
   def test_02_stream_parser_think_content_tool_calls_and_stop(self):
     tok = _build_synthetic_tokenizer(1024)
@@ -2534,6 +2557,180 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       self.assertAlmostEqual(float(m_mtp.mtp_calls[1][2][sm]["temperature"]), 0.6)
     finally:
       eng_mtp.close()
+
+  def test_13_max_reasoning_effort_cap_http(self):
+    tok = _build_synthetic_tokenizer(1024)
+    eot_id = tok.eot_id
+
+    class _FakeEffortModel:
+      def __init__(self):
+        self.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+        self.batch_size = 1
+        self.prefill_chunk_size = 64
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = Device.DEFAULT
+        self.vision = None
+        self.mtp = None
+        self.mtp_k = 0
+        self.t_v = 1
+        self.dflash2 = None
+        self.ple_storage = None
+        self.ple_meta = None
+        self._compact_decode_runners: dict = {}
+        self._batch_mtp_runners: dict = {}
+        self._gdn_commit_graphs: dict = {}
+        self._dflash2_verify_runners: dict = {}
+        self._prefill_runner = None
+        self._decode_runner = None
+        self.seq_positions = [0]
+        self.token_histories = [[]]
+        self._mtp_active_slots = [False]
+        self._dflash2_active_slots = [False]
+        self._mtp_slots = [0]
+        self._mtp_prev_emitted_slots = [[]]
+        self._slot_rope_dirty = [False]
+        self._slot_last_hyper_x = [None]
+        self.seen_prompts: list[str] = []
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        self.seen_prompts.append(tok.decode(list(prompt_ids)))
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[42] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], _offset: int, **_kw):
+        return len(prompt_ids), self.prefill_slot(slot, prompt_ids)
+
+      def decode_slots_batch_step(self, slot_ids: list[int], _token_ids: list[int], **_kw):
+        self.seq_positions[slot_ids[0]] += 1
+        tv = np.full((1, 64), -20.0, dtype=np.float32)
+        ti = np.zeros((1, 64), dtype=np.int32)
+        tv[0, 0] = 30.0
+        ti[0, 0] = eot_id
+        return [eot_id], (tv, ti), None
+
+      def close(self) -> None:
+        pass
+
+    m = _FakeEffortModel()
+    eng = Qwen4ServerEngine(
+      m,  # type: ignore[arg-type]
+      tok,
+      model_alias="qwen4-effort-cap-test",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      default_reasoning_effort="high",
+      max_reasoning_effort="low",
+      default_temperature=0.0,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    srv = None
+    srv_thread = None
+    try:
+      eng.start()
+      srv = create_http_server("127.0.0.1", 0, eng)
+      port = int(srv.server_address[1])
+      srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+      srv_thread.start()
+
+      st_h, health0 = _http_json(port, "GET", "/health")
+      self.assertEqual(st_h, 200)
+      self.assertEqual(health0["default_reasoning_effort"], "high")
+      self.assertEqual(health0["max_reasoning_effort"], "low")
+      self.assertEqual(health0["metrics"]["reasoning_effort_capped"], 0)
+
+      # high / medium / xhigh / omitted (default high) -> all clamped to low
+      for idx, (extra, capped_from) in enumerate(
+        (
+          ({"reasoning_effort": "high"}, "high"),
+          ({"reasoning_effort": "medium"}, "high"),
+          ({"reasoning_effort": "xhigh"}, "xhigh"),
+          ({}, "high"),
+        ),
+        1,
+      ):
+        st, resp = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-effort-cap-test",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          "temperature": 0.0,
+          **extra,
+        })
+        self.assertEqual(st, 200)
+        self.assertIn("Reasoning effort is set to low.", m.seen_prompts[-1])
+        self.assertNotIn("Reasoning effort is set to high.", m.seen_prompts[-1])
+        self.assertNotIn("Reasoning effort is set to xhigh.", m.seen_prompts[-1])
+        self.assertEqual(resp["timings"]["reasoning_effort"], "low")
+        self.assertEqual(resp["timings"]["reasoning_effort_capped_from"], capped_from)
+        _, hk = _http_json(port, "GET", "/health")
+        self.assertEqual(hk["metrics"]["reasoning_effort_capped"], idx)
+
+      # explicit low stays low without incrementing capped counter
+      st_l, resp_l = _http_json(port, "POST", "/v1/chat/completions", {
+        "model": "qwen4-effort-cap-test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "reasoning_effort": "low",
+      })
+      self.assertEqual(st_l, 200)
+      self.assertIn("Reasoning effort is set to low.", m.seen_prompts[-1])
+      self.assertEqual(resp_l["timings"]["reasoning_effort"], "low")
+      self.assertNotIn("reasoning_effort_capped_from", resp_l["timings"])
+
+      # explicit off and enable_thinking=False remain off (lower than cap)
+      for extra in (
+        {"reasoning_effort": "off"},
+        {"reasoning_effort": "high", "enable_thinking": False},
+      ):
+        st_o, resp_o = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-effort-cap-test",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          "temperature": 0.0,
+          **extra,
+        })
+        self.assertEqual(st_o, 200)
+        self.assertIn("Reasoning effort is set to off.", m.seen_prompts[-1])
+        self.assertEqual(resp_o["timings"]["reasoning_effort"], "off")
+        self.assertNotIn("reasoning_effort_capped_from", resp_o["timings"])
+
+      _, h_end = _http_json(port, "GET", "/health")
+      self.assertEqual(h_end["metrics"]["reasoning_effort_capped"], 4)
+
+      # invalid effort or conflicting off+enable_thinking=True -> 400
+      for bad_payload in (
+        {"reasoning_effort": "bogus"},
+        {"reasoning_effort": "off", "enable_thinking": True},
+      ):
+        st_b, _ = _http_json(port, "POST", "/v1/chat/completions", {
+          "model": "qwen4-effort-cap-test",
+          "messages": [{"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          **bad_payload,
+        })
+        self.assertEqual(st_b, 400)
+    finally:
+      if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+      if srv_thread is not None:
+        srv_thread.join(timeout=5)
+      eng.close()
+      m.close()
 
 
 if __name__ == "__main__":

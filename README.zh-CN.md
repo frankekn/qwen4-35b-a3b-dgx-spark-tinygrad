@@ -188,7 +188,7 @@ python run_qwen4.py --model-dir "$QWEN4_MODEL_DIR" --max-context 262144 --ple-ca
 
 ### 7. OpenAI 兼容 HTTP 服务器（`server_qwen4.py` / `./serve.sh`，Contract B）
 
-`server_qwen4.py` 提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（支持流式 SSE 与非流式、OpenAI `image_url` 图像输入、`reasoning_content`、`tool_calls`、单次请求 `"thinking_temperature"` 与 `"max_thinking_tokens"`）和 `POST /v1/completions`（默认端口 `8892`）。当存在 `visual.safetensors` 时自动加载原生视觉（`--vision` / `--no-vision`、`--allow-local-images`）；DFlash2 树状模式默认启用无损 Context Copy（可用 `--no-context-copy` 或 `CONTEXT_COPY=0` 关闭）；`./serve.sh` 默认设置 `PREFILL_CHUNK=1024`、`DEFAULT_TEMPERATURE=0.6` 与 `DEFAULT_THINKING_TEMPERATURE=0.9`（设为 `""`、`none` 或 `off` 可禁用，且绝不覆盖 `temperature=0` / `top_k=1` 贪婪解码），并支持 `--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）。
+`server_qwen4.py` 提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（支持流式 SSE 与非流式、OpenAI `image_url` 图像输入、`reasoning_content`、`tool_calls`、单次请求 `"thinking_temperature"` 与 `"max_thinking_tokens"`）和 `POST /v1/completions`（默认端口 `8892`）。当存在 `visual.safetensors` 时自动加载原生视觉（`--vision` / `--no-vision`、`--allow-local-images`）；DFlash2 树状模式默认启用无损 Context Copy（可用 `--no-context-copy` 或 `CONTEXT_COPY=0` 关闭）；`./serve.sh` 默认设置 `PREFILL_CHUNK=1024`、`DEFAULT_TEMPERATURE=0.6` 与 `DEFAULT_THINKING_TEMPERATURE=0.9`（设为 `""`、`none` 或 `off` 可禁用，且绝不覆盖 `temperature=0` / `top_k=1` 贪婪解码），并支持 `--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）与 `--max-reasoning-effort`（`MAX_REASONING_EFFORT`）。
 
 ```bash
 # 直接启动多路批处理 DFlash2 + Hybrid Tree+Block 验证（DFLASH2_TREE=1、max_checkpoints=48、分块预填充 1024）
@@ -235,7 +235,7 @@ python -m unittest -v test_parity_real_qwen4.py
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 27,323 | `sm_121a` CUDA/PTX 内核：MXFP8/NVFP4 GEMM/GEMV、MXFP8 Prefill 融合 `gu_q` + `S=4` 条带 Down、Dual-BF16 router TC + 融合排序/`xbf16`、BF16-TC + `S=8` 条带 MoE Prefill、GDN、环形 `conv1d`、QSA（`1M`、128t TC Union、FP16/NVFP4 KV、MRoPE）、Top-K、TC DFlash2 Attn + 设备端验证（含 `has_q=2` Context Copy）、GPU 常驻 PLE gather |
 | [model_qwen4.py](model_qwen4.py) | 9,042 | 40 层 `Qwen4TinygradModel`、MXFP8/NVFP4 MoE 加载器、异步 Prefill/Decode/MTP/DFlash2（`B=1..4`、Context Copy Mode A/B）执行器、可选 GPU 常驻 PLE（含批处理 MTP）+ 环形 `conv1d` 路径、窗口化 mRoPE、`PrefixCheckpointCache`（`align=64`） |
 | [ple_nvme.py](ple_nvme.py) | 3,419 | NVMe `O_DIRECT` + `io_uring` 排序批量读取器 + S3-FIFO 热缓存 + 树状感知投机 PLE 预取 + 可选 `O_DIRECT` 分块 GPU 常驻 PLE 表（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,661 | OpenAI 兼容 HTTP/SSE 服务器、图像输入、thinking 温度切换与 `"max_thinking_tokens"` 上限、`stop`+`<think>` 正文保护、Radix/SSD 前缀缓存（`6.0 GiB`）、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
+| [server_qwen4.py](server_qwen4.py) | 2,736 | OpenAI 兼容 HTTP/SSE 服务器、图像输入、thinking 温度切换与 `"max_thinking_tokens"`、`--max-reasoning-effort` 上限、`stop`+`<think>` 正文保护、Radix/SSD 前缀缓存（`6.0 GiB`）、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 2,484 | 无损 12-bit `bf16x` 打包器 + Blackwell BF16 Tensor Core GEMM 与 HC（含 `17<=M<=32` K-split + BF16 `xn`）内核 |
 | [cuda_runtime.py](cuda_runtime.py) | 2,146 | CUDA 编译（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` 捕获/剥离与零同步串接设备端验证及常驻 PLE 执行器 |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | 零依赖图像解码、双立方缩放、27 层 `Qwen4VisionModel`、ViT FlashAttn/RoPE、3D 交错 MRoPE |
@@ -250,9 +250,9 @@ python -m unittest -v test_parity_real_qwen4.py
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 241 | 零依赖纯 Python Qwen4 `tiktoken.model` BPE 分词器（`248,320` 词表） |
 | [run_qwen4.py](run_qwen4.py) | 234 | CLI 入口（纯 `B=1`、`--mtp`、`--dflash2`、`--kv-format`、`--ple-resident`、`--bench`、`--bench-batch`） |
 | [safetensors_io.py](safetensors_io.py) | 234 | 极简零依赖 safetensors 读写器 |
-| [serve.sh](serve.sh) | 206 | 进程组管理的服务启动脚本（`run`/`start`/`stop`/`status`，支持 `DFLASH2_TREE`、`CONTEXT_COPY`、`PLE_RESIDENT`、`DEFAULT_MAX_THINKING_TOKENS`、`MAX_CHECKPOINTS=48`） |
+| [serve.sh](serve.sh) | 210 | 进程组管理的服务启动脚本（`run`/`start`/`stop`/`status`，支持 `DFLASH2_TREE`、`CONTEXT_COPY`、`PLE_RESIDENT`、`DEFAULT_MAX_THINKING_TOKENS`、`MAX_REASONING_EFFORT`、`MAX_CHECKPOINTS=48`） |
 | [checkpoint.py](checkpoint.py) | 178 | Hugging Face 检查点清单与重试 HTTP Range 分片客户端（`4xx` 快速失败） |
-| `test_*.py`（15 套测试，含 `test_mxfp8_moe_qwen4.py`、`test_context_copy_dflash2_qwen4.py`、`test_packed_reader_qwen4.py`） | 15,825 | 单元测试（核心 **53/53** / 14 套离线与合成 **96/96** + 实机 40 层 MXFP8 **3/3** & NVFP4 **3/3** 通过，`0` 跳过）、`266/266` `sm_121a` 零溢出审计、`test_gguf_oracle_qwen4.py`（`166777c` 与 `bbb064c`）、合成 4L 与真实 40L（`test_parity_real_qwen4.py`）一致性门禁 |
+| `test_*.py`（15 套测试，含 `test_mxfp8_moe_qwen4.py`、`test_context_copy_dflash2_qwen4.py`、`test_packed_reader_qwen4.py`） | 16,022 | 单元测试（核心 **54/54** / 14 套离线与合成 **97/97** + 实机 40 层 MXFP8 **3/3** & NVFP4 **3/3** 通过，`0` 跳过）、`266/266` `sm_121a` 零溢出审计、`test_gguf_oracle_qwen4.py`（`166777c` 与 `bbb064c`）、合成 4L 与真实 40L（`test_parity_real_qwen4.py`）一致性门禁 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | 完整模型架构、内核套件对照表、`bf16x`、PLE `io_uring`、两阶段 GDN、DFlash2 与服务器内部实现 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline 分析、Prefill / MTP / DFlash2 / 256K / 1M / 批处理基准、一致性门禁与 Needlefish 评测 |
 

@@ -188,7 +188,7 @@ python run_qwen4.py --model-dir "$QWEN4_MODEL_DIR" --max-context 262144 --ple-ca
 
 ### 7. OpenAI 互換 HTTP サーバー（`server_qwen4.py` / `./serve.sh`、Contract B）
 
-`server_qwen4.py` は `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（SSE ストリーミング・非ストリーミング・OpenAI `image_url` 画像入力・`reasoning_content`・`tool_calls`・リクエスト単位の `"thinking_temperature"` と `"max_thinking_tokens"` 対応）、および `POST /v1/completions`（デフォルトポート `8892`）を提供します。`visual.safetensors` がある場合はネイティブ Vision を自動ロードし（`--vision` / `--no-vision`、`--allow-local-images`）、DFlash2 ツリーモード時はロスレス Context Copy が既定で有効化されます（`--no-context-copy` / `CONTEXT_COPY=0` で無効化可）。`./serve.sh` のデフォルトは `PREFILL_CHUNK=1024`、`DEFAULT_TEMPERATURE=0.6`、`DEFAULT_THINKING_TEMPERATURE=0.9` で（`""`・`none`・`off` で無効化、貪欲指定 `temperature=0` / `top_k=1` は常に維持）、`--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）および `--max-reasoning-effort`（`MAX_REASONING_EFFORT`）にも対応します。
+`server_qwen4.py` は `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（SSE ストリーミング・非ストリーミング・OpenAI `image_url` 画像入力・`reasoning_content`・`tool_calls`・リクエスト単位の `"thinking_temperature"` と `"max_thinking_tokens"` 対応）、および `POST /v1/completions`（デフォルトポート `8892`）を提供します。`visual.safetensors` がある場合はネイティブ Vision を自動ロードし（`--vision` / `--no-vision`、`--allow-local-images`）、DFlash2 ツリーモード時はロスレス Context Copy が既定で有効化されます（`--no-context-copy` / `CONTEXT_COPY=0` で無効化可）。`./serve.sh` のデフォルトは `PREFILL_CHUNK=1024`、`PREFILL_DECODE_STEPS=1`（`--prefill-decode-steps`）、`DEFAULT_TEMPERATURE=0.6`、`DEFAULT_THINKING_TEMPERATURE=0.9` で（`""`・`none`・`off` で無効化、貪欲指定 `temperature=0` / `top_k=1` は常に維持）、`--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）および `--max-reasoning-effort`（`MAX_REASONING_EFFORT`）にも対応します。
 
 ```bash
 # マルチストリーム・バッチ DFlash2 の直接起動（--dflash2-tree で Hybrid Tree+Block 検証を有効化、チャンク化 Prefill 1024）
@@ -237,15 +237,15 @@ python -m unittest -v test_parity_real_qwen4.py
 | ファイル | 行数 | 役割 |
 |---|---:|---|
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 27,323 | `sm_121a` CUDA/PTX カーネル（266/266 ゼロスピル）：MXFP8/NVFP4、MXFP8 Prefill 融合 `gu_q` + `S=4` Striped Down、Dual-BF16 router TC + 融合ソート/`xbf16`、`S=8` Striped BF16-TC MoE、GDN、リング `conv1d`、1M QSA（FP16/NVFP4 KV, Indexer+Top-K, 128t TC Union）、TC DFlash2 Attn + デバイス検証（`has_q=2` Context Copy 含む）、GPU 常駐 PLE gather |
-| [model_qwen4.py](model_qwen4.py) | 9,042 | 40 層 `Qwen4TinygradModel`、MXFP8/NVFP4 MoE ローダー、Prefill/Decode/MTP/DFlash2（`B=1..4`・Context Copy Mode A/B）ランナー、GPU 常駐 PLE（バッチ MTP 含む）+ リング `conv1d`、ウィンドウ MRoPE、分岐 `PrefixCheckpointCache`（`align=64`） |
+| [model_qwen4.py](model_qwen4.py) | 9,016 | 40 層 `Qwen4TinygradModel`、MXFP8/NVFP4 MoE ローダー、Prefill/Decode/MTP/DFlash2（`B=1..4`・6-gram 全スロット `ContextCopyIndex` バイパス）ランナー、GPU 常駐 PLE（バッチ MTP 含む）+ リング `conv1d`、ウィンドウ MRoPE、分岐 `PrefixCheckpointCache`（`align=64`） |
 | [ple_nvme.py](ple_nvme.py) | 3,419 | NVMe `O_DIRECT` + `io_uring` ソート済みバッチリーダー + S3-FIFO ホットキャッシュ + ツリー投機 PLE プリフェッチ + オプトイン `O_DIRECT` 分割 GPU 常駐 PLE（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,736 | OpenAI 互換 HTTP/SSE サーバー、画像入力、thinking 温度切替 & `"max_thinking_tokens"`・`--max-reasoning-effort` 上限、`stop`+`<think>` 保護、`max_checkpoints=48` / `6.0 GiB`、Radix/SSD、1M、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
+| [server_qwen4.py](server_qwen4.py) | 2,842 | OpenAI 互換 HTTP/SSE サーバー、画像入力、thinking 温度切替 & `"max_thinking_tokens"`・`--max-reasoning-effort` 上限、`stop`+`<think>` 保護、`max_checkpoints=48` / `6.0 GiB`、Radix/SSD、1M、`--prefill-decode-steps`、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 2,484 | ロスレス 12-bit `bf16x` パッカー + Blackwell BF16 Tensor Core GEMM & HC（`17<=M<=32` K-split + BF16 `xn` 含む）カーネル |
 | [cuda_runtime.py](cuda_runtime.py) | 2,146 | CUDA コンパイル（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` キャプチャ/ストリップ & ゼロ同期チェイン・デバイス検証 / 常駐 PLE ランナー |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | 外部依存ゼロの画像デコーダ、バイキュービック前処理、27 層 `Qwen4VisionModel`、ViT FlashAttn/RoPE、3D インターリーブ MRoPE |
 | [pack_qwen4.py](pack_qwen4.py) | 1,586 | ストリーミング BF16 / `--repo` / `--expert-fmt mxfp8|nvfp4` / ModelOpt / 直接 GGUF v2/v3（`--gguf` + アトミック公開ロック）-> 統合パッカー |
 | [prefix_radix.py](prefix_radix.py) | 1,425 | 256-token Radix（デフォルト `6.0 GiB`、マルチモーダル `rope_delta` 保存）+ `align=64` 分岐 Split チェックポイント + 任意 CRC32 `O_DIRECT` NVMe SSD 階層 |
-| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,204 | 純粋 TinyGrad 5 層 DFlash2 ブロック拡散ドラフター + causal `blk_eff` 切り詰め、`ContextCopyIndex`、Hybrid Tree+Block `T_v` 制御 & チェイン非同期インジェスト |
+| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,184 | 純粋 TinyGrad 5 層 DFlash2 ブロック拡散ドラフター + causal `blk_eff` 切り詰め、Hybrid Tree+Block `T_v` 制御 & チェイン非同期インジェスト |
 | [encoding_qwen4.py](encoding_qwen4.py) | 867 | Qwen4 チャット & マルチモーダルプロトコル・エンコーダー（`EncodeSegment` 制御トークン分離）& アシスタント応答パーサー |
 | [verify_bf16_ref_40l.py](verify_bf16_ref_40l.py) | 744 | ゲート 3：独立 40 層ストリーミング未量子化 HF BF16 参照フォワードパス |
 | [scripts/eval_gb10.py](scripts/eval_gb10.py) | 505 | 単一 GPU 静的ハイジーン / PTXAS + fast/mid 40 層評価ツール |
@@ -254,9 +254,9 @@ python -m unittest -v test_parity_real_qwen4.py
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 241 | 外部依存ゼロの純粋 Python Qwen4 `tiktoken.model` BPE トークナイザ（`248,320` 語彙） |
 | [run_qwen4.py](run_qwen4.py) | 234 | CLI エントリポイント（純粋 `B=1`、`--mtp`、`--dflash2`、`--dflash2-tree`、`--kv-format`、`--ple-resident`、`--bench`、`--bench-batch`） |
 | [safetensors_io.py](safetensors_io.py) | 234 | 最小限・依存ゼロの safetensors リーダー & ライター |
-| [serve.sh](serve.sh) | 210 | プロセスグループ管理型サーバー起動スクリプト（`run`/`start`/`stop`/`status`、デフォルト `MAX_CHECKPOINTS=48` / `MAX_CHECKPOINT_GB=6.0` / `DEFAULT_THINKING_TEMPERATURE=0.9` / `CONTEXT_COPY=1` / `DFLASH2_TREE=0` / `PLE_RESIDENT=0`、`DEFAULT_MAX_THINKING_TOKENS`・`MAX_REASONING_EFFORT` 対応） |
+| [serve.sh](serve.sh) | 218 | プロセスグループ管理型サーバー起動スクリプト（`run`/`start`/`stop`/`status`、デフォルト `MAX_CHECKPOINTS=48` / `MAX_CHECKPOINT_GB=6.0` / `DEFAULT_THINKING_TEMPERATURE=0.9` / `CONTEXT_COPY=1` / `DFLASH2_TREE=0` / `PLE_RESIDENT=0`、`PREFILL_DECODE_STEPS`・`DEFAULT_MAX_THINKING_TOKENS`・`MAX_REASONING_EFFORT` 対応） |
 | [checkpoint.py](checkpoint.py) | 178 | Hugging Face チェックポイントマニフェスト & リトライ付き HTTP Range シャードクライアント（`4xx` 即時失敗） |
-| `test_*.py`（15 スイート、コア `54/54`・14 スイート `97/97`＋実 40 層 MXFP8 `3/3` & NVFP4 `3/3`、`0` スキップ） | 16,022 | 単体テスト、`266/266` `sm_121a` ゼロスピル監査、`test_mxfp8_moe_qwen4.py` / `test_context_copy_dflash2_qwen4.py` / `test_packed_reader_qwen4.py` / `test_gguf_oracle_qwen4.py`、合成 4L & 実 40L（`test_parity_real_qwen4.py`）パリティゲート |
+| `test_*.py`（15 スイート、コア `55/55`・14 スイート `99/99`＋実 40 層 MXFP8 `3/3` & NVFP4 `3/3`、`0` スキップ） | 16,427 | 単体テスト、`266/266` `sm_121a` ゼロスピル監査、`test_mxfp8_moe_qwen4.py` / `test_context_copy_dflash2_qwen4.py` / `test_packed_reader_qwen4.py` / `test_gguf_oracle_qwen4.py`、合成 4L & 実 40L（`test_parity_real_qwen4.py`）パリティゲート |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | モデルアーキテクチャ詳細、カーネルスイート対応表、`bf16x`、PLE `io_uring`、2 フェーズ GDN、DFlash2 & サーバー内部設計 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 ルーフライン計測、Prefill / MTP / DFlash2 / 256K / 1M / バッチベンチマーク、パリティゲート & Needlefish 評価 |
 

@@ -20,7 +20,6 @@ from model_qwen4 import (
   PrefixCheckpointCache,
   Qwen4TinygradModel,
   _build_copy_linear_tree,
-  _graft_copy_branch_into_tree,
   _verify_dflash2_tree_step,
   load_qwen4_packed,
 )
@@ -108,21 +107,6 @@ def _pack_tree_params(
   out[:, 11] = -1
   out[:, 12] = -1
   return out
-
-
-def _sample_wo_repl(rng: np.random.Generator, ids: np.ndarray, probs: np.ndarray, count: int) -> list[int]:
-  rem_ids = list(int(x) for x in ids)
-  rem_p = [float(p) for p in probs]
-  chosen: list[int] = []
-  for _ in range(count):
-    tot = sum(rem_p)
-    if tot <= 1e-12 or not rem_ids:
-      break
-    norm_p = [p / tot for p in rem_p]
-    idx = int(rng.choice(len(rem_ids), p=norm_p))
-    chosen.append(rem_ids.pop(idx))
-    rem_p.pop(idx)
-  return chosen
 
 
 class TestContextCopyDFlash2(unittest.TestCase):
@@ -289,7 +273,7 @@ class TestContextCopyDFlash2(unittest.TestCase):
     ml_rb2, ct_rb2 = idx_win.query(rolled, anchor=9993, max_cont=7)
     self.assertEqual((ml_rb2, ct_rb2), (0, []))
 
-  def test_02_tree_builders_and_hybrid_graft_invariants(self) -> None:
+  def test_02_copy_linear_tree_builder_invariants(self) -> None:
     anchor = 42
     for cur_tv in (4, 8):
       for clen in (1, 2, 3, 5, 7, 10):
@@ -303,36 +287,6 @@ class TestContextCopyDFlash2(unittest.TestCase):
         self.assertEqual(toks[1 : 1 + n_fill].tolist(), cont[:n_fill])
         for k in range(1 + n_fill, cur_tv):
           self.assertEqual(int(toks[k]), anchor)
-
-    # Hybrid graft onto root when cont[0] is not in 0..3
-    base_parents = [-1, 0, 1, 2, 0, 4, 5, 6]
-    base_toks = np.array([10, 20, 21, 22, 99, 98, 97, 96], dtype=np.int32)
-    base_meta = _build_full_tree_meta(base_parents)
-    toks_h = base_toks.copy()
-    meta_h = base_meta.copy()
-    ng = _graft_copy_branch_into_tree(toks_h, meta_h, [30, 31, 32, 33, 34])
-    self.assertEqual(ng, 4)
-    np.testing.assert_array_equal(toks_h[:4], base_toks[:4])
-    np.testing.assert_array_equal(meta_h[:4], base_meta[:4])
-    self.assertEqual(toks_h[4:8].tolist(), [30, 31, 32, 33])
-    np.testing.assert_array_equal(meta_h, _build_full_tree_meta([-1, 0, 1, 2, 0, 4, 5, 6]))
-
-    # Hybrid graft deduplicates shared prefix [20, 21] in nodes 0..3 and attaches remaining at node 2
-    toks_d = base_toks.copy()
-    meta_d = base_meta.copy()
-    ng_d = _graft_copy_branch_into_tree(toks_d, meta_d, [20, 21, 55, 56])
-    self.assertEqual(ng_d, 2)
-    self.assertEqual(toks_d[4:6].tolist(), [55, 56])
-    self.assertEqual(int(toks_d[6]), 10)
-    self.assertEqual(int(toks_d[7]), 10)
-    np.testing.assert_array_equal(meta_d, _build_full_tree_meta([-1, 0, 1, 2, 2, 4, -1, -1]))
-
-    # Zero-graft when entire continuation is already present inside nodes 0..3
-    toks_z = base_toks.copy()
-    meta_z = base_meta.copy()
-    self.assertEqual(_graft_copy_branch_into_tree(toks_z, meta_z, [20, 21]), 0)
-    np.testing.assert_array_equal(toks_z, base_toks)
-    np.testing.assert_array_equal(meta_z, base_meta)
 
   def test_context_copy_bypass_preserves_mixed_batch_chaining(self) -> None:
     class VerifyReached(Exception):
@@ -381,13 +335,13 @@ class TestContextCopyDFlash2(unittest.TestCase):
           acc_params = runner.step_device_accept.call_args.args[7]
           np.testing.assert_array_equal(acc_params[:, 6], [int(not bypass)] * len(slots))
 
-  def test_03_mode_a_and_mode_b_lossless_sampling_parity_gpu_and_host(self) -> None:
+  def test_03_mode_a_lossless_sampling_parity_gpu_and_host(self) -> None:
     rng = np.random.default_rng(202612093)
     V, K_OUT = 64, 64
     T_V, DEPTH, Q_W = 8, 7, 16
     TEMP, TOP_P, TOP_K = 1.0, 0.95, 20
 
-    # Peaked-but-broad logits so top-20 covers significant mass and grafted tokens have nonzero mass
+    # Peaked-but-broad logits so top-20 covers significant mass
     logits_base = (rng.standard_normal((T_V, V)) * 0.6).astype(np.float32)
     logits_base[0, :6] = np.array([2.2, 1.9, 1.6, 1.5, 1.2, 1.0], dtype=np.float32)
     logits_base[1, :6] = np.array([2.0, 1.7, 1.6, 1.3, 1.1, 0.9], dtype=np.float32)
@@ -396,8 +350,6 @@ class TestContextCopyDFlash2(unittest.TestCase):
     topi_row = np.argsort(-logits_base, axis=-1, kind="stable")[:, :K_OUT].astype(np.int32)
     topv_row = np.take_along_axis(logits_base, topi_row, axis=-1).astype(np.float32)
     p0_ref = _expected_target_probs(logits_base[0], temp=TEMP, top_p=TOP_P, top_k=TOP_K)
-    p1_ref = _expected_target_probs(logits_base[1], temp=TEMP, top_p=TOP_P, top_k=TOP_K)
-    p4_ref = _expected_target_probs(logits_base[4], temp=TEMP, top_p=TOP_P, top_k=TOP_K)
 
     # 3a: Mode A (has_q=0) on linear chain 0->1->2->3->4->5->6->7
     anchor = 10
@@ -461,195 +413,6 @@ class TestContextCopyDFlash2(unittest.TestCase):
     diff_a_host = float(np.max(np.abs(cnt0_host / float(n_draws) - p0_ref)))
     self.assertLess(diff_a_host, 0.015, f"Mode A Host step-0 max_abs_diff={diff_a_host:.5f}")
     self.assertGreater(multi_acc_host, 0)
-
-    # 3b: Mode B Hybrid Root Adversarial (tok_copy=2 in cids[0] with cprobs[0] >= 0.30, attached to root 0)
-    b_hyb = 500
-    n_rounds_hyb = n_draws // b_hyb
-    tv_hyb = Tensor(np.broadcast_to(topv_row[None], (b_hyb, T_V, K_OUT)).copy(), device="CUDA").realize()
-    ti_hyb = Tensor(np.broadcast_to(topi_row[None], (b_hyb, T_V, K_OUT)).copy(), dtype=dtypes.int32, device="CUDA").realize()
-    pk_hyb = Tensor.zeros((b_hyb, T_V + 3), dtype=dtypes.int32, device="CUDA").realize()
-    cm_hyb = Tensor.zeros((b_hyb, 4), dtype=dtypes.int32, device="CUDA").realize()
-    im_hyb = Tensor.zeros((b_hyb, 4), dtype=dtypes.int32, device="CUDA").realize()
-
-    # Proposal q[0]: tok 2 (copy target!) has weight 0.35; other top tokens share remaining 0.65
-    q0_ids = np.arange(Q_W, dtype=np.int32)
-    q0_probs = np.array([0.20, 0.15, 0.35, 0.10, 0.06, 0.04, 0.02, 0.02] + [0.0075] * 8, dtype=np.float32)
-    q0_probs /= q0_probs.sum()
-    q_sub_ids = np.arange(Q_W, dtype=np.int32)
-    q_sub_probs = np.array([0.25, 0.20, 0.35, 0.05] + [0.0125] * 12, dtype=np.float32)
-    q_sub_probs /= q_sub_probs.sum()
-
-    def _build_hyb_trial_arrays(batch: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-      tt = np.zeros((batch, T_V), dtype=np.int32)
-      tm = np.zeros((batch, T_V, 4), dtype=np.int32)
-      ci = np.zeros((batch, DEPTH, Q_W), dtype=np.int32)
-      cp = np.zeros((batch, DEPTH, Q_W), dtype=np.float32)
-      for r in range(batch):
-        ci[r, 1:4] = q_sub_ids
-        ci[r, 0] = q0_ids
-        cp[r, 0] = q0_probs
-        for d in range(1, 4):
-          cp[r, d] = q_sub_probs
-        # Draft 2 root children + 1 depth-2 child in nodes 0..3 without replacement
-        ch0 = _sample_wo_repl(rng, q0_ids, q0_probs, 2)
-        ch1 = _sample_wo_repl(rng, q_sub_ids, q_sub_probs, 1)
-        t_row = np.array([anchor, ch0[0], ch0[1], ch1[0], 0, 0, 0, 0], dtype=np.int32)
-        m_row = _build_full_tree_meta([-1, 0, 0, 1, -1, -1, -1, -1])
-        # Copy continuation starts with tok 2 (adversarial: q0_probs[2] == 0.35!)
-        _graft_copy_branch_into_tree(t_row, m_row, [2, 3, 4, 5])
-        tt[r] = t_row
-        tm[r] = m_row
-      return tt, tm, ci, cp
-
-    cnt_hyb_gpu = np.zeros((V,), dtype=np.int64)
-    copy_node_hits_gpu = 0
-    for rd in range(n_rounds_hyb):
-      tt_b, tm_b, ci_b, cp_b = _build_hyb_trial_arrays(b_hyb)
-      sds = rng.integers(1, (1 << 62), size=b_hyb, dtype=np.int64)
-      par = _pack_tree_params(
-        np.arange(b_hyb, dtype=np.int32) % 4,
-        np.full((b_hyb,), 40 + rd, dtype=np.int32),
-        sds,
-        np.full((b_hyb,), 2, dtype=np.int32),  # has_q == 2 for Mode B!
-        temp=TEMP, top_p=TOP_P, top_k=TOP_K,
-      )
-      pk_hyb, cm_hyb, im_hyb = cuda_dflash2_accept_tree(
-        Tensor(tt_b, dtype=dtypes.int32, device="CUDA").realize(),
-        Tensor(tm_b, dtype=dtypes.int32, device="CUDA").realize(),
-        tv_hyb, ti_hyb,
-        Tensor(ci_b, dtype=dtypes.int32, device="CUDA").realize(),
-        Tensor(cp_b, dtype=dtypes.float32, device="CUDA").realize(),
-        Tensor(par, dtype=dtypes.int32, device="CUDA").realize(),
-        pk_hyb, cm_hyb, im_hyb,
-      )
-      Tensor.realize(pk_hyb)
-      pk_np = pk_hyb.numpy()
-      cnt_hyb_gpu += np.bincount(pk_np[:, 3], minlength=V)[:V]
-      for r in range(b_hyb):
-        n_keep = int(pk_np[r, 0]) + 1
-        pack = int(pk_np[r, 2])
-        if any(((pack >> (3 * k)) & 7) >= 4 for k in range(n_keep)):
-          copy_node_hits_gpu += 1
-
-    diff_b_gpu = float(np.max(np.abs(cnt_hyb_gpu / float(n_draws) - p0_ref)))
-    self.assertLess(diff_b_gpu, 0.015, f"Mode B GPU max_abs_diff={diff_b_gpu:.5f}")
-    self.assertGreater(copy_node_hits_gpu, 0, "Expected Mode B GPU to accept grafted copy nodes >= 4")
-
-    # Mode B Host verification
-    tt_h_all, tm_h_all, ci_h_all, cp_h_all = _build_hyb_trial_arrays(n_draws)
-    cnt_hyb_host = np.zeros((V,), dtype=np.int64)
-    copy_node_hits_host = 0
-    for i in range(n_draws):
-      em, _, wp, _ = _verify_dflash2_tree_step(
-        tt_h_all[i], tm_h_all[i, :, 0], topv_row, topi_row, lambda: logits_base,
-        TEMP, TOP_P, TOP_K, 0.0, 1.0, 0.0, None, K_OUT, rng,
-        cand_ids=ci_h_all[i], cand_probs=cp_h_all[i], q_node_limit=4,
-      )
-      cnt_hyb_host[em[0]] += 1
-      if any(nd >= 4 for nd in wp):
-        copy_node_hits_host += 1
-    diff_b_host = float(np.max(np.abs(cnt_hyb_host / float(n_draws) - p0_ref)))
-    self.assertLess(diff_b_host, 0.015, f"Mode B Host max_abs_diff={diff_b_host:.5f}")
-    self.assertGreater(copy_node_hits_host, 0, "Expected Mode B Host to accept grafted copy nodes >= 4")
-
-    # 3c: Child-attached length-1 copy leaf 1->4 (verifying is_chain does not bias conditional dist at node 1!)
-    # Root 0 has children [1(tok=0), 2(tok=3)] sampled without replacement; node 1 gets copy leaf 4(tok=2)
-    # even though tok=2 is in cids[1] with cprobs[1] = 0.35!
-    # Also force root 0 to accept node 1 reliably in conditional slice by testing P(em[1] | em[0]==0, win1==1).
-    q1_probs = np.array([0.15, 0.10, 0.35, 0.10] + [0.025] * 12, dtype=np.float32)
-    q1_probs /= q1_probs.sum()
-    cnt_c1_gpu = np.zeros((V,), dtype=np.int64)
-    n_c1_gpu = 0
-    leaf4_hits_gpu = 0
-    for rd in range(n_rounds_hyb):
-      tt_c = np.zeros((b_hyb, T_V), dtype=np.int32)
-      tm_c = np.zeros((b_hyb, T_V, 4), dtype=np.int32)
-      ci_c = np.zeros((b_hyb, DEPTH, Q_W), dtype=np.int32)
-      cp_c = np.zeros((b_hyb, DEPTH, Q_W), dtype=np.float32)
-      for r in range(b_hyb):
-        ci_c[r, 0] = q0_ids
-        cp_c[r, 0] = q0_probs
-        ci_c[r, 1] = q0_ids
-        cp_c[r, 1] = q1_probs
-        ch0 = _sample_wo_repl(rng, q0_ids, q0_probs, 2)
-        if ch0[0] == 0 or ch0[1] == 0:
-          # Put 0 at node 1, other at node 2, then attach copy tok=2 as length-1 child of node 1 (`1 -> 4`)
-          other = ch0[1] if ch0[0] == 0 else ch0[0]
-          t_row = np.array([anchor, 0, other, anchor, 2, anchor, anchor, anchor], dtype=np.int32)
-          m_row = _build_full_tree_meta([-1, 0, 0, -1, 1, -1, -1, -1])
-        else:
-          t_row = np.array([anchor, ch0[0], ch0[1], anchor, 2, anchor, anchor, anchor], dtype=np.int32)
-          m_row = _build_full_tree_meta([-1, 0, 0, -1, 0, -1, -1, -1])
-        tt_c[r] = t_row
-        tm_c[r] = m_row
-      sds = rng.integers(1, (1 << 62), size=b_hyb, dtype=np.int64)
-      par = _pack_tree_params(
-        np.arange(b_hyb, dtype=np.int32) % 4,
-        np.full((b_hyb,), 80 + rd, dtype=np.int32),
-        sds,
-        np.full((b_hyb,), 2, dtype=np.int32),
-        temp=TEMP, top_p=TOP_P, top_k=TOP_K,
-      )
-      pk_hyb, cm_hyb, im_hyb = cuda_dflash2_accept_tree(
-        Tensor(tt_c, dtype=dtypes.int32, device="CUDA").realize(),
-        Tensor(tm_c, dtype=dtypes.int32, device="CUDA").realize(),
-        tv_hyb, ti_hyb,
-        Tensor(ci_c, dtype=dtypes.int32, device="CUDA").realize(),
-        Tensor(cp_c, dtype=dtypes.float32, device="CUDA").realize(),
-        Tensor(par, dtype=dtypes.int32, device="CUDA").realize(),
-        pk_hyb, cm_hyb, im_hyb,
-      )
-      Tensor.realize(pk_hyb)
-      pk_np = pk_hyb.numpy()
-      for r in range(b_hyb):
-        n_acc = int(pk_np[r, 0])
-        pack = int(pk_np[r, 2])
-        if n_acc >= 1 and ((pack >> 3) & 7) == 1 and int(tt_c[r, 1]) == 0 and int(tt_c[r, 4]) == 2 and int(tm_c[r, 4, 0]) == 1:
-          n_c1_gpu += 1
-          cnt_c1_gpu[int(pk_np[r, 4])] += 1
-          if n_acc >= 2 and ((pack >> 6) & 7) == 4:
-            leaf4_hits_gpu += 1
-    self.assertGreater(n_c1_gpu, 1500)
-    self.assertGreater(leaf4_hits_gpu, 0)
-    diff_c1_gpu = float(np.max(np.abs(cnt_c1_gpu / float(n_c1_gpu) - p1_ref)))
-    self.assertLess(diff_c1_gpu, 0.03, f"Mode B is_chain leaf 1->4 GPU diff={diff_c1_gpu:.5f}")
-
-    # Same child-attached 1->4 check on Host
-    cnt_c1_host = np.zeros((V,), dtype=np.int64)
-    n_c1_host = 0
-    leaf4_hits_host = 0
-    t_row_14 = np.array([anchor, 0, 1, anchor, 2, anchor, anchor, anchor], dtype=np.int32)
-    m_row_14 = _build_full_tree_meta([-1, 0, 0, -1, 1, -1, -1, -1])
-    ci_14 = np.zeros((DEPTH, Q_W), dtype=np.int32)
-    cp_14 = np.zeros((DEPTH, Q_W), dtype=np.float32)
-    ci_14[0] = q0_ids
-    cp_14[0] = q0_probs
-    ci_14[1] = q0_ids
-    cp_14[1] = q1_probs
-    for _ in range(n_draws):
-      ch0 = _sample_wo_repl(rng, q0_ids, q0_probs, 2)
-      t_cur = t_row_14.copy()
-      m_cur = m_row_14.copy()
-      if ch0[0] == 0 or ch0[1] == 0:
-        other = ch0[1] if ch0[0] == 0 else ch0[0]
-        t_cur[1], t_cur[2] = 0, other
-      else:
-        t_cur[1], t_cur[2] = ch0[0], ch0[1]
-        m_cur = _build_full_tree_meta([-1, 0, 0, -1, 0, -1, -1, -1])
-      em, n_acc, wp, _ = _verify_dflash2_tree_step(
-        t_cur, m_cur[:, 0], topv_row, topi_row, lambda: logits_base,
-        TEMP, TOP_P, TOP_K, 0.0, 1.0, 0.0, None, K_OUT, rng,
-        cand_ids=ci_14, cand_probs=cp_14, q_node_limit=4,
-      )
-      if n_acc >= 1 and wp[1] == 1 and t_cur[1] == 0 and m_cur[4, 0] == 1:
-        n_c1_host += 1
-        cnt_c1_host[em[1]] += 1
-        if 4 in wp:
-          leaf4_hits_host += 1
-    self.assertGreater(n_c1_host, 1500)
-    self.assertGreater(leaf4_hits_host, 0)
-    diff_c1_host = float(np.max(np.abs(cnt_c1_host / float(n_c1_host) - p1_ref)))
-    self.assertLess(diff_c1_host, 0.03, f"Mode B is_chain leaf 1->4 Host diff={diff_c1_host:.5f}")
 
   def test_04_4l_mxfp8_end_to_end_context_copy_parity_and_server(self) -> None:
     rng = np.random.default_rng(202612094)
@@ -744,7 +507,7 @@ class TestContextCopyDFlash2(unittest.TestCase):
       out_no_cc = _run_df2_tree(prompt_copy, use_cc=False, use_dev=True)
       self.assertEqual(out_no_cc[:12], ref_copy[: min(12, len(out_no_cc))])
 
-      # Short 6..8-gram repeat in B=1 must NOT trigger Mode A, Mode B, or tv=8 promotion
+      # Short 6..8-gram repeat in B=1 must NOT trigger Context Copy bypass or tv=8 promotion
       m_cc.use_context_copy = True
       m_cc.use_device_accept = True
       m_cc.reset(batch_size=1)
@@ -778,14 +541,12 @@ class TestContextCopyDFlash2(unittest.TestCase):
       ref_short = _run_plain(prompt_short, 12)
       m_cc.reset(batch_size=1)
       m_cc.context_copy_bypass_steps = 0
-      m_cc.context_copy_hybrid_steps = 0
       lg_s0 = m_cc.prefill_slot(0, prompt_short, reset_slot=True, sync_dflash2=True).numpy()[0]
       pend_s0 = int(np.argmax(lg_s0))
       self.assertEqual(m_cc.peek_context_copy_tv(0, pend_s0, strict=False), 4)
       self.assertEqual(m_cc.peek_context_copy_tv(0, pend_s0, strict=True), 4)
       out_short = _run_df2_tree(prompt_short, use_cc=True, use_dev=True, min_steps=4)
       self.assertEqual(m_cc.context_copy_bypass_steps, 0)
-      self.assertEqual(m_cc.context_copy_hybrid_steps, 0)
       self.assertEqual(out_short[:12], ref_short[: min(12, len(out_short))])
 
       # A short continuation keeps cur_tv=4. A full seven-token continuation permits cur_tv=8.
@@ -798,11 +559,10 @@ class TestContextCopyDFlash2(unittest.TestCase):
       self.assertEqual(m_cc.peek_context_copy_tv(0, 94, strict=False), 8)
       self.assertEqual(m_cc.peek_context_copy_tv(0, 94, strict=True), 8)
 
-      # B=2 mixed batch at cur_tv=4: non-all_bypass must NOT enter Mode A or Mode B (preserves can_chain_vpre)
+      # B=2 mixed batch at cur_tv=4: non-all_bypass must NOT enter Mode A bypass (preserves can_chain_vpre)
       m_cc.use_context_copy = True
       m_cc.use_device_accept = True
       m_cc.context_copy_bypass_steps = 0
-      m_cc.context_copy_hybrid_steps = 0
       m_cc.reset(batch_size=2)
       lg_b0_4 = m_cc.prefill_slot(0, prompt_copy, reset_slot=True, sync_dflash2=True).numpy()[0]
       lg_b1_4 = m_cc.prefill_slot(1, alt_prompt, reset_slot=True, sync_dflash2=True).numpy()[0]
@@ -817,15 +577,12 @@ class TestContextCopyDFlash2(unittest.TestCase):
         em_b4[1].extend(em_m4[1])
         p_b4 = [em_m4[0][-1], em_m4[1][-1]]
       self.assertEqual(m_cc.context_copy_bypass_steps, 0)
-      self.assertEqual(m_cc.context_copy_hybrid_steps, 0)
       self.assertEqual(em_b4[0][:12], ref_copy[: min(12, len(em_b4[0]))])
       self.assertEqual(em_b4[1][:12], ref_alt[: min(12, len(em_b4[1]))])
 
       # Both slots keep the neural tree in a mixed batch at cur_tv=8.
       m_cc.context_copy_bypass_steps = 0
-      m_cc.context_copy_hybrid_steps = 0
       m_cc.context_copy_accepted = 0
-      m_cc.context_copy_hybrid_total_accepted = 0
       m_cc.reset(batch_size=2)
       lg_b0 = m_cc.prefill_slot(0, prompt_copy, reset_slot=True, sync_dflash2=True).numpy()[0]
       lg_b1 = m_cc.prefill_slot(1, alt_prompt, reset_slot=True, sync_dflash2=True).numpy()[0]
@@ -840,7 +597,6 @@ class TestContextCopyDFlash2(unittest.TestCase):
         em_b[1].extend(em_m[1])
         p_b = [em_m[0][-1], em_m[1][-1]]
       self.assertEqual(m_cc.context_copy_bypass_steps, 0)
-      self.assertEqual(m_cc.context_copy_hybrid_steps, 0)
       self.assertEqual(m_cc.context_copy_accepted, 0)
       self.assertEqual(em_b[0][:12], ref_copy[: min(12, len(em_b[0]))])
       self.assertEqual(em_b[1][:12], ref_alt[: min(12, len(em_b[1]))])
@@ -904,9 +660,9 @@ class TestContextCopyDFlash2(unittest.TestCase):
         h = eng.health_info()
         self.assertTrue(h["context_copy"])
         self.assertIn("context_copy_bypass_steps", h["metrics"])
-        self.assertIn("context_copy_hybrid_steps", h["metrics"])
         self.assertIn("context_copy_accepted", h["metrics"])
-        self.assertIn("context_copy_hybrid_total_accepted", h["metrics"])
+        self.assertNotIn("context_copy_hybrid_steps", h["metrics"])
+        self.assertNotIn("context_copy_hybrid_total_accepted", h["metrics"])
         self.assertGreater(int(h["metrics"]["context_copy_bypass_steps"]), 0)
         self.assertGreater(int(h["metrics"]["context_copy_accepted"]), 0)
       finally:

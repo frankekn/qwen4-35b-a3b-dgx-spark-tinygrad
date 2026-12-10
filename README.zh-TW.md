@@ -190,7 +190,7 @@ python run_qwen4.py --model-dir "$QWEN4_MODEL_DIR" --max-context 262144 --ple-ca
 
 ### 7. OpenAI 相容 HTTP 伺服器（`server_qwen4.py` / `./serve.sh`，Contract B）
 
-`server_qwen4.py` 提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（支援串流 SSE 與非串流、OpenAI `image_url` 圖片輸入、`reasoning_content`、`tool_calls`、單次請求 `"thinking_temperature"` 與 `"max_thinking_tokens"`）及 `POST /v1/completions`（預設埠號 `8892`）。當 `visual.safetensors` 存在時會自動啟用原生視覺（`--vision` / `--no-vision`、`--allow-local-images`）；DFlash2 樹狀模式預設啟用無損 Context Copy（可用 `--no-context-copy` 或 `CONTEXT_COPY=0` 關閉）；`./serve.sh` 預設 `PREFILL_CHUNK=1024`、`DEFAULT_TEMPERATURE=0.6` 與 `DEFAULT_THINKING_TEMPERATURE=0.9`（設為 `""`、`none` 或 `off` 可關閉，且絕不覆寫 `temperature=0` / `top_k=1` 貪婪解碼），並支援 `--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）與 `--max-reasoning-effort`（`MAX_REASONING_EFFORT`）。
+`server_qwen4.py` 提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（支援串流 SSE 與非串流、OpenAI `image_url` 圖片輸入、`reasoning_content`、`tool_calls`、單次請求 `"thinking_temperature"` 與 `"max_thinking_tokens"`）及 `POST /v1/completions`（預設埠號 `8892`）。當 `visual.safetensors` 存在時會自動啟用原生視覺（`--vision` / `--no-vision`、`--allow-local-images`）；DFlash2 樹狀模式預設啟用無損 Context Copy（可用 `--no-context-copy` 或 `CONTEXT_COPY=0` 關閉）；`./serve.sh` 預設 `PREFILL_CHUNK=1024`、`PREFILL_DECODE_STEPS=1`（`--prefill-decode-steps`）、`DEFAULT_TEMPERATURE=0.6` 與 `DEFAULT_THINKING_TEMPERATURE=0.9`（設為 `""`、`none` 或 `off` 可關閉，且絕不覆寫 `temperature=0` / `top_k=1` 貪婪解碼），並支援 `--default-max-thinking-tokens`（`DEFAULT_MAX_THINKING_TOKENS`）與 `--max-reasoning-effort`（`MAX_REASONING_EFFORT`）。
 
 ```bash
 # 直接啟動多路批次 DFlash2 + Hybrid Tree+Block 驗證（DFLASH2_TREE=1、max_checkpoints=48、分塊預填充 1024）
@@ -235,15 +235,15 @@ python -m unittest -v test_parity_real_qwen4.py
 | 檔案 | 行數 | 用途 |
 |---|---:|---|
 | [cuda_kernels_qwen4.py](cuda_kernels_qwen4.py) | 27,323 | `sm_121a` CUDA/PTX kernels：MXFP8/NVFP4 GEMM/GEMV、MXFP8 Prefill 融合 `gu_q` + `S=4` 條帶 Down、Dual-BF16 router TC + 融合排序/`xbf16`、BF16-TC + `S=8` 條帶 MoE Prefill、GDN、環形 `conv1d`、QSA（`1M`、128t TC Union、FP16/NVFP4 KV、MRoPE）、Top-K、TC DFlash2 Attn + 裝置端驗證（含 `has_q=2` Context Copy）、GPU 常駐 PLE gather |
-| [model_qwen4.py](model_qwen4.py) | 9,042 | 40 層 `Qwen4TinygradModel`、MXFP8/NVFP4 MoE 載入器、非同步 Prefill/Decode/MTP/DFlash2（`B=1..4`、Context Copy Mode A/B）執行器、選用 GPU 常駐 PLE（含批次 MTP）+ 環形 `conv1d` 路徑、視窗化 mRoPE、`PrefixCheckpointCache`（`align=64`） |
+| [model_qwen4.py](model_qwen4.py) | 9,016 | 40 層 `Qwen4TinygradModel`、MXFP8/NVFP4 MoE 載入器、非同步 Prefill/Decode/MTP/DFlash2（`B=1..4`、6-gram 全槽 `ContextCopyIndex` 旁路）執行器、選用 GPU 常駐 PLE（含批次 MTP）+ 環形 `conv1d` 路徑、視窗化 mRoPE、`PrefixCheckpointCache`（`align=64`） |
 | [ple_nvme.py](ple_nvme.py) | 3,419 | NVMe `O_DIRECT` + `io_uring` 排序批次讀取器 + S3-FIFO 熱快取 + 樹狀感知投機 PLE 預取 + 選用 `O_DIRECT` 分塊 GPU 常駐 PLE 表（`mincore=0`） |
-| [server_qwen4.py](server_qwen4.py) | 2,736 | OpenAI 相容 HTTP/SSE 伺服器、圖片輸入、thinking 溫度切換與 `"max_thinking_tokens"`、`--max-reasoning-effort` 上限、`stop`+`<think>` 正文保護、Radix/SSD 前綴快取（`6.0 GiB`）、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
+| [server_qwen4.py](server_qwen4.py) | 2,842 | OpenAI 相容 HTTP/SSE 伺服器、圖片輸入、thinking 溫度切換與 `"max_thinking_tokens"`、`--max-reasoning-effort` 上限、`stop`+`<think>` 正文保護、Radix/SSD 前綴快取（`6.0 GiB`）、`--prefill-decode-steps`、`--dflash2-tree`、`--no-context-copy`、`--kv-format`、`--ple-resident` |
 | [bf16x_qwen4.py](bf16x_qwen4.py) | 2,484 | 無損 12-bit `bf16x` 封裝器 + Blackwell BF16 Tensor Core GEMM 與 HC（含 `17<=M<=32` K-split + BF16 `xn`）kernels |
 | [cuda_runtime.py](cuda_runtime.py) | 2,146 | CUDA 編譯（`sm_121a` / `QWEN4_NVCC_ARCH`）、`cuGraphLaunch` 擷取/剝離與零同步串接裝置端驗證及常駐 PLE 執行器 |
 | [vision_qwen4.py](vision_qwen4.py) | 1,825 | 零依賴影像解碼、雙立方縮放、27 層 `Qwen4VisionModel`、ViT FlashAttn/RoPE、3D 交錯 MRoPE |
 | [pack_qwen4.py](pack_qwen4.py) | 1,586 | 串流 BF16、ModelOpt `NVFP4`/`F8_E4M3`（`--repo`）、`--expert-fmt mxfp8|nvfp4` 與直接 GGUF v2/v3（`--gguf` + 原子發布鎖）-> 封裝建構器 |
 | [prefix_radix.py](prefix_radix.py) | 1,425 | 256-token + 64-aligned 分割 Radix 前綴快取（預設 `6.0 GiB`、多模態 `rope_delta` 快照）+ 選用 CRC32 `O_DIRECT` NVMe SSD 分層 |
-| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,204 | 純 TinyGrad 5 層 DFlash2 區塊擴散草稿模型 + 因果 `blk_eff` 截斷、`ContextCopyIndex` 與 GPU 驅動非同步 tap 注入/樹狀展開 |
+| [dflash2_qwen4.py](dflash2_qwen4.py) | 1,184 | 純 TinyGrad 5 層 DFlash2 區塊擴散草稿模型 + 因果 `blk_eff` 截斷與 GPU 驅動非同步 tap 注入/樹狀展開 |
 | [encoding_qwen4.py](encoding_qwen4.py) | 867 | Qwen4 對話與多模態協定編碼器（`EncodeSegment` 控制 token 隔離）與助理回應解析器 |
 | [verify_bf16_ref_40l.py](verify_bf16_ref_40l.py) | 744 | 關卡 3：獨立 40 層串流未量化 HF BF16 參考前向傳播 |
 | [scripts/eval_gb10.py](scripts/eval_gb10.py) | 505 | 單 GPU 靜態衛生 / PTXAS + fast/mid 40 層基準評測器 |
@@ -252,9 +252,9 @@ python -m unittest -v test_parity_real_qwen4.py
 | [tokenizer_qwen4.py](tokenizer_qwen4.py) | 241 | 零外部相依純 Python Qwen4 `tiktoken.model` BPE 分詞器（`248,320` 詞表） |
 | [run_qwen4.py](run_qwen4.py) | 234 | CLI 進入點（純 `B=1`、`--mtp`、`--dflash2`、`--kv-format`、`--ple-resident`、`--bench`、`--bench-batch`） |
 | [safetensors_io.py](safetensors_io.py) | 234 | 極簡零相依 safetensors 讀寫模組 |
-| [serve.sh](serve.sh) | 210 | 行程組管理的伺服器啟動腳本（`run`/`start`/`stop`/`status`，支援 `DFLASH2_TREE`、`CONTEXT_COPY`、`PLE_RESIDENT`、`DEFAULT_MAX_THINKING_TOKENS`、`MAX_REASONING_EFFORT`、`MAX_CHECKPOINTS=48`） |
+| [serve.sh](serve.sh) | 218 | 行程組管理的伺服器啟動腳本（`run`/`start`/`stop`/`status`，支援 `PREFILL_DECODE_STEPS`、`DFLASH2_TREE`、`CONTEXT_COPY`、`PLE_RESIDENT`、`DEFAULT_MAX_THINKING_TOKENS`、`MAX_REASONING_EFFORT`、`MAX_CHECKPOINTS=48`） |
 | [checkpoint.py](checkpoint.py) | 178 | Hugging Face 檢查點清單與重試 HTTP Range 分片用戶端（`4xx` 立即失敗） |
-| `test_*.py`（15 套測試，含 `test_mxfp8_moe_qwen4.py`、`test_context_copy_dflash2_qwen4.py`、`test_packed_reader_qwen4.py`） | 16,022 | 單元測試（核心 **54/54** / 14 套離線與合成 **97/97**＋實機 40 層 MXFP8 **3/3** & NVFP4 **3/3** 通過，`0` 跳過）、`266/266` `sm_121a` 零溢出審計、`test_gguf_oracle_qwen4.py`（`166777c` 與 `bbb064c`）、合成 4L 與真實 40L（`test_parity_real_qwen4.py`）等價關卡 |
+| `test_*.py`（15 套測試，含 `test_mxfp8_moe_qwen4.py`、`test_context_copy_dflash2_qwen4.py`、`test_packed_reader_qwen4.py`） | 16,427 | 單元測試（核心 **55/55** / 14 套離線與合成 **99/99**＋實機 40 層 MXFP8 **3/3** & NVFP4 **3/3** 通過，`0` 跳過）、`266/266` `sm_121a` 零溢出審計、`test_gguf_oracle_qwen4.py`（`166777c` 與 `bbb064c`）、合成 4L 與真實 40L（`test_parity_real_qwen4.py`）等價關卡 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | — | 完整模型架構、kernel 套件對照表、`bf16x`、PLE `io_uring`、雙階段 GDN、DFlash2 與伺服器內部實作 |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | — | GB10 roofline 分析、Prefill / MTP / DFlash2 / 256K / 1M / 批次基準測試、等價關卡與 Needlefish 評測 |
 

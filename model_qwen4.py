@@ -933,51 +933,6 @@ def _build_copy_linear_tree(anchor: int, cont: list[int], cur_tv: int) -> tuple[
   return toks, tmeta
 
 
-def _graft_copy_branch_into_tree(toks: np.ndarray, tmeta: np.ndarray, cont: list[int]) -> int:
-  """Preserve nodes 0..3 in an 8-node tree and graft non-duplicate continuation tokens into nodes 4..7."""
-  if toks.shape[0] < 8 or not cont:
-    return 0
-  ch03: list[list[int]] = [[] for _ in range(4)]
-  for nd in range(1, 4):
-    p = int(tmeta[nd, 0])
-    if 0 <= p < nd:
-      ch03[p].append(nd)
-  cur_p = 0
-  step = 0
-  while step < len(cont):
-    nxt_tok = int(cont[step])
-    hit = -1
-    for ch in ch03[cur_p]:
-      if int(toks[ch]) == nxt_tok:
-        hit = ch
-        break
-    if hit < 0:
-      break
-    cur_p = hit
-    step += 1
-  rem_cont = cont[step : step + 4]
-  if not rem_cont:
-    return 0
-  anc_tok = int(toks[0])
-  n_graft = len(rem_cont)
-  for k in range(4 + n_graft, 8):
-    toks[k] = anc_tok
-    tmeta[k, 0] = -1
-    tmeta[k, 1] = 0
-    tmeta[k, 2] = 1
-    tmeta[k, 3] = 0
-  for idx, tok_g in enumerate(rem_cont):
-    nd = 4 + idx
-    p = cur_p if idx == 0 else (nd - 1)
-    dep = int(tmeta[p, 1]) + 1
-    toks[nd] = int(tok_g)
-    tmeta[nd, 0] = p
-    tmeta[nd, 1] = dep
-    tmeta[nd, 2] = int(tmeta[p, 2]) | (1 << nd)
-    tmeta[nd, 3] = int(tmeta[p, 3]) | ((nd & 7) << (3 * dep))
-  return n_graft
-
-
 def _verify_dflash2_tree_step(
   tree_toks: np.ndarray,
   tree_parents: np.ndarray,
@@ -1000,11 +955,9 @@ def _verify_dflash2_tree_step(
   in_thinking: bool = False,
   think_close_id: int | None = None,
   think_open_id: int | None = None,
-  q_node_limit: int | None = None,
 ) -> tuple[list[int], int, list[int], int]:
   """Lossless sequential target verification over a topological T_v in {4, 8} draft tree."""
   t_v = int(tree_toks.shape[0])
-  q_lim = t_v if q_node_limit is None else int(q_node_limit)
   children: list[list[int]] = [[] for _ in range(t_v)]
   for t in range(1, t_v):
     p = int(tree_parents[t])
@@ -1099,8 +1052,6 @@ def _verify_dflash2_tree_step(
       cand_depth = int(cand_ids.shape[0])
       if len(children[v]) == 0 and all(
         nd < cand_depth
-        and nd < q_lim
-        and chain_nodes[idx + 1] < q_lim
         and any(
           int(cand_ids[nd, qi]) == int(tree_toks[chain_nodes[idx + 1]]) and float(cand_probs[nd, qi]) > 0.0
           for qi in range(int(cand_ids.shape[1]))
@@ -1142,7 +1093,7 @@ def _verify_dflash2_tree_step(
       break
     p_map = {int(tid): float(pr) for tid, pr in zip(ids, probs) if float(pr) > 0.0}
     q_map: dict[int, float] = {}
-    if cur_node < int(cand_ids.shape[0]) and cur_node < q_lim:
+    if cur_node < int(cand_ids.shape[0]):
       for cid, cp in zip(cand_ids[cur_node], cand_probs[cur_node]):
         cp_f = float(cp)
         if cp_f > 0.0:
@@ -1151,8 +1102,6 @@ def _verify_dflash2_tree_step(
     rem_q = sum(q_map.values())
     matched = -1
     for ch in ch_list:
-      if ch >= q_lim:
-        continue
       tok_c = int(tree_toks[ch])
       q_raw = q_map.get(tok_c, 0.0)
       if q_raw <= 0.0:
@@ -1823,9 +1772,7 @@ class Qwen4TinygradModel:
     self._gdn_cache_bank: int = 0
     self._copy_indices: dict[int, ContextCopyIndex] = {}
     self.context_copy_bypass_steps: int = 0
-    self.context_copy_hybrid_steps: int = 0
     self.context_copy_accepted: int = 0
-    self.context_copy_hybrid_total_accepted: int = 0
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None

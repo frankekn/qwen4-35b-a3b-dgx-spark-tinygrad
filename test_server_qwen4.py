@@ -3016,7 +3016,6 @@ class TestQwen4ServerHTTP(unittest.TestCase):
             "_ingest_blk_graph": type("G", (), {"is_captured": False})(),
           },
         )()
-        self.context_copy_hybrid_total_accepted = 17
         self.strict_slots = {0: True, 1: False}
         self.batch_tv_calls: list[int] = []
         self.next_emit_tok = 42
@@ -3063,7 +3062,11 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       max_checkpoints=0,
       max_checkpoint_gb=0.0,
     )
-    self.assertEqual(eng_b2.health_info()["metrics"]["context_copy_hybrid_total_accepted"], 17)
+    hm_b2 = eng_b2.health_info()["metrics"]
+    self.assertIn("context_copy_bypass_steps", hm_b2)
+    self.assertIn("context_copy_accepted", hm_b2)
+    self.assertNotIn("context_copy_hybrid_steps", hm_b2)
+    self.assertNotIn("context_copy_hybrid_total_accepted", hm_b2)
     for i_r in range(2):
       eng_b2.submit(
         [10 + i_r, 11 + i_r], max_tokens=4, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,

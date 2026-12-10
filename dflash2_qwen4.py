@@ -532,26 +532,6 @@ class DFlash2Qwen4Drafter:
     st = self._ensure_draft_tree_state(int(S), draft_depth=draft_depth)
     return st[6], st[7], st[8], st[9]
 
-  def zero_draft_tree_cprobs_nodes(self, S: int, draft_depth: int, slot_row: int, start_node: int = 4) -> None:
-    """Zero draft proposal probabilities for nodes [start_node, draft_depth) on `slot_row` (async on GPU stream)."""
-    from tinygrad.runtime.autogen import cuda
-    from tinygrad.runtime.ops_cuda import check
-
-    d_eff = int(draft_depth)
-    s_i = int(S)
-    r_i = int(slot_row)
-    st_i = int(start_node)
-    if st_i >= d_eff or r_i < 0 or r_i >= s_i:
-      return
-    ptrs = self._draft_tree_dev_ptrs.get((s_i, d_eff))
-    if ptrs is None:
-      return
-    dev = Device[self.device]
-    check(cuda.cuCtxSetCurrent(dev.context))
-    base_ptr = int(ptrs[8].value) if hasattr(ptrs[8], "value") else int(ptrs[8])
-    dst = base_ptr + ((r_i * d_eff + st_i) * 16) * 4
-    check(cuda.cuMemsetD32Async(dst, 0, (d_eff - st_i) * 16, dev.streams[0]))
-
   def ingest_taps_batch(
     self,
     slot_ids: list[int],

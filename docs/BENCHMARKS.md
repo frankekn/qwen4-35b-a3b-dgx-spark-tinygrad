@@ -353,6 +353,37 @@ Cold prefix cache after clean restart (`MAX_BATCH=2`, `DFLASH2_FMT=mxfp8`, `DRAF
 
 Verification (after final `.py`/`.sh` edits): **269/269** `sm_121a` kernels (`test_m0_qwen4.TestM0Qwen4.test_02_sm121a_zero_spill_audit`: `71.806s`) compile at **`0B/0B`** PTXAS spills; `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); `test_mxfp8_moe_qwen4.py` (`5/5`, `97.181s`, incl. Qwen4-dim `tile_m=128` 0-ULP parity & `t128` spill audits) PASS; `test_server_qwen4.py` (`14/14`, `143.804s`) PASS; `test_context_copy_dflash2_qwen4.py` (`5/5`, `77.727s`) & `test_dflash2_qwen4.py` (`18/18`, `88.254s`) passed on `3bf4dac`; real 40L parity (`test_parity_real_qwen4.py` `3/3` MXFP8 & NVFP4 + Gate 3) verified at `v0.10.1` (`cfcd268`) plus live `:8892` 40L `P1..P7` greedy `EXACT` parity and `PLE mincore_pages = 0` after all `v0.11.0` edits.
 
+### N. `v0.11.1` Lossless Dynamic DFlash2 Tree, Non-Qwen4 MXFP8 Guard & Full 40L Offline MXFP8 Parity
+
+`v0.11.1` resolves three code-audit findings on `v0.11.0` and closes the full 40-layer offline MXFP8 parity gate against unquantized HF BF16:
+
+1. **Lossless Dynamic DFlash2 Tree Verification (`_DFLASH2_ACCEPT_TREE_TMPL` & `_verify_dflash2_tree_step`)**:
+   - **Root Cause**: `_DFLASH2_TREE_SELECT_TMPL` chooses tree topology dynamically using `fail_prob[u] * max_unused_q[u]`, making chain-vs-branch dependent on sampled draft tokens (`x_{d+1}`). Applying Sun et al. Joint Block Verification (`is_chain` shortcut) conditioned on that dynamic outcome violated the martingale/coupling prerequisite and skewed accepted marginals (Monte Carlo TVD: `T_V=4` step-0 `0.0309`, `T_V=8` step-1 `0.0344`, adversarial peaked distribution `-8.41%` / `+7.00%`).
+   - **Fix**: Removed the `is_chain` shortcut and its oversized shared arrays from `_DFLASH2_ACCEPT_TREE_TMPL` in `cuda_kernels_qwen4.py` (`df2_accept_tree_*` shared memory reduced to `928B` at `47–80` regs, `0B/0B` spills) and removed the matching `if len(ch_list) == 1:` shortcut in `_verify_dflash2_tree_step` (`model_qwen4.py`), keeping sequential SpecInfer/Sequoia residual verification + bonus-token child matching across dynamic trees while leaving fixed-chain `cuda_dflash2_accept_block` untouched (`diffs <= 0.0017`). Dynamic tree TVD drops to noise floor: `T_V=4` step-0 `0.0309 -> 0.0033`, `T_V=8` step-1 `0.0344 -> 0.0028` (`avg_acc 1.570 -> 1.660`), adversarial case `<0.006`. Added regression test `test_15b_tree_peaked_dynamic_topology_step0_step1_unbiased` (`test_dflash2_qwen4.py`).
+2. **Non-Qwen4 MXFP8 Prefill `tile_m=128 + stripes=4` Guard & Dead Helper Cleanup**:
+   - Added `and (tile_m <= 64 or (D // 4) % 128 == 0)` to `_moe_forward_mxfp8` `stripes = 4` dispatch (`model_qwen4.py`) so non-Qwen4 dimensions (`D in {256, 768, 1280, 1792}` at `M >= 512, I % 128 == 0`) fall back cleanly to unstriped V2 `cuda_mxfp8_moe_grouped_tc_down(..., tile_m=128)`. Added `test_02c_prefill_tile128_d256_unstriped_dispatch_parity` (`test_mxfp8_moe_qwen4.py`).
+   - Deleted `14` duplicate dead lines (`dot_e4m3_4_init` / `dot_e4m3_4_acc`) accidentally pasted into `_NVFP4_SEP_DOT_HW` (`cuda_kernels_qwen4.py`), preserving the live copy in `_MXFP8_DOT_HELPER`.
+   - Wired `QWEN4_PLE_DIR` (`PLE_DIR`) into `test_parity_real_qwen4.py` so real 40-layer parity runs against internal NVMe PLE with `mincore_pages=0`.
+
+#### Live `:8892` `v0.11.0` (`post_opt_arm`) vs `v0.11.1` (Lossless Dynamic Tree, Same Server Stack)
+
+Clean `:8892` restart (`MAX_BATCH=2`, `PREFILL_DECODE_STEPS=2`, `DFLASH2_FMT=mxfp8`, `DRAFT_LM_HEAD=nvfp4`, internal NVMe `PLE_DIR`, `32 GB` SSD, `PLE mincore_pages=0`, `mem_avail_gib=53.56`):
+
+| Workload | Metric | `v0.11.0` | **`v0.11.1`** | Delta | `Avg Acc` / Parity |
+|---|---|---:|---:|---:|---|
+| **`P5_long8k_reason_t1`** (`8,949` tok) | `pf_tok/s` | `2,637.1` | **`2,664.7`** | **`+1.05%`** | Cold `8,949` tok (`+37.73%` vs `Arm A` `1,934.7`) |
+| `P1_code_greedy` (`T=0`, `off`) | `dec_tps` | `132.66` | `131.79` | `-0.66%` | `4.47 -> 4.47` / **EXACT** |
+| **`P2_zhtw_reason_t1`** (`T=1.0`, `low`) | `dec_tps` | `69.71` | **`76.60`** | **`+9.88%`** | `1.37 -> 1.78` / `T=1.0` |
+| `P3_code_edit_t0` (`T=0`, `low`) | `dec_tps` | `194.71` | `193.94` | `-0.40%` | `6.88 -> 6.88` / **EXACT** |
+| `P4_verbatim_copy_off` (`T=0`, `off`) | `dec_tps` | `199.26` | `198.47` | `-0.40%` | `6.96 -> 6.96` / **EXACT** |
+| `P5_long8k_reason_t1` (`T=1.0`, `low`) | `dec_tps` | `167.40` | `166.55` | `-0.51%` | `6.17 -> 6.18` / `T=1.0` |
+| `P6_b2_mixed` (`B=2`, `T=0`, `off`) | `agg_tps` | `112.98` | `110.50` | `-2.20%` | `2.93 -> 2.93` / **EXACT** |
+| `P7_b2_dual_reason_t1` (`B=2`, `T=1.0`) | `agg_tps` | `99.86` | `96.35` | `-3.51%` | `1.30 -> 1.28` / `T=1.0` |
+
+> Live multi-chunk `8,635`-token stress test (`T=0`, `900` generated tokens): `cold == warm == b2_interleaved` (`PREFILL_DECODE_STEPS=2`) `== b2_both_cc` (`1,984` chars bit-identical; `df2_acc = 6.282` `B=1` / `6.055–6.224` `B=2`).
+
+Verification (after final `v0.11.1` `.py` edits): **269/269** `sm_121a` kernels (`test_m0_qwen4.TestM0Qwen4.test_02_sm121a_zero_spill_audit`) compile at **`0B/0B`** PTXAS spills (`df2_accept_tree_*` `47–80` regs, `928B` smem); `scripts/eval_gb10.py --mode static` PASS (`hygiene_total=0`, `25/25` audited, `max_regs=102`); `test_dflash2_qwen4.py` (**19/19**) + `test_context_copy_dflash2_qwen4.py` (**5/5**) = **24/24** PASS (`315.7s`); `test_mxfp8_moe_qwen4.py` (**6/6**) PASS; synthetic `E=256, K=8, D=2048, I=512` V2 MXFP8 MoE (`compact_gu_silu` `M=4/8/16/32` & prefill `t128+st8` `M=1024`) `0-ULP` (`max_abs=0.000e+00`) and sparse QSA `tr_union` (`pos=5500/6103`, `B=2, T=8`) `<= 1.79e-6` vs `B=1` / `<= 3.92e-4` vs FP32; **full 40-layer offline real MXFP8 parity (`test_parity_real_qwen4.py` with `QWEN4_PLE_DIR`) PASS `3/3` (`393.0s`)** — Gate 1 (`cos >= 0.9991`, `PLE mincore_pages=0`), Gate 2 (Graph vs Eager `max_abs=0.000e+00`, `B=1 vs MTP 1.000000` `16/16`), Gate 2b (`84/84` EXACT, `80/80 + 2/2` Top-64 EXACT, PrefixCache `pos=3322 max_abs=0.0`, plus cached HF BF16 Gate 3 reference `cos 0.9938 / KL 0.0131`). Baseline references: `test_server_qwen4.py` (`14/14`, `143.804s` on `v0.11.0` `15f12c5`), `99/99` across 14 offline/synthetic suites (`3bf4dac`), and NVFP4 40L parity `3/3` (`v0.10.1` `cfcd268`).
+
 ---
 
 ## 3. M2.5 Speculative Verify Scaling (`T=1` vs `T=4`) & MTP `K` Sweep
@@ -509,6 +540,18 @@ Evaluated end-to-end against the OpenAI HTTP server (`server_qwen4.py`, 4-way co
 | **Batched DFlash2 (`--dflash2`, v5 zero-loss)** (`public87`, 261 draws) | **`85.79%`** (`T1 90.48% / T2 88.89% / T3 77.78%`) | **`0.00%`** (`0/72`) | **`92.90%`** (`CI 89.4%–96.4%`) | **`100.3s` / `73.7s`** | **`1h49m26s`** uninterrupted (`-25m29s` / `1.23x` vs MTP `K=2`); `1,803/1,803` reqs (`37.69 tok/s` weighted decode, `+11.8%` vs v4), `81.3%` prefix cache hit (`15.07M / 18.54M` prompt toks, `1,261` hits), `862.4K` completion toks, `dflash2_avg_accepted = 1.770` (`tv4 228,275 / tv6 69,781 / tv8 14,028`), `length_truncations = 0`, `PLE mincore = 0`, `MemAvail = 51.78 GiB` |
 
 > Extended 93-task reference sweep (`93 x 3 = 279` draws, different prompt hash, Batched MTP `K=2`): Recall `86.77%` (`95.24% / 90.35% / 75.93%`), FP `0.00%` (`0/84`), Balanced `93.39%`, Mean/Median `160.7s / 107.8s`, Wall `3h07m04s` (`1,824/1,824` reqs, `66.1%` prefix cache hit, `length_truncations = 0`, `PLE mincore = 0`).
+
+#### `effort=low` Single-Draw (`low-x1`, 87 draws) MXFP8 + DFlash2 Tree Reference & Variance Note
+
+For rapid iteration on the **MXFP8 + DFlash2 Tree** serving stack, single-draw sweeps (`--effort low --draws 1 --concurrency 4`, `promptHash = e62d0889fc704541`, `pi` runner) exhibit substantially higher per-run stochastic variance (~13 percentage points across identical hardware/weights) than the 261-draw (`x3`) benchmark above:
+
+| Run (`low-x1`, MXFP8 + DFlash2 Tree) | Server Stack | Recall (`T1 / T2 / T3`) | False Positive | `mustFindHitRate` | Mean / Median | Wall Time & Server Telemetry |
+|---|---|---:|---:|---:|---:|---|
+| **`12-09` (`1e19bab`, `pi 1.8.0`)** | `B=4`, USB PLE | **`86.89%`** (`53/61` gate-R; `85.7% / 91.7% / 77.8%`) | **`0.00%`** (`0/25`) | `88.17%` | `96.0s` | `513` reqs, `comp = 245,857`, `think = 87,751`, `tv4 96,276 / tv8 372` |
+| **`v0.11.0` (`fd73357`, `pi 1.9.0`)** | `B=2`, `PDS=2`, NVMe PLE | **`75.41%`** (`46/61` gate-R; `100.0% / 75.0% / 66.7%`) | **`0.00%`** (`0/25`) | `76.34%` | `104.5s` | `invalidJson = 1.15%` (`1/87`; `600s` timeout on `real-pr4-options-not-forwarded`), `verdictMatch = 87.36%`, `0/25` FP |
+| **`v0.11.1` (fixed, `pi 1.9.0`)** | `B=2`, `PDS=2`, NVMe PLE | **`73.77%`** (`45/61` gate-R; `100.0% / 75.0% / 61.1%`) | **`0.00%`** (`0/25`) | `74.73%` | **`101.4s` / `86.3s`** | **`37m21s`**; `500/500 finish=stop`, `invalidJson = 0.00%`, `0` errors, **`54.15 tok/s`** weighted decode (`df2_avg_acc = 1.729`, `tv4 72,443 / tv8 8,789`, `cc_bypass = 1,698 / cc_acc = 9,958`), `74.1%` prefix hit, `PLE mincore = 0`, `MemAvail = 46.82 GiB` |
+
+**Controlled 10-Fixture A/B Variance Audit**: Rerunning all 10 fixtures where `12-09` passed and `v0.11.1` missed against the exact same live `v0.11.1` server yielded **`6/10` (`60%`, `comp = 480.0`, `think = 160.2`, `41.0s` mean)** at `concurrency=1` (`dflash2_b1`) and **`7/10` (`70%`, `T3 2/2`, `comp = 501.4`, `think = 190.0`, `113.4s` mean)** at `concurrency=4` (`batch_dflash2_b2`, `PREFILL_DECODE_STEPS=2`), with **`9/10` union pass** (the sole dual miss `real-pr1-gh-cli-missing-repo-flag` also scored `0/3` under `12-06 high-x3`). Combined with sparse QSA `tr_union` (`B=2, T=8` vs `B=1, T=8` `<= 1.79e-6` at `pos=5500/6103`) and 40L offline MXFP8 parity (`3/3` PASS), this confirms no `B=2`/engine regression and motivates keeping `draws=3` (`261` draws) as the primary evaluation standard above.
 
 ---
 

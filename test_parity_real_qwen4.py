@@ -43,6 +43,7 @@ from tokenizer_qwen4 import load_qwen4_tokenizer
 
 
 PACKED_DIR = Path(os.environ.get("QWEN4_MODEL_DIR", "./models/qwen4-35b-a3b/packed"))
+PLE_DIR = Path(os.environ["QWEN4_PLE_DIR"]) if os.environ.get("QWEN4_PLE_DIR") else PACKED_DIR
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:
@@ -131,8 +132,8 @@ class _HFRangeClient:
 
 
 @unittest.skipUnless(
-  PACKED_DIR.is_dir() and (PACKED_DIR / "ple_packed.json").is_file(),
-  f"Packed Qwen4-35B-A3B checkpoint not present at {PACKED_DIR} (set QWEN4_MODEL_DIR)",
+  PACKED_DIR.is_dir() and (PLE_DIR / "ple_packed.json").is_file(),
+  f"Packed Qwen4-35B-A3B checkpoint/PLE not present at {PACKED_DIR} / {PLE_DIR} (set QWEN4_MODEL_DIR / QWEN4_PLE_DIR)",
 )
 class TestParityRealQwen4(unittest.TestCase):
   model: Qwen4TinygradModel
@@ -143,6 +144,7 @@ class TestParityRealQwen4(unittest.TestCase):
     cls.tok = load_qwen4_tokenizer(PACKED_DIR)
     cls.model = load_qwen4_packed(
       PACKED_DIR,
+      ple_dir=PLE_DIR,
       max_context=4096,
       ple_cache_mb=2048,
       use_cuda_graph=True,
@@ -423,7 +425,7 @@ class TestParityRealQwen4(unittest.TestCase):
     hx1_t = Tensor(hx1_in.reshape(1, T, HC * D), device=m.device).realize()
     ple_out_gpu = m._ple_forward(1, hx1_t, l1.ple, ple_raw_t, pb, use_pb=False).realize()
     cos_ple = _cos(ple_out_gpu.numpy()[0], ple_out_ref)
-    ple_path = PACKED_DIR / m.ple_meta["bin_file"]
+    ple_path = PLE_DIR / m.ple_meta["bin_file"]
     mincore_pages = count_resident_pages(ple_path)
     print(f"[Gate 1] Layer 1 PLE (O_DIRECT MXFP8 vs 128 HF BF16 rows): cos={cos_ple:.6f} mincore_pages={mincore_pages}", flush=True)
     self.assertGreaterEqual(cos_ple, 0.998)
@@ -637,14 +639,14 @@ class TestParityRealQwen4(unittest.TestCase):
       self.assertEqual(res_mtp["tokens"], res_b1["tokens"], f"40L MTP(K=2) vs B=1 greedy tokens diverged on {pname}")
 
     assert m.ple_meta is not None
-    ple_path = PACKED_DIR / m.ple_meta["bin_file"]
+    ple_path = PLE_DIR / m.ple_meta["bin_file"]
     self.assertEqual(count_resident_pages(ple_path), 0, "PLE file leaked into OS page cache")
 
   def test_03_gate2b_40l_batched_mtp_compact_and_prefix_cache_parity(self) -> None:
     """Gate 2b: 40L Batched MTP transitions, Compact B=2, GPU Top-64 exact identity, and PrefixCache vs HF BF16."""
     m = self.model
     assert m.ple_meta is not None
-    ple_path = PACKED_DIR / m.ple_meta["bin_file"]
+    ple_path = PLE_DIR / m.ple_meta["bin_file"]
 
     def _kl_f64(ref_l: np.ndarray, test_l: np.ndarray) -> float:
       r = ref_l.astype(np.float64).reshape(-1)

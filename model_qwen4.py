@@ -1042,49 +1042,6 @@ def _verify_dflash2_tree_step(
       continue
 
     ch_list = children[cur_node]
-    if len(ch_list) == 1:
-      chain_nodes = [cur_node, ch_list[0]]
-      v = ch_list[0]
-      while len(children[v]) == 1 and len(chain_nodes) < t_v:
-        v = children[v][0]
-        chain_nodes.append(v)
-      assert cand_ids is not None and cand_probs is not None
-      cand_depth = int(cand_ids.shape[0])
-      if len(children[v]) == 0 and all(
-        nd < cand_depth
-        and any(
-          int(cand_ids[nd, qi]) == int(tree_toks[chain_nodes[idx + 1]]) and float(cand_probs[nd, qi]) > 0.0
-          for qi in range(int(cand_ids.shape[1]))
-        )
-        for idx, nd in enumerate(chain_nodes[:-1])
-      ):
-        drafts_c = np.asarray([int(tree_toks[nd]) for nd in chain_nodes[1:]], dtype=np.int32)
-        q_ids_c = np.asarray(cand_ids[chain_nodes[:-1]], dtype=np.int32)
-        q_probs_c = np.asarray(cand_probs[chain_nodes[:-1]], dtype=np.float32)
-        chain_temps: list[float] = [_temp_for(cur_thk)]
-        tmp_thk = cur_thk
-        for dt in drafts_c:
-          if has_switch:
-            tmp_thk = _next_in_thinking(tmp_thk, int(dt), tc, to)
-          chain_temps.append(_temp_for(tmp_thk))
-
-        def _dist_chain(pos: int) -> tuple[list[int], list[float]]:
-          nd_k = chain_nodes[pos]
-          s_j = (
-            None if seen_cur is None
-            else (set(seen_cur) if pos == 0 else set(seen_cur).union(int(x) for x in drafts_c[:pos]))
-          )
-          t_pos = chain_temps[pos]
-          if t_pos <= 0.0:
-            return [_draw_at(nd_k, s_j, 0.0)], [1.0]
-          return _dist_at(nd_k, s_j, t_pos)
-
-        assert use_rng is not None
-        em_c, acc_c = _verify_dflash2_block_dist_fn(drafts_c, _dist_chain, q_ids_c, q_probs_c, use_rng)
-        emitted.extend(em_c)
-        winning_path.extend(chain_nodes[1 : 1 + acc_c])
-        break
-
     ids, probs = _dist_at(cur_node, seen_cur, cur_temp)
     if not ch_list:
       assert use_rng is not None
@@ -3086,7 +3043,13 @@ class Qwen4TinygradModel:
       if is_prefill_graph and M >= 128:
         if D % 1024 == 0 and (D // 8) % 128 == 0 and (D // 8) <= 1024 and (256 % ((D // 8) // 4)) == 0:
           stripes = 8
-        elif D % 4 == 0 and (D // 4) <= 1024 and (D // 4) % 64 == 0 and (256 % ((D // 4) // 4)) == 0:
+        elif (
+          D % 4 == 0
+          and (D // 4) <= 1024
+          and (D // 4) % 64 == 0
+          and (256 % ((D // 4) // 4)) == 0
+          and (tile_m <= 64 or (D // 4) % 128 == 0)
+        ):
           stripes = 4
         else:
           stripes = 0

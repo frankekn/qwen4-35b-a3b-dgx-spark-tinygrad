@@ -75,6 +75,7 @@ from model_qwen4 import (
   QSAWeights,
   Qwen4Config,
   Qwen4TinygradModel,
+  _filtered_lists_from_topk,
   _leviathan_accept_or_resample,
   _verify_dflash2_tree_step,
 )
@@ -3065,6 +3066,152 @@ class TestDFlash2Qwen4(unittest.TestCase):
       emp = counts / float(B_mc * n_rounds)
       l1 = float(np.sum(np.abs(emp - p_target)))
       self.assertLess(l1, 0.025, f"GPU tree accept block={blk} L1={l1:.5f} >= 0.025")
+
+  def test_15b_tree_peaked_dynamic_topology_step0_step1_unbiased(self):
+    rng = np.random.default_rng(202612101)
+    vocab_r, k_out, rank = 64, 64, 256
+    temp, top_p, top_k, min_p = 1.0, 0.95, 20, 0.0
+
+    # Adversarial peaked mismatch where Gumbel-Top-K tree topology dynamically alternates
+    # between single-child chains (when tok 0 is drawn at root) and branches (otherwise).
+    topv_d0 = np.full(k_out, -20.0, dtype=np.float32)
+    topv_d0[:3] = np.log([0.40, 0.35, 0.25]).astype(np.float32)
+    topv_d1 = np.full(k_out, -20.0, dtype=np.float32)
+    topv_d1[:3] = np.log([0.50, 0.30, 0.20]).astype(np.float32)
+    topi_row = np.arange(k_out, dtype=np.int32)
+    ref0_ids, ref0_p = _filtered_lists_from_topk(topv_d0, topi_row, temp, top_p, top_k, min_p)
+    p0_ex = {int(i): float(p) for i, p in zip(ref0_ids, ref0_p)}
+    ref1_ids, ref1_p = _filtered_lists_from_topk(topv_d1, topi_row, temp, top_p, top_k, min_p)
+    p1_ex = {int(i): float(p) for i, p in zip(ref1_ids, ref1_p)}
+
+    pred_t = Tensor.zeros((vocab_r, rank), dtype=dtypes.bfloat16, device="CUDA").realize()
+    succ_t = Tensor.zeros((vocab_r, rank), dtype=dtypes.bfloat16, device="CUDA").realize()
+
+    B_gpu = 2048
+    n_rounds = 12
+    for blk in (4, 8):
+      depth = blk - 1
+      base_logits_d = np.full((depth, vocab_r), -20.0, dtype=np.float32)
+      base_logits_d[0, :3] = np.log([0.80, 0.15, 0.05]).astype(np.float32)
+      for d in range(1, depth):
+        base_logits_d[d, :3] = np.log([0.70, 0.20, 0.10]).astype(np.float32)
+      d_lg = Tensor(np.tile(base_logits_d[None, :, :], (B_gpu, 1, 1)).reshape(B_gpu * depth, vocab_r), device="CUDA").realize()
+      d_g = Tensor.zeros((B_gpu * depth, rank), dtype=dtypes.float32, device="CUDA").realize()
+      anc = Tensor(np.full((B_gpu,), 5, dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+      ti = Tensor(np.broadcast_to(topi_row, (B_gpu, blk, k_out)).copy(), dtype=dtypes.int32, device="CUDA").realize()
+      pk = Tensor.zeros((B_gpu, blk + 3), dtype=dtypes.int32, device="CUDA").realize()
+      cm = Tensor.zeros((B_gpu, 4), dtype=dtypes.int32, device="CUDA").realize()
+      im = Tensor.zeros((B_gpu, 4), dtype=dtypes.int32, device="CUDA").realize()
+
+      c0: dict[int, int] = {}
+      c1: dict[int, int] = {}
+      n0 = n1 = n_br = 0
+      inv_t_b = np.float32(1.0 / temp).view(np.int32).item()
+      tp_b = np.float32(top_p).view(np.int32).item()
+      mp_b = np.float32(min_p).view(np.int32).item()
+      t_b = np.float32(temp).view(np.int32).item()
+
+      for rd in range(n_rounds):
+        keys_np = np.zeros((B_gpu, 7), dtype=np.int32)
+        par_np = np.zeros((B_gpu, 13), dtype=np.int32)
+        dsd = rng.integers(1, (1 << 62), size=B_gpu, dtype=np.int64)
+        asd = rng.integers(1, (1 << 62), size=B_gpu, dtype=np.int64)
+        keys_np[:, 0] = (dsd & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        keys_np[:, 1] = ((dsd >> 32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        keys_np[:, 2] = inv_t_b
+        keys_np[:, 3] = 100 + rd
+        keys_np[:, 4] = tp_b
+        keys_np[:, 5] = mp_b
+        keys_np[:, 6] = top_k
+
+        par_np[:, 0] = np.arange(B_gpu, dtype=np.int32) % 4
+        par_np[:, 1] = 100 + rd
+        par_np[:, 2] = t_b
+        par_np[:, 3] = tp_b
+        par_np[:, 4] = mp_b
+        par_np[:, 5] = top_k
+        par_np[:, 6] = 1
+        par_np[:, 7] = (asd & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        par_np[:, 8] = ((asd >> 32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+        par_np[:, 9] = t_b
+        par_np[:, 11] = -1
+        par_np[:, 12] = -1
+
+        tt, tm, ci, cp = cuda_dflash2_top16_tree_select(
+          d_lg, d_g, anc, pred_t, succ_t, Tensor(keys_np, dtype=dtypes.int32, device="CUDA").realize(),
+          vocab_size=vocab_r, cap=0.0, block=blk,
+        )
+        tm_np = tm.numpy()
+        n_br += int(np.sum(np.sum(tm_np[:, 1:, 0] == 0, axis=1) > 1))
+        tv_np = np.where(tm_np[:, :, 1:2] == 0, topv_d0[None, None, :], topv_d1[None, None, :]).astype(np.float32)
+        pk, cm, im = cuda_dflash2_accept_tree(
+          tt, tm, Tensor(tv_np, device="CUDA").realize(), ti, ci, cp,
+          Tensor(par_np, dtype=dtypes.int32, device="CUDA").realize(), pk, cm, im,
+        )
+        Tensor.realize(pk, cm, im)
+        pk_np = pk.numpy()
+        for r in range(B_gpu):
+          t0 = int(pk_np[r, 3])
+          c0[t0] = c0.get(t0, 0) + 1
+          n0 += 1
+          if int(pk_np[r, 0]) >= 1:
+            t1 = int(pk_np[r, 4])
+            c1[t1] = c1.get(t1, 0) + 1
+            n1 += 1
+
+      self.assertGreater(n_br, 0, f"blk={blk}: expected some branching trees")
+      self.assertLess(n_br, n0, f"blk={blk}: expected some non-branching root trees")
+      l1_0 = sum(abs(c0.get(k, 0) / n0 - p0_ex.get(k, 0.0)) for k in set(p0_ex) | set(c0))
+      max0 = max(abs(c0.get(k, 0) / n0 - p0_ex.get(k, 0.0)) for k in set(p0_ex) | set(c0))
+      l1_1 = sum(abs(c1.get(k, 0) / n1 - p1_ex.get(k, 0.0)) for k in set(p1_ex) | set(c1))
+      max1 = max(abs(c1.get(k, 0) / n1 - p1_ex.get(k, 0.0)) for k in set(p1_ex) | set(c1))
+      self.assertLess(l1_0, 0.025, f"GPU blk={blk} step0 L1={l1_0:.5f} max={max0:.5f}")
+      self.assertLess(max0, 0.015, f"GPU blk={blk} step0 max={max0:.5f}")
+      self.assertLess(l1_1, 0.025, f"GPU blk={blk} step1(N={n1}) L1={l1_1:.5f} max={max1:.5f}")
+      self.assertLess(max1, 0.015, f"GPU blk={blk} step1(N={n1}) max={max1:.5f}")
+
+    # CPU reference parity on the same blk=4 adversarial dynamic trees
+    tt_cpu_all, tm_cpu_all, ci_cpu_all, cp_cpu_all = [], [], [], []
+    base4 = np.full((3, vocab_r), -20.0, dtype=np.float32)
+    base4[0, :3] = np.log([0.80, 0.15, 0.05]).astype(np.float32)
+    base4[1:, :3] = np.log([0.70, 0.20, 0.10]).astype(np.float32)
+    B_cpu = 4096
+    d_lg4 = Tensor(np.tile(base4[None, :, :], (B_cpu, 1, 1)).reshape(B_cpu * 3, vocab_r), device="CUDA").realize()
+    d_g4 = Tensor.zeros((B_cpu * 3, rank), dtype=dtypes.float32, device="CUDA").realize()
+    anc4 = Tensor(np.full((B_cpu,), 5, dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+    cpu_c0: dict[int, int] = {}
+    cpu_c1: dict[int, int] = {}
+    cpu_n0 = cpu_n1 = 0
+    for rd in range(4):
+      keys4 = np.zeros((B_cpu, 7), dtype=np.int32)
+      dsd = rng.integers(1, (1 << 62), size=B_cpu, dtype=np.int64)
+      keys4[:, 0] = (dsd & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+      keys4[:, 1] = ((dsd >> 32) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+      keys4[:, 2] = np.float32(1.0 / temp).view(np.int32).item()
+      keys4[:, 3] = 200 + rd
+      keys4[:, 4] = np.float32(top_p).view(np.int32).item()
+      keys4[:, 6] = top_k
+      tt4, tm4, ci4, cp4 = cuda_dflash2_top16_tree_select(
+        d_lg4, d_g4, anc4, pred_t, succ_t, Tensor(keys4, dtype=dtypes.int32, device="CUDA").realize(),
+        vocab_size=vocab_r, cap=0.0, block=4,
+      )
+      tt_np, tm_np, ci_np, cp_np = tt4.numpy(), tm4.numpy(), ci4.numpy(), cp4.numpy()
+      for r in range(B_cpu):
+        tv_r = np.where(tm_np[r, :, 1:2] == 0, topv_d0[None, :], topv_d1[None, :]).astype(np.float32)
+        ti_r = np.broadcast_to(topi_row, (4, k_out))
+        em_cpu, _, _, _ = _verify_dflash2_tree_step(
+          tt_np[r], tm_np[r, :, 0], tv_r, ti_r, lambda: np.zeros((4, vocab_r), dtype=np.float32),
+          temp, top_p, top_k, min_p, 1.0, 0.0, None, k_out, rng, cand_ids=ci_np[r], cand_probs=cp_np[r],
+        )
+        cpu_c0[em_cpu[0]] = cpu_c0.get(em_cpu[0], 0) + 1
+        cpu_n0 += 1
+        if len(em_cpu) >= 2:
+          cpu_c1[em_cpu[1]] = cpu_c1.get(em_cpu[1], 0) + 1
+          cpu_n1 += 1
+    cpu_max0 = max(abs(cpu_c0.get(k, 0) / cpu_n0 - p0_ex.get(k, 0.0)) for k in set(p0_ex) | set(cpu_c0))
+    cpu_max1 = max(abs(cpu_c1.get(k, 0) / cpu_n1 - p1_ex.get(k, 0.0)) for k in set(p1_ex) | set(cpu_c1))
+    self.assertLess(cpu_max0, 0.015, f"CPU dynamic tree step0 max={cpu_max0:.5f}")
+    self.assertLess(cpu_max1, 0.015, f"CPU dynamic tree step1(N={cpu_n1}) max={cpu_max1:.5f}")
 
   def test_16_tree_tv4_kernels_and_ple_c_parity(self):
     rng = np.random.default_rng(202612073)

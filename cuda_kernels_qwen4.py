@@ -1250,20 +1250,6 @@ __device__ __forceinline__ float dot_nvfp4_adj(unsigned int q0, unsigned int q1,
   s = fmaf(f6.x, xd.x, s); s = fmaf(f6.y, xd.y, s); s = fmaf(f7.x, xd.z, s); s = fmaf(f7.y, xd.w, s);
   return s;
 }
-__device__ __forceinline__ float dot_e4m3_4_init(float2 f0, float2 f1, float4 x) {
-  float s = f0.x * x.x;
-  s = fmaf(f0.y, x.y, s);
-  s = fmaf(f1.x, x.z, s);
-  s = fmaf(f1.y, x.w, s);
-  return s;
-}
-__device__ __forceinline__ float dot_e4m3_4_acc(float s, float2 f0, float2 f1, float4 x) {
-  s = fmaf(f0.x, x.x, s);
-  s = fmaf(f0.y, x.y, s);
-  s = fmaf(f1.x, x.z, s);
-  s = fmaf(f1.y, x.w, s);
-  return s;
-}
 """
 
 
@@ -24488,15 +24474,10 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
     return;
   }}
 
-  __shared__ float sh_p[DEPTH][K_OUT];
-  __shared__ int sh_id[DEPTH][K_OUT];
-  __shared__ int sh_kuse[DEPTH];
-  __shared__ float sh_w[DEPTH + 1];
-  __shared__ float sh_res[K_OUT];
-  __shared__ int sh_bon_id[K_OUT];
+  __shared__ float sh_p[K_OUT];
+  __shared__ int sh_id[K_OUT];
   __shared__ int sh_qid[Q_W];
   __shared__ float sh_qp[Q_W];
-  __shared__ int sh_chain[T_V];
 
   int cur_in_think = init_in_think;
   int cur = 0;
@@ -24507,159 +24488,6 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
   int q_node_lim = (has_q == 2) ? 4 : T_V;
 
   for (int step = 0; step < T_V; ++step) {{
-    int c_len_l0 = 0;
-    int is_chain_l0 = 0;
-    if (lane == 0) {{
-      int v = cur;
-      sh_chain[0] = v;
-      while (ch_cnt[v] == 1 && c_len_l0 < DEPTH) {{
-        v = ch_idx[v * 8];
-        sh_chain[++c_len_l0] = v;
-      }}
-      bool all_have_q = (ch_cnt[v] == 0 && c_len_l0 >= 1 && has_q != 0);
-      if (all_have_q) {{
-        for (int k = 0; k < c_len_l0; ++k) {{
-          int nk = sh_chain[k];
-          int ck = sh_chain[k + 1];
-          int ck_tok = tree_toks[r * T_V + ck];
-          if (nk >= DEPTH || nk >= q_node_lim || ck >= q_node_lim) {{ all_have_q = false; break; }}
-          bool edge_has_q = false;
-          for (int qi = 0; qi < Q_W; ++qi) {{
-            unsigned long long qo = ((unsigned long long)r * DEPTH + nk) * Q_W + qi;
-            if (cids[qo] == ck_tok && cprobs[qo] > 0.0f) {{
-              edge_has_q = true;
-              break;
-            }}
-          }}
-          if (!edge_has_q) {{ all_have_q = false; break; }}
-        }}
-      }}
-      is_chain_l0 = all_have_q ? 1 : 0;
-    }}
-    __syncwarp();
-    int c_len = __shfl_sync(0xffffffffu, c_len_l0, 0);
-    bool is_chain = (__shfl_sync(0xffffffffu, is_chain_l0, 0) != 0);
-
-    if (is_chain) {{
-      float w_cur = 1.0f;
-      int chain_in_think = cur_in_think;
-      if (lane == 0) sh_w[0] = 1.0f;
-      __syncwarp();
-      for (int k = 0; k < c_len; ++k) {{
-        int node_k = sh_chain[k];
-        int child_k = sh_chain[k + 1];
-        int tok = tree_toks[r * T_V + child_k];
-        float temp_k = (!has_temp_switch || chain_in_think == init_in_think) ? temp : alt_temp;
-        if (w_cur <= 0.0f || node_k >= DEPTH) {{
-          if (lane == 0) {{ sh_kuse[k] = 0; sh_w[k + 1] = 0.0f; }}
-          __syncwarp();
-        }} else {{
-          int ku_k = df2_filter_row_t(
-            topv + ((unsigned long long)r * T_V + node_k) * K_OUT,
-            topi + ((unsigned long long)r * T_V + node_k) * K_OUT,
-            K_OUT, top_k, temp_k, min_p, top_p, lane, sh_p[k], sh_id[k]
-          );
-          if (lane == 0) sh_kuse[k] = ku_k;
-          float px0 = (j0 < ku_k && sh_id[k][j0] == tok) ? sh_p[k][j0] : 0.0f;
-          float px1 = (j1 < ku_k && sh_id[k][j1] == tok) ? sh_p[k][j1] : 0.0f;
-          float px = df2_warp_sum(px0 + px1);
-          float qp = 0.0f;
-          if (lane < Q_W) {{
-            unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
-            if (cids[qo] == tok) qp = cprobs[qo];
-          }}
-          float qx = df2_warp_sum(qp);
-          if (lane == 0) {{
-            w_cur = (qx > 0.0f) ? fminf(1.0f, w_cur * (px / qx)) : 0.0f;
-            sh_w[k + 1] = w_cur;
-          }}
-          w_cur = __shfl_sync(0xffffffffu, w_cur, 0);
-        }}
-        if (has_temp_switch) chain_in_think = df2_next_in_think(chain_in_think, tok, think_close_id, think_open_id);
-      }}
-
-      uint4 rnd_blk = df2_philox4x32_10(
-        static_cast<unsigned int>(r), static_cast<unsigned int>(lane),
-        static_cast<unsigned int>(anchor), static_cast<unsigned int>(3 + step), seed_lo, seed_hi
-      );
-      float u_all = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_blk.x, 0));
-      float u_tok = df2_u01_from_u32(__shfl_sync(0xffffffffu, rnd_blk.y, 0));
-      float u_k = df2_u01_from_u32(rnd_blk.z);
-
-      int keep = 0;
-      int next_token = 0;
-      if (u_all < sh_w[c_len]) {{
-        keep = c_len;
-        int leaf_nd = sh_chain[c_len];
-        float temp_b = (!has_temp_switch || chain_in_think == init_in_think) ? temp : alt_temp;
-        int ku_b = df2_filter_row_t(
-          topv + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
-          topi + ((unsigned long long)r * T_V + leaf_nd) * K_OUT,
-          K_OUT, top_k, temp_b, min_p, top_p, lane, sh_res, sh_bon_id
-        );
-        float pb0 = (j0 < ku_b) ? sh_res[j0] : 0.0f;
-        float pb1 = (j1 < ku_b) ? sh_res[j1] : 0.0f;
-        int ib0 = (j0 < ku_b) ? sh_bon_id[j0] : 0;
-        int ib1 = (j1 < ku_b) ? sh_bon_id[j1] : 0;
-        next_token = df2_sample_cat64(pb0, pb1, ib0, ib1, ku_b, u_tok, lane);
-      }} else {{
-        for (int k = c_len - 1; k >= 0; --k) {{
-          float wk = sh_w[k];
-          if (k > 0 && wk <= 0.0f) continue;
-          int node_k = sh_chain[k];
-          int ku_k = sh_kuse[k];
-          float pk0 = (j0 < ku_k) ? sh_p[k][j0] : 0.0f;
-          float pk1 = (j1 < ku_k) ? sh_p[k][j1] : 0.0f;
-          int ik0 = (j0 < ku_k) ? sh_id[k][j0] : 0;
-          int ik1 = (j1 < ku_k) ? sh_id[k][j1] : 0;
-
-          if (lane < Q_W) {{
-            unsigned long long qo = ((unsigned long long)r * DEPTH + node_k) * Q_W + lane;
-            sh_qid[lane] = cids[qo];
-            sh_qp[lane] = cprobs[qo];
-          }}
-          __syncwarp();
-          float qm0 = 0.0f, qm1 = 0.0f;
-          if (j0 < ku_k) {{
-            #pragma unroll 4
-            for (int qi = 0; qi < Q_W; ++qi) {{
-              if (sh_qp[qi] > 0.0f && sh_qid[qi] == ik0) qm0 += sh_qp[qi];
-            }}
-          }}
-          if (j1 < ku_k) {{
-            #pragma unroll 4
-            for (int qi = 0; qi < Q_W; ++qi) {{
-              if (sh_qp[qi] > 0.0f && sh_qid[qi] == ik1) qm1 += sh_qp[qi];
-            }}
-          }}
-          float r0 = (j0 < ku_k) ? fmaxf(0.0f, wk * pk0 - qm0) : 0.0f;
-          float r1 = (j1 < ku_k) ? fmaxf(0.0f, wk * pk1 - qm1) : 0.0f;
-          float mass = df2_warp_sum(r0 + r1);
-          float u_keep_k = __shfl_sync(0xffffffffu, u_k, k);
-          bool take = (__shfl_sync(0xffffffffu, ((k == 0) || (mass > 0.0f && u_keep_k < fminf(1.0f, mass / (mass + (1.0f - wk))))) ? 1 : 0, 0) != 0);
-          if (take) {{
-            keep = k;
-            float pr0 = (mass > 0.0f) ? (r0 / mass) : pk0;
-            float pr1 = (mass > 0.0f) ? (r1 / mass) : pk1;
-            next_token = df2_sample_cat64(pr0, pr1, ik0, ik1, ku_k, u_tok, lane);
-            break;
-          }}
-          __syncwarp();
-        }}
-      }}
-      if (lane == 0) {{
-        for (int j = 0; j < keep; ++j) {{
-          int nd = sh_chain[j + 1];
-          packed[3 + step + j] = tree_toks[r * T_V + nd];
-          n_acc += 1;
-          cur = nd;
-          path_pack |= (cur & 7) << (3 * n_acc);
-        }}
-        packed[3 + step + keep] = next_token;
-      }}
-      break;
-    }}
-
     float cur_temp = (!has_temp_switch || cur_in_think == init_in_think) ? temp : alt_temp;
     if (cur_temp <= 0.0f) {{
       int tok = topi[((unsigned long long)r * T_V + cur) * K_OUT];
@@ -24681,12 +24509,12 @@ extern "C" __global__ void __launch_bounds__(32) {name}(
     int ku = df2_filter_row_t(
       topv + ((unsigned long long)r * T_V + cur) * K_OUT,
       topi + ((unsigned long long)r * T_V + cur) * K_OUT,
-      K_OUT, top_k, cur_temp, min_p, top_p, lane, sh_p[0], sh_id[0]
+      K_OUT, top_k, cur_temp, min_p, top_p, lane, sh_p, sh_id
     );
-    float p0 = (j0 < ku) ? sh_p[0][j0] : 0.0f;
-    float p1 = (j1 < ku) ? sh_p[0][j1] : 0.0f;
-    int i0 = (j0 < ku) ? sh_id[0][j0] : 0;
-    int i1 = (j1 < ku) ? sh_id[0][j1] : 0;
+    float p0 = (j0 < ku) ? sh_p[j0] : 0.0f;
+    float p1 = (j1 < ku) ? sh_p[j1] : 0.0f;
+    int i0 = (j0 < ku) ? sh_id[j0] : 0;
+    int i1 = (j1 < ku) ? sh_id[j1] : 0;
 
     int nc = ch_cnt[cur];
     bool matched = false;

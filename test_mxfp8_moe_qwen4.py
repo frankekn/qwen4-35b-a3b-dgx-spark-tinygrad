@@ -11,6 +11,7 @@ import re
 import shutil
 import struct
 import subprocess
+from types import SimpleNamespace
 import unittest
 import uuid
 
@@ -30,9 +31,10 @@ from cuda_kernels_qwen4 import (
   cuda_mxfp8_moe_grouped_tc_gu,
   cuda_mxfp8_moe_grouped_tc_gu_q,
   cuda_quant_mxfp8,
+  cuda_router_topk,
   get_kernel_sources,
 )
-from model_qwen4 import PrefixCheckpointCache, load_qwen4_packed
+from model_qwen4 import MXFP8ExpertStack, MoEWeights, PrefixCheckpointCache, Qwen4TinygradModel, load_qwen4_packed
 from pack_qwen4 import (
   _pack_routed_down,
   _pack_routed_gate_up,
@@ -705,6 +707,62 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
         cand_np = cand.numpy()[:n_valid]
         self.assertEqual(float(np.max(np.abs(cand_np - ref_q_np))), 0.0, f"Qwen4 shape n_eff={n_eff} {tag} non-zero diff")
         np.testing.assert_array_equal(cand_np, ref_q_np)
+
+  def test_02c_prefill_tile128_d256_unstriped_dispatch_parity(self):
+    # Regression test: M>=512, I%128==0, D=256 (D%1024!=0 and (D//4)%128!=0)
+    # picks tile_m=128 and must skip stripes=4 (fallback to unstriped V2 down).
+    rng = np.random.default_rng(202612102)
+    E, K, D, I, M, n_valid = 16, 4, 256, 128, 512, 317
+
+    def _pack_w(w: np.ndarray) -> MXFP8ExpertStack:
+      qs, scs = [], []
+      for eid in range(E):
+        q, sc = quantize_mxfp8_np(w[eid])
+        qs.append(q)
+        scs.append(sc)
+      return MXFP8ExpertStack(
+        w=Tensor(np.stack(qs, axis=0), dtype=dtypes.uint8, device="CUDA").realize(),
+        s=Tensor(np.stack(scs, axis=0), dtype=dtypes.uint8, device="CUDA").realize(),
+      )
+
+    w = MoEWeights(
+      gate_exps=_pack_w((rng.standard_normal((E, I, D)) * 0.08).astype(np.float32)),
+      up_exps=_pack_w((rng.standard_normal((E, I, D)) * 0.08).astype(np.float32)),
+      down_exps=_pack_w((rng.standard_normal((E, D, I)) * 0.08).astype(np.float32)),
+    )
+    stub = SimpleNamespace(
+      device="CUDA",
+      cfg=SimpleNamespace(
+        num_experts=E,
+        num_experts_per_tok=K,
+        norm_topk_prob=True,
+        moe_intermediate_size=I,
+      ),
+      _pf_moe_d_stripe_bufs={},
+    )
+    x_t = Tensor((rng.standard_normal((1, M, D)) * 0.35).astype(np.float32), device="CUDA").realize()
+    sho_t = Tensor((rng.standard_normal((M, D)) * 0.2).astype(np.float32), device="CUDA").realize()
+    rl_t = Tensor((rng.standard_normal((M, E + 1)) * 0.5).astype(np.float32), device="CUDA").realize()
+    pb_t = Tensor(np.array([0, n_valid, 0, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
+
+    out_disp = Qwen4TinygradModel._moe_forward_mxfp8(stub, x_t, w, sho_t, rl_t, pb_t, is_prefill_graph=True)
+
+    sel_ref, wt_ref = cuda_router_topk(rl_t, k=K, norm_topk=True, num_experts=E, pos_buf=pb_t)
+    sp_ref, tm_ref, tc_ref = cuda_moe_group_sort_tiles(sel_ref, pb_t, E=E, K=K, M=M, tile_m=128)
+    xq_ref, xsc_ref = cuda_quant_mxfp8(x_t.reshape(M, D), pos_buf=pb_t, rows_per_tok=1)
+    mq_ref, msc_ref = cuda_mxfp8_moe_grouped_tc_gu_q(
+      w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
+      xq_ref, xsc_ref, sp_ref, tm_ref, tc_ref, E=E, K=K, M=M, tile_m=128,
+    )
+    d_ref = cuda_mxfp8_moe_grouped_tc_down(
+      w.down_exps.w, w.down_exps.s, mq_ref, msc_ref, sp_ref, tm_ref, tc_ref, E=E, K=K, M=M, tile_m=128,
+    )
+    out_ref = cuda_moe_weighted_sum_add(
+      d_ref, wt_ref, sho_t, rl_t, k=K, sh_gate_stride=E + 1, sh_gate_offset=E, pos_buf=pb_t,
+    )
+    Tensor.realize(out_disp, out_ref)
+    self.assertEqual(stub._pf_moe_d_stripe_bufs, {})
+    np.testing.assert_array_equal(out_disp.numpy()[0, :n_valid], out_ref.numpy()[:n_valid])
 
   def test_03_ptxas_sm121a_zero_spill_audit(self):
     srcs = get_kernel_sources()

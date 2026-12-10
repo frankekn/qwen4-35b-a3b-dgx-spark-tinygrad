@@ -153,17 +153,14 @@ def normalize_reasoning_effort(
   reasoning_effort: typing.Any = None,
   enable_thinking: typing.Any = None,
   default_effort: str = "high",
-  max_effort: str | None = None,
 ) -> str:
   """Map OpenAI / Qwen reasoning parameters onto Qwen4ChatEncoder's {off, low, high, xhigh}."""
-  cap = _validate_max_reasoning_effort(max_effort)
   if enable_thinking is False:
     return "off"
   if enable_thinking is not None and not isinstance(enable_thinking, bool):
     raise ValueError(f"Unsupported enable_thinking value: {enable_thinking!r}")
   if reasoning_effort is None:
-    base = "high" if (enable_thinking is True and default_effort == "off") else default_effort
-    return clamp_reasoning_effort(base, cap)
+    return "high" if (enable_thinking is True and default_effort == "off") else default_effort
   key = str(reasoning_effort).strip().lower()
   mapped = _REASONING_EFFORT_MAP.get(key)
   if mapped is None:
@@ -172,7 +169,7 @@ def normalize_reasoning_effort(
     )
   if enable_thinking is True and mapped == "off":
     raise ValueError("Conflicting enable_thinking=True and reasoning_effort='off'")
-  return clamp_reasoning_effort(mapped, cap)
+  return mapped
 
 
 def _mem_avail_gib() -> float | None:
@@ -445,6 +442,7 @@ class Qwen4ServerEngine:
     max_checkpoints: int = 48,
     max_checkpoint_gb: float = 6.0,
     min_prefix_cache_tokens: int = 64,
+    prefill_decode_steps: int = 1,
     prefix_ssd_dir: Path | None = None,
     prefix_ssd_gb: float = 0.0,
     allow_local_images: bool = True,
@@ -476,6 +474,10 @@ class Qwen4ServerEngine:
     self.default_top_k = int(default_top_k)
     self.draft_lm_head_mode = draft_lm_head_mode
     self.min_prefix_cache_tokens = max(1, int(min_prefix_cache_tokens))
+    pf_dec_steps = int(prefill_decode_steps)
+    if pf_dec_steps < 1:
+      raise ValueError(f"prefill_decode_steps must be >= 1, got {prefill_decode_steps!r}")
+    self.prefill_decode_steps = pf_dec_steps
     ssd_gb_eff = (
       16.0 if (prefix_ssd_dir is not None and float(prefix_ssd_gb) <= 0.0)
       else max(0.0, float(prefix_ssd_gb))
@@ -803,6 +805,7 @@ class Qwen4ServerEngine:
       "max_context": self.model.cfg.max_context,
       "max_batch": self.max_batch,
       "prefill_chunk": self.model.prefill_chunk_size,
+      "prefill_decode_steps": self.prefill_decode_steps,
       "kv_format": self.model.kv_format,
       "expert_fmt": getattr(self.model, "expert_fmt", "nvfp4"),
       "device_accept": self.model.use_device_accept,
@@ -846,6 +849,7 @@ class Qwen4ServerEngine:
         "context_copy_bypass_steps": int(getattr(self.model, "context_copy_bypass_steps", 0)),
         "context_copy_hybrid_steps": int(getattr(self.model, "context_copy_hybrid_steps", 0)),
         "context_copy_accepted": int(getattr(self.model, "context_copy_accepted", 0)),
+        "context_copy_hybrid_total_accepted": int(getattr(self.model, "context_copy_hybrid_total_accepted", 0)),
         "length_truncations": length_truncs,
         "thinking_budget_forced": thinking_budget_forced,
         "reasoning_effort_capped": reasoning_effort_capped,
@@ -1100,6 +1104,15 @@ class Qwen4ServerEngine:
       return None
     return job.result
 
+  def _clear_slot_copy_index(self, slot: int) -> None:
+    clr = getattr(self.model, "clear_context_copy_index", None)
+    if callable(clr):
+      clr(slot)
+    else:
+      idx_map = getattr(self.model, "_copy_indices", None)
+      if isinstance(idx_map, dict):
+        idx_map.pop(slot, None)
+
   def _finish_req(self, req: _GenRequest, finish_reason: str) -> None:
     self._clear_chunk_ple_prefetch(req)
     if req.slot >= 0:
@@ -1108,6 +1121,7 @@ class Qwen4ServerEngine:
         del self._active[slot]
       if self._prefilling_req is req:
         self._prefilling_req = None
+      self._clear_slot_copy_index(slot)
       self.model._mtp_active_slots[slot] = False
       self.model._dflash2_active_slots[slot] = False
       self.model._mtp_slots[slot] = 0
@@ -1343,6 +1357,7 @@ class Qwen4ServerEngine:
         self.model._sync_cuda_safe()
         self._clear_chunk_ple_prefetch(req)
         self._prefilling_req = None
+        self._clear_slot_copy_index(req.slot)
         req.slot = -1
         req.out_q.put(("error", f"Prefill failed: {e}"))
         return
@@ -1498,11 +1513,13 @@ class Qwen4ServerEngine:
     except PrefillCancelledError:
       self.model._sync_cuda_safe()
       self._prefilling_req = None
+      self._clear_slot_copy_index(slot)
       req.slot = -1
       self._finish_req(req, "cancelled")
     except Exception as e:
       self.model._sync_cuda_safe()
       self._prefilling_req = None
+      self._clear_slot_copy_index(slot)
       req.slot = -1
       req.out_q.put(("error", f"Prefill failed: {e}"))
 
@@ -1561,6 +1578,7 @@ class Qwen4ServerEngine:
             )
           except Exception as e:
             self._active.pop(s, None)
+            self._clear_slot_copy_index(s)
             req.slot = -1
             self.model._mtp_active_slots[s] = False
             self.model._dflash2_active_slots[s] = False
@@ -1620,7 +1638,12 @@ class Qwen4ServerEngine:
           if use_tree_b:
             cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 8
             if cur_tv_b < 8 and hasattr(self.model, "peek_context_copy_tv"):
-              if any(int(self.model.peek_context_copy_tv(s, self._active[s].last_tok)) >= 8 for s in df2_slots):
+              def _peek_strict(sid: int, tok_id: int) -> int:
+                try:
+                  return int(self.model.peek_context_copy_tv(sid, tok_id, strict=True))
+                except TypeError:
+                  return int(self.model.peek_context_copy_tv(sid, tok_id))
+              if all(_peek_strict(s, self._active[s].last_tok) >= 8 for s in df2_slots):
                 cur_tv_b = 8
                 copy_promoted_b = True
             cur_tv_b = (
@@ -1647,6 +1670,7 @@ class Qwen4ServerEngine:
             for s in df2_slots:
               req = self._active.pop(s, None)
               if req is not None:
+                self._clear_slot_copy_index(s)
                 req.slot = -1
                 self.model._mtp_active_slots[s] = False
                 self.model._dflash2_active_slots[s] = False
@@ -1735,6 +1759,7 @@ class Qwen4ServerEngine:
         for s in mtp_slots:
           req = self._active.pop(s, None)
           if req is not None:
+            self._clear_slot_copy_index(s)
             req.slot = -1
             self.model._mtp_active_slots[s] = False
             req.out_q.put(("error", f"Batched MTP decode failed: {e}"))
@@ -1772,6 +1797,7 @@ class Qwen4ServerEngine:
         for s in non_mtp_slots:
           req = self._active.pop(s, None)
           if req is not None:
+            self._clear_slot_copy_index(s)
             req.slot = -1
             req.out_q.put(("error", f"Decode failed: {e}"))
         return
@@ -1839,9 +1865,13 @@ class Qwen4ServerEngine:
         with self._cond:
           self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
         if self._active:
-          self._step_active()
-          with self._cond:
-            self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
+          n_dec = self.prefill_decode_steps if self._prefilling_req is not None else 1
+          for _ in range(n_dec):
+            if not self._active or self._stop_ev.is_set() or self._stop:
+              break
+            self._step_active()
+            with self._cond:
+              self._active_count_view = len(self._active) + (1 if self._prefilling_req is not None else 0)
     except BaseException as e:
       if self._stop_ev.is_set() and isinstance(e, SystemExit):
         return
@@ -2573,7 +2603,77 @@ def serve_http_until_exit(
         file=sys.stderr,
         flush=True,
       )
+    _terminate_tinygrad_worker_pool(force_no_lock=True)
   return 1 if (fatal_triggered.is_set() or engine.worker_error is not None) else 0
+
+
+def _terminate_tinygrad_worker_pool(*, disable_future: bool = False, force_no_lock: bool = False) -> None:
+  """Terminate TinyGrad's multiprocessing compile worker pool cleanly.
+
+  When `disable_future=True` (after warmup), also sets `PARALLEL.value = 0` so
+  lazy runtime compiles run in-process instead of re-spawning idle worker processes.
+  When `force_no_lock=True` (on shutdown) or any worker is already dead (e.g. after
+  a process-group SIGTERM), tears down workers directly without entering
+  `Pool._help_stuff_finish()` (which can deadlock on `inqueue._rlock`) and disarms
+  TinyGrad's `atexit` pool finalizers.
+  """
+  try:
+    import tinygrad.engine.worker as tg_worker
+    pool = getattr(tg_worker, "worker_pool", None)
+    if pool is not None:
+      procs = list(getattr(pool, "_pool", ()) or ())
+      if force_no_lock or any(not p.is_alive() for p in procs):
+        try:
+          from multiprocessing.pool import TERMINATE as _POOL_TERMINATE
+        except Exception:
+          _POOL_TERMINATE = "TERMINATE"
+        # Disarm Pool.close() atexit hook, worker respawn thread, and Finalize(_terminate_pool) first.
+        try:
+          pool._state = _POOL_TERMINATE
+        except Exception:
+          pass
+        for h_attr in ("_worker_handler", "_task_handler", "_result_handler"):
+          h = getattr(pool, h_attr, None)
+          if h is not None:
+            try:
+              h._state = _POOL_TERMINATE
+            except Exception:
+              pass
+        fin = getattr(pool, "_terminate", None)
+        if fin is not None:
+          try:
+            fin.cancel()
+          except Exception:
+            pass
+        for p in procs:
+          try:
+            if p.is_alive():
+              p.kill()
+          except Exception:
+            pass
+        for p in procs:
+          try:
+            p.join(timeout=1.0)
+          except Exception:
+            pass
+        for q_attr in ("_inqueue", "_outqueue"):
+          q = getattr(pool, q_attr, None)
+          if q is not None:
+            for fn in ("close", "cancel_join_thread"):
+              m = getattr(q, fn, None)
+              if callable(m):
+                try:
+                  m()
+                except Exception:
+                  pass
+        tg_worker.worker_pool = None
+      else:
+        tg_worker.terminate_worker_pool()
+    if disable_future:
+      from tinygrad.helpers import PARALLEL
+      PARALLEL.value = 0
+  except Exception:
+    pass
 
 
 def main() -> None:
@@ -2596,6 +2696,12 @@ def main() -> None:
   ap.add_argument("--max-context", "--max-ctx", dest="max_context", type=int, default=262144)
   ap.add_argument("--max-batch", type=int, default=4)
   ap.add_argument("--prefill-chunk", type=int, default=1024)
+  ap.add_argument(
+    "--prefill-decode-steps",
+    type=int,
+    default=1,
+    help="Decode steps interleaved per chunked prefill chunk while active decode slots exist",
+  )
   ap.add_argument("--mtp", dest="mtp", action="store_true", default=True)
   ap.add_argument("--no-mtp", dest="mtp", action="store_false")
   ap.add_argument("--mtp-k", type=int, default=2)
@@ -2702,6 +2808,7 @@ def main() -> None:
     max_checkpoints=args.max_checkpoints,
     max_checkpoint_gb=args.max_checkpoint_gb,
     min_prefix_cache_tokens=args.min_prefix_cache_tokens,
+    prefill_decode_steps=args.prefill_decode_steps,
     prefix_ssd_dir=args.prefix_ssd_dir,
     prefix_ssd_gb=args.prefix_ssd_gb,
     allow_local_images=allow_local_images,
@@ -2709,13 +2816,14 @@ def main() -> None:
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:
     engine.warmup()
+  _terminate_tinygrad_worker_pool(disable_future=True)
   engine.start()
 
   srv = create_http_server(args.host, args.port, engine)
   print(
     f"[server] listening on http://{args.host}:{args.port} "
     f"(model={args.model_alias}, max_context={args.max_context}, max_batch={args.max_batch}, "
-    f"prefill_chunk={model.prefill_chunk_size}, "
+    f"prefill_chunk={model.prefill_chunk_size}, prefill_decode_steps={engine.prefill_decode_steps}, "
     f"mtp={engine.use_mtp}, mtp_k={args.mtp_k if engine.use_mtp else 0}, "
     f"dflash2={engine.use_dflash2}, adaptive_tv={engine.dflash2_adaptive_tv}, tree={engine.dflash2_tree}, "
     f"draft_lm_head={args.draft_lm_head}, "

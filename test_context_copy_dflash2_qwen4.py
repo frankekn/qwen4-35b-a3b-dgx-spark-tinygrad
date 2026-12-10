@@ -180,12 +180,12 @@ class TestContextCopyDFlash2(unittest.TestCase):
     ml_rb, ct_rb = idx_inc.query([5, 6, 99, 1, 2], anchor=7, min_match=3, max_cont=7)
     self.assertEqual((ml_rb, ct_rb), (0, []))
 
-    # 131K-token throughput budget (< 0.05 ms/query after initial sync)
+    # 131K-token unbounded throughput budget (< 0.05 ms/query after initial sync)
     rng = np.random.default_rng(20261209)
     big_hist = rng.integers(0, 50000, size=131072, dtype=np.int32).tolist()
     big_hist[5000:5012] = [301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312]
     big_hist[-3:] = [301, 302, 303]
-    idx_big = ContextCopyIndex(max_bucket=8, max_match_scan=32)
+    idx_big = ContextCopyIndex(max_bucket=8, max_match_scan=32, max_window=0)
     idx_big.sync(big_hist)
     t0 = time.perf_counter()
     for _ in range(200):
@@ -194,6 +194,50 @@ class TestContextCopyDFlash2(unittest.TestCase):
     self.assertEqual(ml_b, 4)
     self.assertEqual(ct_b, [305, 306, 307, 308, 309, 310, 311])
     self.assertLess(dt_per_q_ms, 0.05, f"131K query took {dt_per_q_ms:.4f} ms >= 0.05 ms")
+
+    # 262K bounded default window (32768): fast initial sync, keeps <= 32768 keys, matches recent tail, ignores stale head
+    big_262k = rng.integers(0, 50000, size=262144, dtype=np.int32).tolist()
+    big_262k[5000:5012] = [401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412]
+    big_262k[-10000:-9988] = [501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512]
+    hist_recent = list(big_262k)
+    hist_recent[-3:] = [501, 502, 503]
+    idx_262 = ContextCopyIndex()
+    t_sync0 = time.perf_counter()
+    idx_262.sync(hist_recent)
+    dt_sync_ms = (time.perf_counter() - t_sync0) * 1e3
+    self.assertLess(dt_sync_ms, 80.0, f"262K bounded sync took {dt_sync_ms:.2f} ms >= 80 ms")
+    self.assertLessEqual(len(idx_262._idx3), 32768)
+    ml_rec, ct_rec = idx_262.query(hist_recent, anchor=504, min_match=3, max_cont=7)
+    self.assertEqual(ml_rec, 4)
+    self.assertEqual(ct_rec, [505, 506, 507, 508, 509, 510, 511])
+    hist_stale = list(big_262k)
+    hist_stale[-3:] = [401, 402, 403]
+    idx_262_stale = ContextCopyIndex()
+    ml_st, ct_st = idx_262_stale.query(hist_stale, anchor=404, min_match=3, max_cont=7)
+    self.assertEqual((ml_st, ct_st), (0, []))
+
+    # Small bounded window compaction hysteresis & rollback invalidation
+    idx_win = ContextCopyIndex(max_window=64)
+    base_seq = list(range(1000, 1060))
+    idx_win.sync(base_seq)
+    self.assertEqual(idx_win._base_offset, 0)
+    sig0 = idx_win._head_sig
+    for extra in range(60, 76):
+      idx_win.sync(list(range(1000, 1000 + extra)))
+    self.assertEqual(idx_win._base_offset, 0)
+    self.assertEqual(idx_win._head_sig, sig0)
+    # Crossing compact_lim (64 + 16 = 80) slides base_offset cleanly
+    long_seq = list(range(1000, 1085))
+    idx_win.sync(long_seq)
+    self.assertEqual(idx_win._base_offset, 85 - 64)
+    self.assertEqual(len(idx_win._tokens), 64)
+    self.assertLessEqual(len(idx_win._idx3), 64)
+    # Rollback/replacement inside window invalidates cleanly
+    rolled = list(long_seq[:-3]) + [9991, 9992]
+    idx_win.sync(rolled)
+    self.assertLessEqual(len(idx_win._tokens), 64)
+    ml_rb2, ct_rb2 = idx_win.query(rolled, anchor=9993, min_match=3, max_cont=7)
+    self.assertEqual((ml_rb2, ct_rb2), (0, []))
 
   def test_02_tree_builders_and_hybrid_graft_invariants(self) -> None:
     anchor = 42
@@ -602,6 +646,55 @@ class TestContextCopyDFlash2(unittest.TestCase):
       out_no_cc = _run_df2_tree(prompt_copy, use_cc=False, use_dev=True)
       self.assertEqual(out_no_cc[:12], ref_copy[: min(12, len(out_no_cc))])
 
+      # Strict vs Mode B peek and hybrid total acceptance metric check (#1)
+      m_cc.use_context_copy = True
+      m_cc.use_device_accept = True
+      m_cc.reset(batch_size=1)
+      lg_pk = m_cc.prefill_slot(0, prompt_copy, reset_slot=True, sync_dflash2=True).numpy()[0]
+      pend_pk = int(np.argmax(lg_pk))
+      self.assertEqual(m_cc.peek_context_copy_tv(0, pend_pk, strict=False), 8)
+      self.assertEqual(m_cc.peek_context_copy_tv(0, pend_pk, strict=True), 8)
+
+      prompt_hybrid: list[int] = []
+      v_mod = int(cfg_vals["vocab_size"])
+      hi_a, hi_b = v_mod - 3, v_mod - 2
+      hyb_converged = False
+      for seed_h in range(16):
+        tail_h = [((i * 41 + seed_h * 97) % 450) + 10 for i in range(14)] + [hi_a, hi_b]
+        p_h = [hi_a, hi_b, 0, 0, 0, *filler_41, *tail_h]
+        prev_h0: int | None = None
+        for _ in range(8):
+          m_cc.reset(batch_size=1)
+          lgh = m_cc.prefill_slot(0, p_h, reset_slot=True, sync_dflash2=False).numpy()[0]
+          th0 = int(np.argmax(lgh))
+          th1, _ = m_cc.decode_slot_step(0, th0)
+          th2, _ = m_cc.decode_slot_step(0, th1)
+          if prev_h0 == th0:
+            prompt_hybrid = p_h
+            hyb_converged = True
+            break
+          prev_h0 = th0
+          p_h = [hi_a, hi_b, th0, th1, th2, *filler_41, *tail_h]
+        if hyb_converged:
+          break
+      self.assertTrue(hyb_converged, "Failed to stabilize Mode B 3-gram prompt")
+      ref_hybrid = _run_plain(prompt_hybrid, 12)
+      m_cc.reset(batch_size=1)
+      m_cc.context_copy_hybrid_steps = 0
+      m_cc.context_copy_accepted = 0
+      m_cc.context_copy_hybrid_total_accepted = 0
+      lg_h0 = m_cc.prefill_slot(0, prompt_hybrid, reset_slot=True, sync_dflash2=True).numpy()[0]
+      pend_h = int(np.argmax(lg_h0))
+      self.assertEqual(m_cc.peek_context_copy_tv(0, pend_h, strict=False), 8)
+      self.assertEqual(m_cc.peek_context_copy_tv(0, pend_h, strict=True), 4)
+      em_h, n_acc_h, _ = m_cc.dflash2_decode_step(
+        0, pend_h, cur_tv=8, params={"temperature": 0.0}, sync_commit=True, tree_mode=True,
+      )
+      self.assertEqual(m_cc.context_copy_hybrid_steps, 1)
+      self.assertEqual(m_cc.context_copy_hybrid_total_accepted, n_acc_h)
+      self.assertGreaterEqual(m_cc.context_copy_hybrid_total_accepted, m_cc.context_copy_accepted)
+      self.assertEqual([pend_h, *em_h], ref_hybrid[: 1 + len(em_h)])
+
       # B=2 mixed batch: slot 0 uses Mode A copy, slot 1 uses normal DFlash2 draft
       m_cc.use_context_copy = True
       m_cc.use_device_accept = True
@@ -663,6 +756,7 @@ class TestContextCopyDFlash2(unittest.TestCase):
         self.assertIn("context_copy_bypass_steps", h["metrics"])
         self.assertIn("context_copy_hybrid_steps", h["metrics"])
         self.assertIn("context_copy_accepted", h["metrics"])
+        self.assertIn("context_copy_hybrid_total_accepted", h["metrics"])
         self.assertGreater(int(h["metrics"]["context_copy_bypass_steps"]), 0)
         self.assertGreater(int(h["metrics"]["context_copy_accepted"]), 0)
       finally:

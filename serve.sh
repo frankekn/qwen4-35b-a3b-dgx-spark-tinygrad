@@ -13,6 +13,7 @@ MODEL_ALIAS="${MODEL_ALIAS:-qwen4-35b-a3b}"
 MAX_CONTEXT="${MAX_CONTEXT:-262144}"
 MAX_BATCH="${MAX_BATCH:-4}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-1024}"
+PREFILL_DECODE_STEPS="${PREFILL_DECODE_STEPS:-1}"
 MTP="${MTP:-1}"
 MTP_K="${MTP_K:-2}"
 DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
@@ -75,6 +76,7 @@ build_cmd() {
     --max-context "$MAX_CONTEXT"
     --max-batch "$MAX_BATCH"
     --prefill-chunk "$PREFILL_CHUNK"
+    --prefill-decode-steps "$PREFILL_DECODE_STEPS"
     --mtp-k "$MTP_K"
     "$mtp_flag"
     --draft-lm-head "$DRAFT_LM_HEAD"
@@ -93,8 +95,14 @@ build_cmd() {
   if [[ -n "$DEFAULT_MAX_THINKING_TOKENS" && "$DEFAULT_MAX_THINKING_TOKENS" != "none" && "$DEFAULT_MAX_THINKING_TOKENS" != "off" && "$DEFAULT_MAX_THINKING_TOKENS" != "-1" ]]; then
     SERVER_CMD+=(--default-max-thinking-tokens "$DEFAULT_MAX_THINKING_TOKENS")
   fi
-  if [[ -n "$MAX_REASONING_EFFORT" && "$MAX_REASONING_EFFORT" != "none" && "$MAX_REASONING_EFFORT" != "unlimited" ]]; then
-    SERVER_CMD+=(--max-reasoning-effort "$MAX_REASONING_EFFORT")
+  if [[ -n "$MAX_REASONING_EFFORT" ]]; then
+    local max_effort_norm="${MAX_REASONING_EFFORT,,}"
+    if [[ "$max_effort_norm" == "none" || "$max_effort_norm" == "minimal" ]]; then
+      max_effort_norm="off"
+    fi
+    if [[ "$max_effort_norm" != "unlimited" ]]; then
+      SERVER_CMD+=(--max-reasoning-effort "$max_effort_norm")
+    fi
   fi
   if [[ "$DEVICE_ACCEPT" == "0" ]]; then
     SERVER_CMD+=(--no-device-accept)

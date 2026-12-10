@@ -769,33 +769,49 @@ def _append_step_tokens(
 class ContextCopyIndex:
   """Incremental 3-gram suffix index over a slot's committed history for lossless copy speculation."""
 
-  def __init__(self, max_bucket: int = 8, max_match_scan: int = 32):
+  def __init__(self, max_bucket: int = 8, max_match_scan: int = 32, max_window: int = 32768):
     self._max_bucket = max(1, int(max_bucket))
     self._max_match_scan = max(4, int(max_match_scan))
+    self._max_window = max(64, int(max_window)) if (max_window is not None and int(max_window) > 0) else 0
     self._tokens: list[int] = []
+    self._base_offset: int = 0
     self._head_sig: tuple[int, ...] = ()
     self._idx3: dict[tuple[int, int, int], deque[int]] = {}
 
   def reset(self) -> None:
     self._tokens.clear()
+    self._base_offset = 0
     self._head_sig = ()
     self._idx3.clear()
 
   def sync(self, history: list[int]) -> None:
     n_cur = len(self._tokens)
     n_new = len(history)
+    cur_end = self._base_offset + n_cur
     sig_len = len(self._head_sig)
     if (
-      n_new < n_cur
-      or (sig_len > 0 and tuple(history[:sig_len]) != self._head_sig)
-      or (n_cur > 0 and int(history[n_cur - 1]) != self._tokens[n_cur - 1])
+      n_new < cur_end
+      or self._base_offset > n_new
+      or (sig_len > 0 and tuple(int(t) for t in history[self._base_offset : self._base_offset + sig_len]) != self._head_sig)
+      or (n_cur > 0 and int(history[cur_end - 1]) != self._tokens[n_cur - 1])
     ):
       self.reset()
       n_cur = 0
-    if n_new == n_cur:
+      cur_end = 0
+    if n_cur == 0:
+      self._base_offset = (n_new - self._max_window) if (self._max_window > 0 and n_new > self._max_window) else 0
+      cur_end = self._base_offset
+    elif self._max_window > 0:
+      compact_lim = self._max_window + min(8192, max(16, self._max_window // 4))
+      if (n_new - self._base_offset) > compact_lim:
+        self.reset()
+        self._base_offset = n_new - self._max_window
+        n_cur = 0
+        cur_end = self._base_offset
+    if n_new == cur_end:
       return
     start = n_cur
-    self._tokens.extend(int(t) for t in history[start:])
+    self._tokens.extend(int(t) for t in history[cur_end:n_new])
     if not self._head_sig and len(self._tokens) >= 3:
       self._head_sig = (self._tokens[0], self._tokens[1], self._tokens[2])
     toks = self._tokens
@@ -1764,6 +1780,7 @@ class Qwen4TinygradModel:
     self.context_copy_bypass_steps: int = 0
     self.context_copy_hybrid_steps: int = 0
     self.context_copy_accepted: int = 0
+    self.context_copy_hybrid_total_accepted: int = 0
     self._prefill_runner: Qwen4PrefillGraphRunner | None = None
     self._prefill_jit: TinyJit | None = None
     self._head_jit: TinyJit | None = None
@@ -7286,6 +7303,7 @@ class Qwen4TinygradModel:
         elif copy_modes[r] == 1:
           self.context_copy_hybrid_steps += 1
           self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
+          self.context_copy_hybrid_total_accepted += n_acc
 
       ti0 = time.perf_counter()
       df.record_ring_update(padded_sids, padded_anchors, padded_nkeeps)
@@ -7442,6 +7460,7 @@ class Qwen4TinygradModel:
       elif copy_modes[r] == 1:
         self.context_copy_hybrid_steps += 1
         self.context_copy_accepted += sum(1 for nd in win_path if nd >= 4)
+        self.context_copy_hybrid_total_accepted += n_acc
 
     ti0 = time.perf_counter()
     do_sync = bool(sync_commit or not self.use_cuda_graph)
@@ -7469,8 +7488,11 @@ class Qwen4TinygradModel:
       "b_eff": float(b_eff),
     }
 
-  def peek_context_copy_tv(self, slot: int, anchor: int) -> int:
-    """Return 8 when context copy qualifies for Mode A or Mode B at cur_tv=8, else 4."""
+  def clear_context_copy_index(self, slot: int) -> None:
+    self._copy_indices.pop(int(slot), None)
+
+  def peek_context_copy_tv(self, slot: int, anchor: int, *, strict: bool = False) -> int:
+    """Return 8 when context copy qualifies for Mode A (or Mode B when strict=False) at cur_tv=8, else 4."""
     if not self.use_context_copy or slot < 0 or slot >= len(self.token_histories):
       return 4
     idx_c = self._copy_indices.get(slot)
@@ -7478,7 +7500,9 @@ class Qwen4TinygradModel:
       idx_c = ContextCopyIndex()
       self._copy_indices[slot] = idx_c
     mlen, cont = idx_c.query(self.token_histories[slot], int(anchor), min_match=3, max_cont=7)
-    if (mlen >= 4 and len(cont) >= 3) or (mlen >= 3 and len(cont) >= 2):
+    if mlen >= 4 and len(cont) >= 3:
+      return 8
+    if (not strict) and mlen >= 3 and len(cont) >= 2:
       return 8
     return 4
 

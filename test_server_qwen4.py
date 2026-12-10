@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import inspect
 import io
 import json
+import os
 from pathlib import Path
 import queue
 import shutil
+import signal
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -20,6 +25,7 @@ from tinygrad import Device, Tensor, dtypes
 from cuda_kernels_qwen4 import cuda_dflash2_accept_block, cuda_dflash2_accept_tree
 from encoding_qwen4 import IM_END, IM_START, THINK_C, THINK_O, TOOL_CALL_C, TOOL_CALL_O
 from model_qwen4 import (
+  ContextCopyIndex,
   PrefixCheckpointCache,
   Qwen4TinygradModel,
   _filtered_distribution,
@@ -34,6 +40,7 @@ from prefix_radix import RadixPrefixCache
 from server_qwen4 import (
   Qwen4ServerEngine,
   Qwen4TokenStreamParser,
+  _terminate_tinygrad_worker_pool,
   _validate_thinking_budget,
   clamp_reasoning_effort,
   create_http_server,
@@ -123,23 +130,24 @@ class TestQwen4ServerUnit(unittest.TestCase):
     self.assertEqual(clamp_reasoning_effort("low", "low"), "low")
     self.assertEqual(clamp_reasoning_effort("off", "low"), "off")
     self.assertEqual(clamp_reasoning_effort("high", None), "high")
-    self.assertEqual(normalize_reasoning_effort("high", None, max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort("medium", None, max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort("xhigh", None, max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort(None, True, "off", max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort(None, None, "high", max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort("low", None, max_effort="low"), "low")
-    self.assertEqual(normalize_reasoning_effort("off", None, max_effort="low"), "off")
-    self.assertEqual(normalize_reasoning_effort("none", None, max_effort="low"), "off")
-    self.assertEqual(normalize_reasoning_effort("minimal", None, max_effort="low"), "off")
-    self.assertEqual(normalize_reasoning_effort("high", False, max_effort="low"), "off")
-    self.assertEqual(normalize_reasoning_effort("high", None, max_effort="off"), "off")
+    self.assertNotIn("max_effort", inspect.signature(normalize_reasoning_effort).parameters)
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("high", None), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("medium", None), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("xhigh", None), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort(None, True, "off"), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort(None, None, "high"), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("low", None), "low"), "low")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("off", None), "low"), "off")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("none", None), "low"), "off")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("minimal", None), "low"), "off")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("high", False), "low"), "off")
+    self.assertEqual(clamp_reasoning_effort(normalize_reasoning_effort("high", None), "off"), "off")
     with self.assertRaises(ValueError):
-      normalize_reasoning_effort("low", None, max_effort="invalid_cap")
+      clamp_reasoning_effort("low", "invalid_cap")
     with self.assertRaises(ValueError):
       clamp_reasoning_effort("medium", "low")
     with self.assertRaises(ValueError):
-      normalize_reasoning_effort("off", True, max_effort="low")
+      clamp_reasoning_effort(normalize_reasoning_effort("off", True), "low")
 
   def test_02_stream_parser_think_content_tool_calls_and_stop(self):
     tok = _build_synthetic_tokenizer(1024)
@@ -2731,6 +2739,350 @@ class TestQwen4ServerHTTP(unittest.TestCase):
         srv_thread.join(timeout=5)
       eng.close()
       m.close()
+
+  def test_14_pool_termination_slot_index_clear_serve_sh_and_prefill_interleave(self):
+    tok = _build_synthetic_tokenizer(1024)
+    eot_id = tok.eot_id
+
+    # 1. serve_http_until_exit terminates TinyGrad worker pool on shutdown & pg SIGTERM exits cleanly
+    class _StubModel:
+      def __init__(self):
+        self.cfg = type("Cfg", (), {"max_context": 256, "vocab_size": 1024})()
+        self.batch_size = 2
+        self.prefill_chunk_size = 4
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = Device.DEFAULT
+        self.vision = None
+        self.mtp = None
+        self.mtp_k = 0
+        self.t_v = 1
+        self.dflash2 = None
+        self.ple_storage = None
+        self.ple_meta = None
+        self._compact_decode_runners: dict = {}
+        self._batch_mtp_runners: dict = {}
+        self._gdn_commit_graphs: dict = {}
+        self._dflash2_verify_runners: dict = {}
+        self._prefill_runner = None
+        self._decode_runner = None
+        self.seq_positions = [0, 0]
+        self.token_histories = [[], []]
+        self._mtp_active_slots = [False, False]
+        self._dflash2_active_slots = [False, False]
+        self._mtp_slots = [0, 0]
+        self._mtp_prev_emitted_slots = [[], []]
+        self._slot_rope_dirty = [False, False]
+        self._slot_last_hyper_x = [None, None]
+        self._copy_indices = {0: ContextCopyIndex()}
+        self.cleared_slots: list[int] = []
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def clear_context_copy_index(self, slot: int) -> None:
+        self.cleared_slots.append(int(slot))
+        self._copy_indices.pop(int(slot), None)
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        self.token_histories[slot] = list(prompt_ids)
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[eot_id] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], offset: int, **_kw):
+        nxt = min(len(prompt_ids), offset + self.prefill_chunk_size)
+        self.seq_positions[slot] = nxt
+        if nxt >= len(prompt_ids):
+          lg = np.full((1024,), -20.0, dtype=np.float32)
+          lg[eot_id] = 20.0
+          return nxt, Tensor(lg)
+        return nxt, None
+
+      def decode_slots_batch_step(self, slot_ids: list[int], _token_ids: list[int], **_kw):
+        for s in slot_ids:
+          self.seq_positions[s] += 1
+        tv = np.full((len(slot_ids), 64), -20.0, dtype=np.float32)
+        ti = np.zeros((len(slot_ids), 64), dtype=np.int32)
+        tv[:, 0] = 30.0
+        ti[:, 0] = eot_id
+        return [eot_id for _ in slot_ids], (tv, ti), None
+
+      def close(self) -> None:
+        pass
+
+    m_pool = _StubModel()
+    eng_pool = Qwen4ServerEngine(
+      m_pool,  # type: ignore[arg-type]
+      tok,
+      model_alias="pool-test",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    eng_pool.start()
+    srv_p = create_http_server("127.0.0.1", 0, eng_pool)
+    with mock.patch("server_qwen4._terminate_tinygrad_worker_pool") as m_term:
+      th_s = threading.Thread(target=lambda: serve_http_until_exit(srv_p, eng_pool, install_signals=False), daemon=True)
+      th_s.start()
+      t_wait0 = time.perf_counter()
+      while eng_pool._on_worker_fatal is None and (time.perf_counter() - t_wait0) < 2.0:
+        time.sleep(0.01)
+      self.assertIsNotNone(eng_pool._on_worker_fatal)
+      eng_pool._on_worker_fatal("test_shutdown")  # type: ignore[misc]
+      th_s.join(timeout=5.0)
+      self.assertFalse(th_s.is_alive())
+      self.assertGreaterEqual(m_term.call_count, 1)
+
+    sub_code = (
+      "import os, signal, threading\n"
+      "from tinygrad.engine.worker import get_worker_pool\n"
+      "from tinygrad.helpers import PARALLEL\n"
+      "from server_qwen4 import _terminate_tinygrad_worker_pool\n"
+      "p = get_worker_pool()\n"
+      "if p is not None: p.apply(abs, (-1,))\n"
+      "_terminate_tinygrad_worker_pool(disable_future=True)\n"
+      "assert PARALLEL.value == 0, f'PARALLEL.value={PARALLEL.value}'\n"
+      "assert get_worker_pool() is None, 'pool re-spawned after disable_future=True'\n"
+      "ev = threading.Event()\n"
+      "signal.signal(signal.SIGTERM, lambda *_: ev.set())\n"
+      "print('READY', flush=True)\n"
+      "ev.wait(timeout=10)\n"
+    )
+    repo_dir = Path(__file__).resolve().parent
+    sub = subprocess.Popen(
+      [sys.executable, "-c", sub_code],
+      cwd=str(repo_dir),
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      text=True,
+      start_new_session=True,
+    )
+    try:
+      assert sub.stdout is not None
+      ready_line = sub.stdout.readline().strip()
+      self.assertEqual(ready_line, "READY")
+      os.killpg(sub.pid, signal.SIGTERM)
+      rc_sub = sub.wait(timeout=5.0)
+      self.assertEqual(rc_sub, 0, f"Isolated pool SIGTERM failed: {sub.stderr.read() if sub.stderr else ''}")
+    finally:
+      if sub.poll() is None:
+        os.killpg(sub.pid, signal.SIGKILL)
+        sub.wait(timeout=5.0)
+
+    # 1b. Process-group SIGTERM with a LIVE pool must tear down without _help_stuff_finish deadlock (#2)
+    sub_live_code = (
+      "import signal, threading\n"
+      "from tinygrad.engine.worker import get_worker_pool\n"
+      "from server_qwen4 import _terminate_tinygrad_worker_pool\n"
+      "p = get_worker_pool()\n"
+      "if p is not None: p.apply(abs, (-1,))\n"
+      "ev = threading.Event()\n"
+      "signal.signal(signal.SIGTERM, lambda *_: ev.set())\n"
+      "print('LIVE_READY', flush=True)\n"
+      "ev.wait(timeout=10)\n"
+      "_terminate_tinygrad_worker_pool(force_no_lock=True)\n"
+    )
+    sub_live = subprocess.Popen(
+      [sys.executable, "-c", sub_live_code],
+      cwd=str(repo_dir),
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+      text=True,
+      start_new_session=True,
+    )
+    try:
+      assert sub_live.stdout is not None
+      ready_live = sub_live.stdout.readline().strip()
+      self.assertEqual(ready_live, "LIVE_READY")
+      os.killpg(sub_live.pid, signal.SIGTERM)
+      rc_live = sub_live.wait(timeout=5.0)
+      self.assertEqual(rc_live, 0, f"Live pool pg SIGTERM deadlocked/failed: {sub_live.stderr.read() if sub_live.stderr else ''}")
+    finally:
+      if sub_live.poll() is None:
+        os.killpg(sub_live.pid, signal.SIGKILL)
+        sub_live.wait(timeout=5.0)
+
+    # 2. Finishing a request clears slot ContextCopyIndex (#3)
+    m_clr = _StubModel()
+    eng_clr = Qwen4ServerEngine(
+      m_clr,  # type: ignore[arg-type]
+      tok,
+      model_alias="clr-test",
+      max_batch=1,
+      use_mtp=False,
+      use_dflash2=False,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    req_c = eng_clr.submit(
+      [10, 11], max_tokens=2, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
+      repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+      cancel_ev=threading.Event(), req_id="clr-req", expect_think=False,
+    )
+    eng_clr._admit_and_prefill_tick()
+    if req_c.slot >= 0:
+      eng_clr._step_active()
+    self.assertNotIn(0, m_clr._copy_indices)
+    self.assertIn(0, m_clr.cleared_slots)
+
+    # 3. serve.sh MAX_REASONING_EFFORT normalization (#4) & PREFILL_DECODE_STEPS (#5)
+    serve_sh = repo_dir / "serve.sh"
+    def _eval_serve_cmd(extra_env: dict[str, str]) -> list[str]:
+      env_s = os.environ.copy()
+      env_s.update({"MODEL": str(repo_dir), **extra_env})
+      script = (
+        f'eval "$(sed -n "1,/^cmd=/p" "{serve_sh}" | sed "/^cmd=/d; s|\\${{BASH_SOURCE\\[0\\]}}|{serve_sh}|g")"; '
+        'build_cmd; printf "%s\\n" "${SERVER_CMD[@]}"'
+      )
+      out = subprocess.check_output(["bash", "-c", script], cwd=str(repo_dir), env=env_s, text=True)
+      return out.splitlines()
+
+    for val in ("none", "minimal", "off"):
+      args_s = _eval_serve_cmd({"MAX_REASONING_EFFORT": val})
+      idx_m = args_s.index("--max-reasoning-effort")
+      self.assertEqual(args_s[idx_m + 1], "off")
+    for val in ("", "unlimited"):
+      args_s = _eval_serve_cmd({"MAX_REASONING_EFFORT": val})
+      self.assertNotIn("--max-reasoning-effort", args_s)
+    args_pd = _eval_serve_cmd({"PREFILL_DECODE_STEPS": "3"})
+    idx_pd = args_pd.index("--prefill-decode-steps")
+    self.assertEqual(args_pd[idx_pd + 1], "3")
+
+    # 4. Qwen4ServerEngine prefill_decode_steps interleaving (#5)
+    with self.assertRaises(ValueError):
+      Qwen4ServerEngine(_StubModel(), tok, prefill_decode_steps=0)  # type: ignore[arg-type]
+
+    m_ilv = _StubModel()
+    eng_ilv = Qwen4ServerEngine(
+      m_ilv,  # type: ignore[arg-type]
+      tok,
+      model_alias="ilv-test",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=False,
+      prefill_decode_steps=3,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    self.assertEqual(eng_ilv.health_info()["prefill_decode_steps"], 3)
+    steps_per_tick: list[int] = []
+    tick_idx = 0
+
+    def _spy_admit():
+      nonlocal tick_idx
+      tick_idx += 1
+      # Ensure an active decode slot exists, with prefill active on tick 1 and finished on tick 2
+      eng_ilv._active = {0: object()}  # type: ignore[dict-item]
+      eng_ilv._prefilling_req = object() if tick_idx == 1 else None  # type: ignore[assignment]
+      steps_per_tick.append(0)
+
+    def _spy_step():
+      steps_per_tick[-1] += 1
+      if tick_idx >= 2:
+        eng_ilv._stop_ev.set()
+
+    eng_ilv._admit_and_prefill_tick = _spy_admit  # type: ignore[method-assign]
+    eng_ilv._step_active = _spy_step  # type: ignore[method-assign]
+    eng_ilv._pending.append(object())  # type: ignore[arg-type]
+    eng_ilv._worker_loop()
+    self.assertEqual(steps_per_tick, [3, 1])
+
+    # 5. B=2 strict copy T_v=8 promotion and hybrid total acceptance metric (#1)
+    class _StubDF2BatchModel(_StubModel):
+      def __init__(self):
+        super().__init__()
+        self.dflash2 = type(
+          "DF2",
+          (),
+          {
+            "max_batch": 2,
+            "block_size": 8,
+            "ring_end": [10, 10],
+            "reset_slot": staticmethod(lambda _s: None),
+            "_draft_states": {},
+            "_draft_states_short": {},
+            "_ingest_batch_states": {},
+            "_draft_tree_states": {},
+            "_ingest_blk_graph": type("G", (), {"is_captured": False})(),
+          },
+        )()
+        self.context_copy_hybrid_total_accepted = 17
+        self.strict_slots = {0: True, 1: False}
+        self.batch_tv_calls: list[int] = []
+        self.next_emit_tok = 42
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = 10
+        self.token_histories[slot] = list(prompt_ids)
+        self.dflash2.ring_end[slot] = 10
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[42] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], offset: int, **_kw):
+        nxt = min(len(prompt_ids), offset + self.prefill_chunk_size)
+        self.seq_positions[slot] = 10
+        self.dflash2.ring_end[slot] = 10
+        if nxt >= len(prompt_ids):
+          lg = np.full((1024,), -20.0, dtype=np.float32)
+          lg[42] = 20.0
+          return nxt, Tensor(lg)
+        return nxt, None
+
+      def peek_context_copy_tv(self, slot: int, _anchor: int, *, strict: bool = False) -> int:
+        if not strict:
+          return 8
+        return 8 if self.strict_slots.get(int(slot), False) else 4
+
+      def dflash2_decode_batch_step(self, slot_ids: list[int], _pending_toks: list[int], *, cur_tv: int = 4, **_kw):
+        self.batch_tv_calls.append(int(cur_tv))
+        for s in slot_ids:
+          self.seq_positions[s] += 1
+        return {s: [self.next_emit_tok] for s in slot_ids}, {s: 0 for s in slot_ids}, {}
+
+    m_b2 = _StubDF2BatchModel()
+    eng_b2 = Qwen4ServerEngine(
+      m_b2,  # type: ignore[arg-type]
+      tok,
+      model_alias="b2-cc-test",
+      max_batch=2,
+      use_mtp=False,
+      use_dflash2=True,
+      dflash2_adaptive_tv=True,
+      dflash2_tree=True,
+      max_checkpoints=0,
+      max_checkpoint_gb=0.0,
+    )
+    self.assertEqual(eng_b2.health_info()["metrics"]["context_copy_hybrid_total_accepted"], 17)
+    for i_r in range(2):
+      eng_b2.submit(
+        [10 + i_r, 11 + i_r], max_tokens=4, temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
+        repetition_penalty=1.0, presence_penalty=0.0, seed=1,
+        cancel_ev=threading.Event(), req_id=f"b2-req-{i_r}", expect_think=False,
+      )
+    eng_b2._admit_and_prefill_tick()
+    eng_b2._admit_and_prefill_tick()
+    self.assertEqual(sorted(eng_b2._active.keys()), [0, 1])
+
+    # Slot 0 strict=True -> 8, Slot 1 strict=False -> 8 / strict=True -> 4: batch must stay T_v=4
+    eng_b2._step_active()
+    self.assertEqual(m_b2.batch_tv_calls, [4])
+
+    # Both slots strict=True -> 8: batch promotes to T_v=8
+    m_b2.strict_slots[1] = True
+    m_b2.next_emit_tok = eot_id
+    eng_b2._step_active()
+    self.assertEqual(m_b2.batch_tv_calls, [4, 8])
 
 
 if __name__ == "__main__":

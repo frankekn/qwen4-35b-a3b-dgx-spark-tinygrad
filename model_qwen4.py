@@ -3076,18 +3076,22 @@ class Qwen4TinygradModel:
       M >= 33 and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0
       and _supports_sm12x_block_scaled_mma(self.device)
     ):
-      tile_m = 64
+      tile_m = 128 if (M >= 512 and D % 128 == 0 and cfg.moe_intermediate_size % 128 == 0) else 64
       sp, tmeta, tcnt = cuda_moe_group_sort_tiles(sel_t, pb, E=E, K=K, M=M, tile_m=tile_m)
       xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb, rows_per_tok=1)
       mq, msc = cuda_mxfp8_moe_grouped_tc_gu_q(
         w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
         xq, xsc, sp, tmeta, tcnt, E=E, K=K, M=M, tile_m=tile_m,
       )
-      stripes = (
-        4
-        if (is_prefill_graph and M >= 128 and D % 4 == 0 and (D // 4) <= 1024 and (D // 4) % 64 == 0 and (256 % ((D // 4) // 4)) == 0)
-        else 0
-      )
+      if is_prefill_graph and M >= 128:
+        if D % 1024 == 0 and (D // 8) % 128 == 0 and (D // 8) <= 1024 and (256 % ((D // 8) // 4)) == 0:
+          stripes = 8
+        elif D % 4 == 0 and (D // 4) <= 1024 and (D // 4) % 64 == 0 and (256 % ((D // 4) // 4)) == 0:
+          stripes = 4
+        else:
+          stripes = 0
+      else:
+        stripes = 0
       if stripes > 0:
         d_s = D // stripes
         ds_buf = None
@@ -3506,11 +3510,15 @@ class Qwen4TinygradModel:
       M > 32 and _supports_sm12x_block_scaled_mma(self.device)
       and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0
     ):
-      tile_m = 32 if M <= 64 else 64
+      tile_m = (
+        128
+        if (M >= 512 and D % 128 == 0 and cfg.moe_intermediate_size % 128 == 0)
+        else (32 if M <= 64 else 64)
+      )
       sel_t, weights_t = cuda_router_topk(router_sh_logits, k=K, norm_topk=cfg.norm_topk_prob, num_experts=E, pos_buf=None)
       sp_t, tm_t, tc_t = cuda_moe_group_sort_tiles(sel_t, pb_sort, E=E, K=K, M=M, tile_m=tile_m)
       xq, xsc = cuda_quant_mxfp8(x2, pos_buf=pb_sort, rows_per_tok=1)
-      if tile_m == 64:
+      if tile_m in (64, 128):
         mq, msc = cuda_mxfp8_moe_grouped_tc_gu_q(
           w.gate_exps.w, w.gate_exps.s, w.up_exps.w, w.up_exps.s,
           xq, xsc, sp_t, tm_t, tc_t, E=E, K=K, M=M, tile_m=tile_m,

@@ -25,6 +25,7 @@ KV_FORMAT="${KV_FORMAT:-fp16}"
 DEVICE_ACCEPT="${DEVICE_ACCEPT:-1}"
 CONTEXT_COPY="${CONTEXT_COPY:-1}"
 PLE_CACHE_MB="${PLE_CACHE_MB:-2048}"
+PLE_DIR="${PLE_DIR:-}"
 PLE_RESIDENT="${PLE_RESIDENT:-0}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 MAX_REASONING_EFFORT="${MAX_REASONING_EFFORT:-}"
@@ -112,6 +113,13 @@ build_cmd() {
   fi
   if [[ -n "$PREFIX_SSD_DIR" ]]; then
     SERVER_CMD+=(--prefix-ssd-dir "$PREFIX_SSD_DIR" --prefix-ssd-gb "$PREFIX_SSD_GB")
+  fi
+  if [[ -n "$PLE_DIR" ]]; then
+    if [[ ! -d "$PLE_DIR" ]]; then
+      echo "error: PLE dir not found: $PLE_DIR" >&2
+      exit 1
+    fi
+    SERVER_CMD+=(--ple-dir "$PLE_DIR")
   fi
   if [[ "$PLE_RESIDENT" == "1" ]]; then
     SERVER_CMD+=(--ple-resident)

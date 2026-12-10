@@ -640,6 +640,72 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
         self.assertEqual(out_diff, 0.0, f"M={M} n_eff={n_eff} stripes={st_s} fused+striped out_diff={out_diff} != 0.0")
         np.testing.assert_array_equal(out_new_np, out_ref_np)
 
+    # Also test Qwen4 dimensions (D=2048, I=512, K=8) with tile_m=128 vs tile_m=64 vs unfused ref (0-ULP).
+    Eq, Kq, Dq, Iq = 16, 8, 2048, 512
+    wgq = (rng.standard_normal((Eq, Iq, Dq)) * 0.06).astype(np.float32)
+    wuq = (rng.standard_normal((Eq, Iq, Dq)) * 0.06).astype(np.float32)
+    wdq = (rng.standard_normal((Eq, Dq, Iq)) * 0.06).astype(np.float32)
+    wgq_wt, wgq_st = _pack_w(wgq)
+    wuq_wt, wuq_st = _pack_w(wuq)
+    wdq_wt, wdq_st = _pack_w(wdq)
+    Mq = 160
+    xq_f = (rng.standard_normal((Mq, Dq)) * 0.35).astype(np.float32)
+    selq = np.stack([rng.choice(range(2, Eq), size=Kq, replace=False) for _ in range(Mq)], axis=0).astype(np.int32)
+    selq[:135, 0] = 0  # >128 tokens on expert 0
+    selq[:70, 1] = 1   # >64 tokens on expert 1
+    wtq = rng.uniform(0.05, 0.3, size=(Mq, Kq)).astype(np.float32)
+    shq = (rng.standard_normal((Mq, Dq)) * 0.25).astype(np.float32)
+    rlq = (rng.standard_normal((Mq, Eq + 1)) * 0.5).astype(np.float32)
+
+    xq_t = Tensor(xq_f, device="CUDA").realize()
+    selq_t = Tensor(selq, dtype=dtypes.int32, device="CUDA").realize()
+    wtq_t = Tensor(wtq, device="CUDA").realize()
+    shq_t = Tensor(shq, device="CUDA").realize()
+    rlq_t = Tensor(rlq, device="CUDA").realize()
+
+    for n_eff in (None, 137):
+      n_valid = Mq if n_eff is None else n_eff
+      pb_t = Tensor(np.array([0, n_valid, 0, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize() if n_eff is not None else None
+      sp64, tm64, tc64 = cuda_moe_group_sort_tiles(selq_t, pb_t, E=Eq, K=Kq, M=Mq, tile_m=64)
+      sp128, tm128, tc128 = cuda_moe_group_sort_tiles(selq_t, pb_t, E=Eq, K=Kq, M=Mq, tile_m=128)
+      xq_q, xsc_q = cuda_quant_mxfp8(xq_t, pos_buf=pb_t, rows_per_tok=1)
+
+      mid_ref = cuda_mxfp8_moe_grouped_tc_gu(wgq_wt, wgq_st, wuq_wt, wuq_st, xq_q, xsc_q, sp64, tm64, tc64, E=Eq, K=Kq, M=Mq, tile_m=64)
+      mq_ref, msc_ref = cuda_quant_mxfp8(mid_ref, pos_buf=pb_t, rows_per_tok=Kq)
+      d_ref = cuda_mxfp8_moe_grouped_tc_down(wdq_wt, wdq_st, mq_ref, msc_ref, sp64, tm64, tc64, E=Eq, K=Kq, M=Mq, tile_m=64)
+      out_ref = cuda_moe_weighted_sum_add(d_ref, wtq_t, shq_t, rlq_t, k=Kq, sh_gate_stride=Eq + 1, sh_gate_offset=Eq, pos_buf=pb_t)
+
+      mq64, msc64 = cuda_mxfp8_moe_grouped_tc_gu_q(wgq_wt, wgq_st, wuq_wt, wuq_st, xq_q, xsc_q, sp64, tm64, tc64, E=Eq, K=Kq, M=Mq, tile_m=64)
+      mq128, msc128 = cuda_mxfp8_moe_grouped_tc_gu_q(wgq_wt, wgq_st, wuq_wt, wuq_st, xq_q, xsc_q, sp128, tm128, tc128, E=Eq, K=Kq, M=Mq, tile_m=128)
+      out_t64_st4 = cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+        wdq_wt, wdq_st, mq64, msc64, sp64, tm64, tc64, wtq_t, shq_t, rlq_t,
+        E=Eq, K=Kq, M=Mq, sh_gate_stride=Eq + 1, sh_gate_offset=Eq, pos_buf=pb_t, tile_m=64, stripes=4,
+      )
+      out_t128_st4 = cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+        wdq_wt, wdq_st, mq128, msc128, sp128, tm128, tc128, wtq_t, shq_t, rlq_t,
+        E=Eq, K=Kq, M=Mq, sh_gate_stride=Eq + 1, sh_gate_offset=Eq, pos_buf=pb_t, tile_m=128, stripes=4,
+      )
+      out_t128_st8 = cuda_mxfp8_moe_grouped_tc_down_wsum_striped(
+        wdq_wt, wdq_st, mq128, msc128, sp128, tm128, tc128, wtq_t, shq_t, rlq_t,
+        E=Eq, K=Kq, M=Mq, sh_gate_stride=Eq + 1, sh_gate_offset=Eq, pos_buf=pb_t, tile_m=128, stripes=8,
+      )
+      Tensor.realize(
+        sp64, sp128, mq_ref, msc_ref, mq64, msc64, mq128, msc128,
+        out_ref, out_t64_st4, out_t128_st4, out_t128_st8,
+      )
+      n_pairs = n_valid * Kq
+      ord64 = np.argsort(sp64.numpy()[:n_pairs])
+      ord128 = np.argsort(sp128.numpy()[:n_pairs])
+      np.testing.assert_array_equal(mq64.numpy()[ord64], mq_ref.numpy()[ord64])
+      np.testing.assert_array_equal(msc64.numpy()[ord64], msc_ref.numpy()[ord64])
+      np.testing.assert_array_equal(mq128.numpy()[ord128], mq_ref.numpy()[ord64])
+      np.testing.assert_array_equal(msc128.numpy()[ord128], msc_ref.numpy()[ord64])
+      ref_q_np = out_ref.numpy()[:n_valid]
+      for tag, cand in (("t64_st4", out_t64_st4), ("t128_st4", out_t128_st4), ("t128_st8", out_t128_st8)):
+        cand_np = cand.numpy()[:n_valid]
+        self.assertEqual(float(np.max(np.abs(cand_np - ref_q_np))), 0.0, f"Qwen4 shape n_eff={n_eff} {tag} non-zero diff")
+        np.testing.assert_array_equal(cand_np, ref_q_np)
+
   def test_03_ptxas_sm121a_zero_spill_audit(self):
     srcs = get_kernel_sources()
     expected = [
@@ -650,9 +716,12 @@ class TestMXFP8MoEQwen4(unittest.TestCase):
       "mxfp8_moe_grp_tc_gu_t32_512x2048",
       "mxfp8_moe_grp_tc_gu_t64_512x2048",
       "mxfp8_moe_grp_tc_gu_q_512x2048",
+      "mxfp8_moe_grp_tc_gu_q_t128_512x2048",
       "mxfp8_moe_grp_tc_dn_t32_2048x512",
       "mxfp8_moe_grp_tc_dn_t64_2048x512",
+      "mxfp8_moe_grp_tc_dn_t128_2048x512",
       "mxfp8_moe_grp_tc_dn_st_2048x512",
+      "mxfp8_moe_grp_tc_dn_st_t128_2048x512",
     ]
     nvcc = "/usr/local/cuda/bin/nvcc"
     for kname in expected:

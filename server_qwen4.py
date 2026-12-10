@@ -2712,6 +2712,7 @@ def main() -> None:
   ap.add_argument("--no-device-accept", action="store_true", default=False)
   ap.add_argument("--no-context-copy", action="store_true", default=False, help="Disable lossless Context Copy speculation in DFlash2 tree mode")
   ap.add_argument("--ple-cache-mb", type=int, default=2048)
+  ap.add_argument("--ple-dir", type=Path, default=None, help="Optional directory containing ple_packed.json and ple_packed*.bin (e.g. local NVMe)")
   ap.add_argument("--ple-resident", action="store_true", default=False)
   ap.add_argument("--default-reasoning-effort", choices=["off", "low", "high", "xhigh"], default="high")
   ap.add_argument(
@@ -2765,6 +2766,7 @@ def main() -> None:
     args.model,
     max_context=args.max_context,
     ple_cache_mb=args.ple_cache_mb,
+    ple_dir=args.ple_dir,
     device="CUDA",
     use_cuda_graph=True,
     prefill_chunk_size=args.prefill_chunk,
@@ -2781,8 +2783,9 @@ def main() -> None:
     ple_resident=args.ple_resident,
   )
   ple_bin_path: Path | None = None
+  ple_root = args.ple_dir if args.ple_dir is not None else args.model
   if model.ple_meta is not None and "bin_file" in model.ple_meta:
-    ple_bin_path = args.model / str(model.ple_meta["bin_file"])
+    ple_bin_path = ple_root / str(model.ple_meta["bin_file"])
 
   engine = Qwen4ServerEngine(
     model,

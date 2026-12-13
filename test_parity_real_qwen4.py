@@ -16,6 +16,8 @@ Gate 2b (Full 40-layer multi-way Batched MTP, Compact B=2, GPU Top-64, and Prefi
   - 40L Compact B=2 Decode (batch_meta, slots [1,3]) full logits vs B=1
   - 40L GPU Top-64 sampling vs full-logits sampling exact bit-identity (248,320 vocab)
   - 40L PrefixCheckpointCache restore + suffix vs independent 40L HF BF16 reference (.test_scratch/bf16_ref_40l.npz) & long pos > 2048
+
+Gate 2c (requires QWEN4_DFLASH2_DIR): FP16 KV tree verification vs single-slot greedy decode.
 """
 
 from __future__ import annotations
@@ -1046,6 +1048,101 @@ class TestParityRealQwen4(unittest.TestCase):
     self.assertEqual(seq_l0, seq_l2)
     self.assertEqual(count_resident_pages(ple_path), 0, "PLE file leaked into OS page cache")
     m.reset(1)
+
+
+@unittest.skipUnless(
+  PACKED_DIR.is_dir() and (PLE_DIR / "ple_packed.json").is_file() and os.environ.get("QWEN4_DFLASH2_DIR"),
+  "Set QWEN4_MODEL_DIR, QWEN4_PLE_DIR and QWEN4_DFLASH2_DIR for the real DFlash2 tree gate",
+)
+class TestRealDFlash2Tree(unittest.TestCase):
+  def test_tree_matches_greedy(self) -> None:
+    tok = load_qwen4_tokenizer(PACKED_DIR)
+    prompts = [tok.render_messages([{"role": "user", "content": text}], reasoning_effort="off", preserve_thinking=True)
+               for text in (
+                 "Explain how to audit a scientific measurement pipeline when the input records contain gaps and conflicting units.",
+                 "A field engineer must choose between recalibration and replacement after a sensor drift alert. Give a concise decision procedure.",
+               )]
+    model = load_qwen4_packed(
+      PACKED_DIR, ple_dir=PLE_DIR, max_context=4096, batch_size=2, prefill_chunk_size=1024,
+      dflash2_dir=os.environ["QWEN4_DFLASH2_DIR"], kv_format="fp16", enable_vision=False, use_cuda_graph=True,
+    )
+    try:
+      if not model.expert_fmt.startswith("mixed("):
+        self.skipTest("Tree parity gate requires a mixed MXFP8/NVFP4 checkpoint")
+      self.assertEqual(model.expert_fmt, "mixed(14mxfp8/26nvfp4)")
+      self.assertTrue(model._tree_match_decode, "Tree parity gate requires MXFP8 layers 0-13 and NVFP4 layers 14-39")
+      self.assertEqual((len(model.layers), model.cfg.num_experts, model.cfg.num_experts_per_tok), (40, 256, 8))
+      self._check_tree(model, prompts, steps=35)
+      # Start at a block boundary and just before one, past the sparse threshold.
+      budget = model.cfg.indexer_budget
+      prefix = tok.encode("".join(f"Record {i}: reading {i % 37} millimetres.\n" for i in range(512)))
+      long_prompts = [prefix[:budget + offset - len(prompt)] + prompt for offset, prompt in zip((3, 12), prompts, strict=True)]
+      self.assertEqual([len(p) for p in long_prompts], [budget + 3, budget + 12])
+      self._check_tree(model, long_prompts, steps=17)
+    finally:
+      model.close()
+
+  def _check_tree(self, model: Qwen4TinygradModel, prompts: list[list[int]], steps: int) -> None:
+    # Compare the entire accepted path with single-slot logits at each prefix.
+    reference = []
+    logits_by_prompt = []
+    for prompt in prompts:
+      model.reset(batch_size=2)
+      seed = int(model.prefill_slot(0, prompt).numpy()[0].argmax())
+      tokens = [seed]
+      logits_by_step = []
+      for _ in range(steps):
+        token, logits = model.decode_slot_step(0, tokens[-1], return_logits=True)
+        assert logits is not None
+        logits_by_step.append(logits.copy())
+        tokens.append(token)
+      reference.append(tokens)
+      logits_by_prompt.append(logits_by_step)
+
+    model.reset(batch_size=2)
+    pair = [[int(model.prefill_slot(s, prompt).numpy()[0].argmax())] for s, prompt in enumerate(prompts)]
+    for _ in range(steps):
+      tokens, _, _ = model.decode_slots_batch_step([0, 1], [row[-1] for row in pair])
+      for row, token in zip(pair, tokens, strict=True):
+        row.append(token)
+    self.assertEqual(pair, reference)
+
+    model.reset(batch_size=2)
+    adaptive = model.generate_dflash2(prompts[0], max_new_tokens=steps + 1, stop_ids=set(), adaptive_tv=True, tree_mode=True)
+    self.assertTrue(adaptive["tree_mode"] and adaptive["adaptive_tv"])
+    self.assertEqual(adaptive["tokens"], reference[0])
+
+    for widths in ((4,), (8,), (8, 4)):
+      for indices in ((0,), (1,), (0, 1)):
+        with self.subTest(widths=widths, prompts=indices, steps=steps):
+          model.reset(batch_size=2)
+          rows = [[int(model.prefill_slot(s, prompts[i], sync_dflash2=True).numpy()[0].argmax())]
+                  for s, i in enumerate(indices)]
+          step = 0
+          while slots := [s for s, row in enumerate(rows) if len(row) <= steps]:
+            tv = widths[step % len(widths)]
+            pending = [rows[s][-1] for s in slots]
+            if len(slots) == 1:
+              emitted, _, _ = model.dflash2_decode_step(slots[0], pending[0], cur_tv=tv, tree_mode=True, sync_commit=False)
+              outputs = {slots[0]: emitted}
+            else:
+              outputs, _, _ = model.dflash2_decode_batch_step(slots, pending, cur_tv=tv, tree_mode=True, sync_commit=False)
+            runner = model._dflash2_tree_verify_runners[(len(slots), tv)][0]
+            logits = runner.read_vlogits()
+            for r, s in enumerate(slots):
+              expected = reference[indices[s]]
+              self.assertTrue(outputs[s])
+              # Deferred commit holds the winning node indices, three bits per depth.
+              _, kept, src, _, path = model._gdn_pending[s]
+              self.assertEqual((kept, src), (len(outputs[s]), r))
+              for depth, token in enumerate(outputs[s][:len(expected) - len(rows[s])]):
+                node = (path >> (3 * depth)) & 7
+                np.testing.assert_array_equal(logits[r, node], logits_by_prompt[indices[s]][len(rows[s]) - 1],
+                                              err_msg=f"step={step} tv={tv} slot={s} depth={depth}")
+                rows[s].append(token)
+              self.assertEqual(rows[s], expected[:len(rows[s])])
+            step += 1
+          self.assertEqual(rows, [reference[i] for i in indices])
 
 
 if __name__ == "__main__":

@@ -3336,7 +3336,6 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   __shared__ float sh_q[64][36];
   __shared__ float sh_G[64];
   __shared__ float sh_beta[64];
-  __shared__ float sh_lrow[64];
 
   unsigned long long base_t = ((unsigned long long)bh * T + t_base) * 128ULL;
   float* w_ptr = w_buf + base_t;
@@ -3468,17 +3467,24 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   }}
   __syncthreads();
 
-  // Step C: exact FP32 in-place inversion T = (I + L)^(-1)
-  for (int i = 1; i < 64; ++i) {{
-    if (tid < 64) sh_lrow[tid] = sh_T[i][tid];
-    __syncthreads();
-    if (tid < i) {{
+  // Step C: each column depends only on its own earlier entries. Store it
+  // transposed in the unused upper triangle to preserve the input coefficients.
+  if (tid < 64) {{
+    for (int i = tid + 1; i < 64; ++i) {{
       float s = 0.0f;
-      for (int m = tid; m < i; ++m) s = fmaf(sh_lrow[m], sh_T[m][tid], s);
-      sh_T[i][tid] = -s;
+      for (int m = tid; m < i; ++m) s = fmaf(sh_T[i][m], sh_T[tid][m], s);
+      sh_T[tid][i] = -s;
     }}
-    __syncthreads();
   }}
+  __syncthreads();
+  for (int n = tid; n < 64 * 64; n += 128) {{
+    int r = n / 64, c = n % 64;
+    if (r > c) {{
+      sh_T[r][c] = sh_T[c][r];
+      sh_T[c][r] = 0.0f;
+    }}
+  }}
+  __syncthreads();
 
   // Step D: generate W, U_pre, K_g, Q_g across four 32-dim slabs
   float g_last = sh_G[63];
@@ -5835,7 +5841,9 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   }};
 
   if constexpr ((MAX_BLKS & 3) == 0) {{
-    int n4 = n_blocks >> 2;
+    // Only full warps can enter emit_elem's full-mask ballots. The scalar
+    // tail below covers the remaining 0..127 blocks in a single CTA.
+    int n4 = (n_blocks >> 2) & ~31;
     const float4* sc4 = reinterpret_cast<const float4*>(sc_row);
     int stride4 = gridDim.x * 256;
     for (int i4 = blockIdx.x * 256 + tid; i4 < n4; i4 += stride4) {{
@@ -13799,6 +13807,16 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 
 
 _MXFP8_GEMM_SMALLM_FP32_2R_TMPL = """
+#if __CUDA_ARCH__ >= 1000
+// Pair independent output rows, keeping the four FMAs in decode order.
+__device__ __forceinline__ float2 paired_dot4(float2 a0, float2 a1, float2 b0, float2 b1, float4 x, float2 v) {{
+  v = __ffma2_rn(make_float2(a0.x, b0.x), make_float2(x.x, x.x), v);
+  v = __ffma2_rn(make_float2(a0.y, b0.y), make_float2(x.y, x.y), v);
+  v = __ffma2_rn(make_float2(a1.x, b1.x), make_float2(x.z, x.z), v);
+  return __ffma2_rn(make_float2(a1.y, b1.y), make_float2(x.w, x.w), v);
+}}
+#endif
+
 extern "C" __global__ void __launch_bounds__(128) {name}(
     float* __restrict__ out,
     const unsigned char* __restrict__ w_u8,
@@ -13832,7 +13850,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   float acc0[M], acc1[M];
   #pragma unroll
   for (int m = 0; m < M; ++m) {{ acc0[m] = 0.0f; acc1[m] = 0.0f; }}
-
+{loop_hint}
   for (int it = 0; it < NIT; ++it) {{
     int idx = it * 32 + lane;
     if (idx < NUM_U2) {{
@@ -13853,6 +13871,14 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       for (int m = 0; m < M; ++m) {{
         if (!HAS_PB || m < m_eff) {{
           float4 xa = x4[(unsigned long long)m * I4 + xoff];
+#if __CUDA_ARCH__ >= 1000
+          if constexpr (M == 16 && !HAS_PB && O % 2 == 0) {{
+            float2 v = paired_dot4(a0, a1, b0, b1, xa, make_float2(acc0[m], acc1[m]));
+            acc0[m] = v.x;
+            acc1[m] = v.y;
+            continue;
+          }}
+#endif
           float v0 = acc0[m];
           v0 = fmaf(a0.x, xa.x, v0); v0 = fmaf(a0.y, xa.y, v0);
           v0 = fmaf(a1.x, xa.z, v0); v0 = fmaf(a1.y, xa.w, v0);
@@ -13877,6 +13903,14 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
       for (int m = 0; m < M; ++m) {{
         if (!HAS_PB || m < m_eff) {{
           float4 xb = x4[(unsigned long long)m * I4 + xoff + 1];
+#if __CUDA_ARCH__ >= 1000
+          if constexpr (M == 16 && !HAS_PB && O % 2 == 0) {{
+            float2 v = paired_dot4(a0, a1, b0, b1, xb, make_float2(acc0[m], acc1[m]));
+            acc0[m] = v.x;
+            acc1[m] = v.y;
+            continue;
+          }}
+#endif
           float v0 = acc0[m];
           v0 = fmaf(a0.x, xb.x, v0); v0 = fmaf(a0.y, xb.y, v0);
           v0 = fmaf(a1.x, xb.z, v0); v0 = fmaf(a1.y, xb.w, v0);
@@ -13916,7 +13950,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 
 
 def _mxfp8_smallm_use_2r(M: int, O: int) -> bool:
-  return 1 <= M <= 8 and O >= 512
+  return (1 <= M <= 8 or M == 16) and O >= 512
 
 
 def build_mxfp8_dense_gemm_smallm_fp32_src(M: int, O: int, I: int, has_pb: bool) -> tuple[str, str]:
@@ -13924,9 +13958,13 @@ def build_mxfp8_dense_gemm_smallm_fp32_src(M: int, O: int, I: int, has_pb: bool)
   m_eff_expr = "min(M, pos_buf[1])" if has_pb else "M"
   if _mxfp8_smallm_use_2r(M, O):
     name = f"q4_mxfp8_smfp32_2r_{M}_{O}_{I}_{int(has_pb)}"
+    # On GB10 with CUDA 13.2, unrolling the B2 TV8 projections reduces register pressure.
+    loop_hint = ""
+    if M == 16 and not has_pb and (O, I) in ((12352, 2048), (9856, 2048), (2048, 4096), (2048, 512)):
+      loop_hint = "#if __CUDA_ARCH__ == 1210 && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 2\n#pragma unroll 8\n#endif"
     src = _COMMON_DECODE_HELPERS + _MXFP8_GEMM_SMALLM_FP32_2R_TMPL.format(
       name=name, M=M, O=O, I=I, has_pb=("true" if has_pb else "false"),
-      pb_param=pb_param, m_eff_expr=m_eff_expr,
+      pb_param=pb_param, m_eff_expr=m_eff_expr, loop_hint=loop_hint,
     )
     return name, src
   name = f"q4_mxfp8_smfp32_{M}_{O}_{I}_{int(has_pb)}"
@@ -13957,7 +13995,7 @@ def cuda_mxfp8_gate_up_silu_smallm_fp32(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Ten
   assert O2 % 2 == 0 and I % 32 == 0
   O = O2 // 2
   M = int(x.shape[0])
-  assert 1 <= M <= 12 and int(x.shape[-1]) == I
+  assert 1 <= M <= 16 and int(x.shape[-1]) == I
   has_pb = pos_buf is not None
   name, src = build_mxfp8_gu_silu_smallm_fp32_src(M, O, I, has_pb)
   lib = _compile_cuda_fp4(dev, name, src)
@@ -13981,12 +14019,12 @@ def cuda_mxfp8_gate_up_silu_smallm_fp32(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Ten
 
 def cuda_mxfp8_dense_gemm_smallm_fp32(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor,
                                       pos_buf: Tensor | None = None) -> Tensor:
-  """Zero-smem exact-FP32 MXFP8 GEMM for 1 <= M <= 12 (2 rows/warp for 1 <= M <= 8, O >= 512)."""
+  """Exact FP32 MXFP8 GEMM for M=1..16. Use two rows per warp for O>=512 and M=1..8 or 16."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
   O, I = (int(d) for d in w_u8.shape)
   M = int(x.shape[0])
-  assert 1 <= M <= 12 and I % 32 == 0 and int(x.shape[-1]) == I
+  assert 1 <= M <= 16 and I % 32 == 0 and int(x.shape[-1]) == I
   has_pb = pos_buf is not None
   use_2r = _mxfp8_smallm_use_2r(M, O)
 
@@ -15170,19 +15208,16 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   for (int p = start; p < end; ++p) {{
     int pair = sorted_pairs[p];
     float acc[R];
+    float4 xa, xb, xc, xd;
     if (lane < NUM_SUBS) {{
       const float4* mr4 = m4 + (unsigned long long)pair * I4 + lane * 4;
-      float4 xa = mr4[0], xb = mr4[1], xc = mr4[2], xd = mr4[3];
-      #pragma unroll
-      for (int r = 0; r < R; ++r) {{
-        acc[r] = dot_nvfp4_adj(qd[r].x, qd[r].y, xa, xb, xc, xd) * dd[r];
-      }}
-    }} else {{
-      #pragma unroll
-      for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+      xa = mr4[0]; xb = mr4[1]; xc = mr4[2]; xd = mr4[3];
     }}
+    // Reduce each row immediately to limit live FP32 values. Inactive lanes
+    // contribute zero and still participate in every full-warp shuffle.
     #pragma unroll
     for (int r = 0; r < R; ++r) {{
+      acc[r] = lane < NUM_SUBS ? dot_nvfp4_adj(qd[r].x, qd[r].y, xa, xb, xc, xd) * dd[r] : 0.0f;
       #pragma unroll
       for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
     }}
@@ -26143,6 +26178,26 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
   __syncthreads();
 
   const float* iq_b = iq + (unsigned long long)bt * IDX_H * IDX_HD;
+  if constexpr ({MATCH_DECODE}) {{
+    // Reproduce the shared-K decode scorer for a newly completed block.
+    // Its XOR butterfly pairs adjacent lanes first, then heads (0+2) and (1+3).
+    if (warp != 0) return;
+    const float* k = sh_v + 4 * lane;
+    float scores[4];
+    #pragma unroll
+    for (int ih = 0; ih < 4; ++ih) {{
+      float4 q = reinterpret_cast<const float4*>(iq_b + ih * IDX_HD)[lane];
+      float dot = fmaf(q.x, k[0], fmaf(q.y, k[1], fmaf(q.z, k[2], q.w * k[3])));
+      #pragma unroll
+      for (int off = 1; off < 32; off <<= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      scores[ih] = fmaxf(0.0f, dot);
+    }}
+    if (lane == 0) {{
+      float total = ((scores[0] + scores[2]) + (scores[1] + scores[3])) * INV_SQRT;
+      idx_scores[(unsigned long long)bt * MAX_BLKS + blk] = total;{hist_stmt}
+    }}
+    return;
+  }}
   float kv = sh_v[d];
   float total = 0.0f;
   #pragma unroll
@@ -26170,7 +26225,7 @@ extern "C" __global__ void __launch_bounds__(128) {name}(
 def build_qsa_idx_score_tree_srcs(BUDGET: int, CR: int, IDX_H: int, IDX_HD: int, ROPE_DIM: int,
                                   MAX_BLKS: int, RING_SIZE: int, eps: float, T_per_req: int = 8,
                                   rope_slot_stride: int = 0, with_hist: bool = False,
-                                  nbins: int = 1024, shift: int = 21) -> tuple[str, str, str, str]:
+                                  nbins: int = 1024, shift: int = 21, *, match_decode: bool = False) -> tuple[str, str, str, str]:
   is_dpl4_h4 = 1 if (IDX_HD == 128 and IDX_H == 4) else 0
   rs_tag = f"_rs{int(rope_slot_stride)}" if int(rope_slot_stride) > 0 else ""
   h_tag = f"_h{nbins}" if with_hist else ""
@@ -26186,11 +26241,14 @@ def build_qsa_idx_score_tree_srcs(BUDGET: int, CR: int, IDX_H: int, IDX_HD: int,
     T_PER_REQ=T_per_req, IS_DPL4_H4=is_dpl4_h4, inv_sqrt=repr(float(IDX_HD ** -0.5)),
   )
   name_e = f"q4_qsa_idx_score_ex_tr_{BUDGET}_{CR}_{IDX_H}_{IDX_HD}_{ROPE_DIM}_{MAX_BLKS}_r{RING_SIZE}_t{T_per_req}{rs_tag}{h_tag}"
+  if match_decode:
+    assert is_dpl4_h4
+    name_e += "_dec"
   src_e = _QSA_IDX_SCORE_TREE_EXTRA_TMPL.format(
     name=name_e, BUDGET=BUDGET, CR=CR, IDX_H=IDX_H, IDX_HD=IDX_HD, ROPE_DIM=ROPE_DIM,
     ROPE_SLOT_STRIDE=int(rope_slot_stride), MAX_BLKS=MAX_BLKS, RING_SIZE=RING_SIZE,
     T_PER_REQ=T_per_req, eps=repr(float(eps)), inv_sqrt=repr(float(IDX_HD ** -0.5)),
-    hist_param=hist_param, hist_stmt=hist_stmt,
+    hist_param=hist_param, hist_stmt=hist_stmt, MATCH_DECODE=int(match_decode),
   )
   return name_c, src_c, name_e, src_e
 
@@ -26230,6 +26288,7 @@ def cuda_qsa_indexer_topk_tree(
     rope_dim: int, eps: float = 1e-6,
     scratch: dict[tuple, dict[str, Tensor]] | None = None,
     scratch_key: object = 0,
+    *, match_decode: bool = False,
 ) -> tuple[Tensor, Tensor]:
   """Tree QSA Indexer scoring committed blocks + dynamic speculative tree blocks + Radix Top-K."""
   dev = iq.device
@@ -26250,11 +26309,13 @@ def cuda_qsa_indexer_topk_tree(
   sel_blocks_buf = Tensor.empty((BT, block_topk), dtype=dtypes.int32, device=dev)
   sel_meta_buf = Tensor.empty((BT, 2), dtype=dtypes.int32, device=dev)
 
-  if 2 <= T <= 8 and idx_n_heads == 4 and block_topk <= 512:
+  parallel_topk = 2 <= T <= 8 and idx_n_heads == 4 and block_topk <= 512
+  assert not match_decode or parallel_topk, "decode parity requires the four-head parallel tree indexer"
+  if parallel_topk:
     _, _, name_e, src_e = build_qsa_idx_score_tree_srcs(
       indexer_budget, compress_ratio, idx_n_heads, idx_head_dim, rope_dim,
       max_blocks, ring_size, eps, T_per_req=T, rope_slot_stride=rope_slot_stride,
-      with_hist=True, nbins=1024, shift=21,
+      with_hist=True, nbins=1024, shift=21, match_decode=match_decode,
     )
     lib_e = _compile_cuda(dev, name_e, src_e)
     extra_blks = ceildiv(T + compress_ratio - 1, compress_ratio)
@@ -26976,6 +27037,7 @@ def cuda_qsa_flash_attn_tree(
     pos_buf: Tensor, tree_meta: Tensor,
     h_q: int, h_kv: int, head_dim: int, compress_ratio: int, block_topk: int,
     kv_k_scales: Tensor | None = None, kv_v_scales: Tensor | None = None,
+    *, match_decode: bool = False,
 ) -> Tensor:
   """Tree QSA FlashAttention remapping speculative tokens along each node's ancestor path."""
   dev = q.device
@@ -26991,7 +27053,7 @@ def cuda_qsa_flash_attn_tree(
   g_c = _as_contig(gate, dtypes.float32)
 
   if (
-    (not nvfp4)
+    not match_decode and not nvfp4
     and head_dim == 256
     and h_q == 16
     and h_kv == 2
@@ -27048,7 +27110,8 @@ def cuda_qsa_flash_attn_tree(
     return out.custom_kernel(res1[0], res1[1], g_c, fxn=fxn2)[0]
 
   if head_dim == 256 and (h_q % h_kv == 0) and 1 <= (h_q // h_kv) <= 16:
-    split_k = 24 if BT <= 12 else 4
+    # Match the single-token softmax reduction even for a 2x8 verification batch.
+    split_k = 24 if match_decode or BT <= 12 else 4
     n1, s1, n2, s2, threads1 = build_qsa_flash_decode_gqa_tree_src(
       h_q, h_kv, head_dim, max_ctx, compress_ratio, split_k,
       BLOCK_TOPK=block_topk, T_per_req=T, kv_format=kv_fmt,
@@ -27604,10 +27667,12 @@ def get_kernel_sources() -> dict[str, str]:
     "mxfp8_fp32_smallm_6x12352_pb": build_mxfp8_dense_gemm_smallm_fp32_src(6, 12352, 2048, True)[1],
     "mxfp8_fp32_smallm_8x2048_pb": build_mxfp8_dense_gemm_smallm_fp32_src(8, 2048, 4096, True)[1],
     "mxfp8_fp32_smallm_12x12352": build_mxfp8_dense_gemm_smallm_fp32_src(12, 12352, 2048, False)[1],
+    "mxfp8_fp32_smallm_16x12352": build_mxfp8_dense_gemm_smallm_fp32_src(16, 12352, 2048, False)[1],
     "mxfp8_gusilu_smallm_1x512": build_mxfp8_gu_silu_smallm_fp32_src(1, 512, 2048, False)[1],
     "mxfp8_gusilu_smallm_4x512": build_mxfp8_gu_silu_smallm_fp32_src(4, 512, 2048, False)[1],
     "mxfp8_gusilu_smallm_8x512": build_mxfp8_gu_silu_smallm_fp32_src(8, 512, 2048, False)[1],
     "mxfp8_gusilu_smallm_12x512": build_mxfp8_gu_silu_smallm_fp32_src(12, 512, 2048, False)[1],
+    "mxfp8_gusilu_smallm_16x512": build_mxfp8_gu_silu_smallm_fp32_src(16, 512, 2048, False)[1],
     "mxfp8_bf16tc_smallm_n32_12x2048": build_mxfp8_dense_gemm_smallm_bf16tc_src(12, 2048, 2048, False, nt=1)[1],
     "moe_gsort_compact_256_8_4": build_moe_group_sort_compact_src(256, 8, 4)[1],
     "nvfp4_moe_cmp_gu_512x2048": build_nvfp4_moe_compact_gu_src(512, 2048, 8, True)[1],
@@ -27747,6 +27812,7 @@ def get_kernel_sources() -> dict[str, str]:
     "qsa_par_dec_1m_sc_t8_tr": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=8, B=1, batch_meta=True, is_tree=True)["score"][1],
     "qsa_par_dec_1m_ht_t8_tr": build_qsa_idx_par_decode_srcs(2048, 4, 262144, T_per_req=8, B=1, batch_meta=True, is_tree=True)["hist_thr"][1],
     "qsa_par_dec_1m_ex_t8_tr": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 262144, 1040, 1e-6, T_per_req=8, with_hist=True, nbins=1024, shift=21)[3],
+    "qsa_par_dec_1m_ex_t8_tr_dec": build_qsa_idx_score_tree_srcs(2048, 4, 4, 128, 64, 262144, 1040, 1e-6, T_per_req=8, with_hist=True, match_decode=True)[3],
     # Step 2: 1M filtered FP16-TC prefill QSA indexer + top-k
     "qsa_pf_flt_1m_conv": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["conv"][1],
     "qsa_pf_flt_1m_pilot_tc": build_qsa_idx_prefill_filtered_srcs(2048, 4, 262144, 1024, use_slot_id=True)["pilot_tc"][1],

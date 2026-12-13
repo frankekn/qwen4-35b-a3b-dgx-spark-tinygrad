@@ -1238,13 +1238,17 @@ class TestDFlash2Qwen4(unittest.TestCase):
     del w4b, s4b, s2b
 
     # 2. Shared-x FP32-exact MXFP8 small-M GEMM + Gate-Up-SiLU
-    for O, I in ((12352, 2048), (2048, 4096), (512, 2048), (2048, 512)):
+    for O, I in ((12352, 2048), (2048, 4096), (512, 2048), (2048, 512), (9856, 2048)):
       w8, s8 = quantize_mxfp8_np((rng.standard_normal((O, I)) * 0.03).astype(np.float32))
       w8_dq = dequant_mxfp8(w8, s8).astype(np.float64)
       w8_t, s8_t = Tensor(w8, device="CUDA").realize(), Tensor(s8, device="CUDA").realize()
-      for M in (1, 2, 4, 7, 8):
+      for M in (1, 2, 4, 7, 8, 16):
         x_np = (rng.standard_normal((M, I)) * 0.3).astype(np.float32)
         got = cuda_mxfp8_dense_gemm_smallm_fp32(w8_t, s8_t, Tensor(x_np, device="CUDA")).numpy()
+        if M == 16:
+          halves = [cuda_mxfp8_dense_gemm_smallm_fp32(w8_t, s8_t, Tensor(part, device="CUDA")).numpy()
+                    for part in np.split(x_np, 2)]
+          np.testing.assert_array_equal(got, np.concatenate(halves))
         ref = x_np.astype(np.float64) @ w8_dq.T
         self.assertLess(float(np.max(np.abs(got.astype(np.float64) - ref))), 1e-4, f"mxfp8 shx M={M} {O}x{I}")
       pb = Tensor(np.array([0, 5, 0, 0], dtype=np.int32), dtype=dtypes.int32, device="CUDA").realize()
@@ -1255,9 +1259,13 @@ class TestDFlash2Qwen4(unittest.TestCase):
     wgu8, sgu8 = quantize_mxfp8_np((rng.standard_normal((1024, 2048)) * 0.03).astype(np.float32))
     wgu_dq = dequant_mxfp8(wgu8, sgu8).astype(np.float64)
     wgu_t, sgu_t = Tensor(wgu8, device="CUDA").realize(), Tensor(sgu8, device="CUDA").realize()
-    for M in (1, 4, 8):
+    for M in (1, 4, 8, 16):
       x_np = (rng.standard_normal((M, 2048)) * 0.3).astype(np.float32)
       got = cuda_mxfp8_gate_up_silu_smallm_fp32(wgu_t, sgu_t, Tensor(x_np, device="CUDA")).numpy()
+      if M == 16:
+        halves = [cuda_mxfp8_gate_up_silu_smallm_fp32(wgu_t, sgu_t, Tensor(part, device="CUDA")).numpy()
+                  for part in np.split(x_np, 2)]
+        np.testing.assert_array_equal(got, np.concatenate(halves))
       g_r = x_np.astype(np.float64) @ wgu_dq[:512].T
       u_r = x_np.astype(np.float64) @ wgu_dq[512:].T
       ref = (g_r / (1.0 + np.exp(-g_r))) * u_r
@@ -3409,6 +3417,46 @@ class TestDFlash2Qwen4(unittest.TestCase):
       ao_ref_p, l_kk, l_kv, l_ir, l_ib = _qsa_step_ref(l_kk, l_kv, l_ir, l_ib, Tensor(qkvi_post4[r : r + 1], device="CUDA").realize(), SP_Q + len(win4[r]), 1, r)
       ao_got_p, t_kk, t_kv, t_ir, t_ib = _qsa_step_ref(t_kk, t_kv, t_ir, t_ib, Tensor(qkvi_post4[r : r + 1], device="CUDA").realize(), SP_Q + len(win4[r]), 1, r)
       np.testing.assert_allclose(ao_got_p, ao_ref_p, rtol=2e-4, atol=2e-4)
+
+  def test_16b_tree_sparse_cutoff_matches_decode(self):
+    # The last block scores 0 with decode's nested FMA, but 2**-24 before
+    # scaling with a per-element tree reduction. Block 511 sits in between.
+    q = np.zeros((1, 1, 4, 128), dtype=np.float32)
+    q[0, 0, 0, :4] = [1, 2**-25, -1, 2**-25]
+    keys = np.zeros((1, 1024, 128), dtype=np.float16)
+    keys[0, :511, 0] = 1
+    keys[0, 511, 1] = 1
+    ring = Tensor.ones((1, 1040, 128), dtype=dtypes.float16, device="CUDA").realize()
+    norm = Tensor.ones(128, device="CUDA").realize()
+    cos = Tensor.ones(4096, 64, device="CUDA").realize()
+    sin = Tensor.zeros(4096, 64, device="CUDA").realize()
+    pos = Tensor([2051, 1, 0, 0], device="CUDA").realize()
+    cache = cuda_qsa_update_idx_blocks(ring, Tensor(keys.copy(), device="CUDA").realize(), norm, cos, sin, pos, 1, 4, 128, 64)
+    blocks, meta = cuda_qsa_indexer_topk(Tensor(q, device="CUDA").realize(), cache, pos, 2048, 4, 4, 128)
+    Tensor.realize(blocks, meta)
+    np.testing.assert_array_equal(blocks.numpy()[0], np.arange(512))
+    for tv, start in ((4, 2048), (8, 2051)):
+      # Complete the block using four speculative keys or three ring keys and the root.
+      nodes = [[t - 1, t, 0, sum(i << (3 * i) for i in range(t + 1))] for t in range(tv)]
+      tree_blocks, tree_meta = cuda_qsa_indexer_topk_tree(
+        Tensor(q.repeat(tv, axis=1), device="CUDA").realize(), Tensor(keys, device="CUDA").realize(), ring,
+        Tensor.ones(1, tv, 128, dtype=dtypes.float16, device="CUDA").realize(), norm, cos, sin,
+        Tensor([start, tv, 0, 0], device="CUDA").realize(), Tensor(nodes, device="CUDA").realize(),
+        2048, 4, 4, 128, 64, match_decode=True,
+      )
+      Tensor.realize(tree_blocks, tree_meta)
+      row = 2051 - start
+      np.testing.assert_array_equal(tree_meta.numpy()[row], meta.numpy()[0])
+      np.testing.assert_array_equal(tree_blocks.numpy()[row], blocks.numpy()[0])
+
+    # Exercise the first partial warp and both ends of the scalar tail.
+    for count in (516, 639, 640):
+      keys[0, :count, 0] = np.arange(1, count + 1)
+      pos = Tensor([count * 4 - 1, 1, 0, 0], device="CUDA").realize()
+      blocks, meta = cuda_qsa_indexer_topk(Tensor(q, device="CUDA").realize(), Tensor(keys.copy(), device="CUDA").realize(),
+                                          pos, 2048, 4, 4, 128)
+      Tensor.realize(blocks, meta)
+      np.testing.assert_array_equal(blocks.numpy()[0], np.arange(count - 512, count))
 
   def test_17_qsa_tree_1m_parallel_hist_topk_parity(self):
     from tinygrad.renderer import Estimates

@@ -77,7 +77,9 @@ from cuda_kernels_qwen4 import (
   cuda_moe_weighted_sum_add,
   cuda_mtp_add_broadcast,
   cuda_mxfp8_dense_gemm,
+  cuda_mxfp8_dense_gemm_smallm_fp32,
   cuda_mxfp8_gate_up_silu,
+  cuda_mxfp8_gate_up_silu_smallm_fp32,
   cuda_mxfp8_moe_compact_down,
   cuda_mxfp8_moe_compact_gu_silu,
   cuda_mxfp8_moe_down_wsum_t1,
@@ -1370,10 +1372,13 @@ def _u8_tensor_from_bytes(raw: bytes, shape: tuple[int, ...], device: str = "CUD
 
 
 def _mxfp8_linear(x: Tensor, w_u8: Tensor, s_u8: Tensor, pos_buf: Tensor | None = None,
-                  prefer_bf16tc: bool = False) -> Tensor:
+                  prefer_bf16tc: bool = False, *, match_decode: bool = False) -> Tensor:
   orig = x.shape[:-1]
   x2 = x.reshape(-1, int(x.shape[-1]))
-  y = cuda_mxfp8_dense_gemm(w_u8, s_u8, x2, pos_buf=pos_buf, prefer_bf16tc=prefer_bf16tc)
+  if match_decode:
+    y = cuda_mxfp8_dense_gemm_smallm_fp32(w_u8, s_u8, x2, pos_buf=pos_buf)
+  else:
+    y = cuda_mxfp8_dense_gemm(w_u8, s_u8, x2, pos_buf=pos_buf, prefer_bf16tc=prefer_bf16tc)
   return y.reshape(*orig, int(w_u8.shape[0]))
 
 
@@ -1650,6 +1655,12 @@ class Qwen4TinygradModel:
     self.embed_tokens_u16 = embed_tokens_bf16
     self.embed_tokens_gpu = embed_tokens_gpu
     self.layers = layers
+    self._tree_match_decode = (
+      self.kv_format == "fp16" and len(layers) == 40 and cfg.num_experts_per_tok == 8 and cfg.num_experts == 256
+      and cfg.indexer_n_heads == 4 and cfg.indexer_head_dim == 128 and cfg.indexer_budget // cfg.indexer_compress_ratio <= 512
+      and all(isinstance(layer.moe.gate_exps, MXFP8ExpertStack if i < 14 else NVFP4ExpertStack)
+              for i, layer in enumerate(layers))
+    )
     self.final_hc = final_hc
     self.lm_head_bf16x = lm_head_bf16x
     self.lm_head_bf16_fallback = lm_head_bf16_fallback
@@ -2743,7 +2754,7 @@ class Qwen4TinygradModel:
                    is_prefill_graph: bool = False, per_slot_pos: bool = False,
                    use_slot_id: bool | None = None, batch_meta: bool = False,
                    tree_meta_buf: Tensor | None = None,
-                   prefer_bf16tc: bool = False) -> Tensor:
+                   prefer_bf16tc: bool = False, match_decode: bool = False) -> Tensor:
     assert w.qkvi_fused is not None and w.o_proj is not None
     assert w.q_norm is not None and w.k_norm is not None and w.idx_q_norm is not None and w.idx_k_norm is not None
     cfg = self.cfg
@@ -2755,7 +2766,7 @@ class Qwen4TinygradModel:
     )
 
     fused_qkvi = _mxfp8_linear(x, w.qkvi_fused.w, w.qkvi_fused.s, pos_buf=(pos_buf if is_prefill_graph else None),
-                               prefer_bf16tc=prefer_bf16tc)
+                               prefer_bf16tc=prefer_bf16tc, match_decode=match_decode)
     if tree_meta_buf is not None:
       assert batch_meta and not is_prefill_graph and not per_slot_pos and layer_idx in self._tree_ikv_bufs
       q, gate, iq, kv_k_after, kv_v_after, tikv_after, k_sc_after, v_sc_after = cuda_qsa_prep_and_cache_update_fused_tree(
@@ -2778,7 +2789,7 @@ class Qwen4TinygradModel:
         idx_n_heads=cfg.indexer_n_heads, idx_head_dim=cfg.indexer_head_dim,
         rope_dim=cfg.rope_dim, eps=cfg.rms_norm_eps,
         scratch=self._qsa_dec_scratch_bufs,
-        scratch_key=layer_idx,
+        scratch_key=layer_idx, match_decode=match_decode,
       )
       attn_out = cuda_qsa_flash_attn_tree(
         q, gate, kv_k_after, kv_v_after,
@@ -2786,9 +2797,9 @@ class Qwen4TinygradModel:
         h_q=cfg.num_attention_heads, h_kv=cfg.num_key_value_heads,
         head_dim=cfg.head_dim, compress_ratio=cfg.indexer_compress_ratio,
         block_topk=cfg.indexer_budget // cfg.indexer_compress_ratio,
-        kv_k_scales=k_sc_after, kv_v_scales=v_sc_after,
+        kv_k_scales=k_sc_after, kv_v_scales=v_sc_after, match_decode=match_decode,
       )
-      return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
+      return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, prefer_bf16tc=prefer_bf16tc, match_decode=match_decode)
     if self.kv_format == "nvfp4":
       q, gate, iq, kv_k_after, kv_v_after, idx_k_ring_after, k_sc_after, v_sc_after = cuda_qsa_prep_and_cache_update_fused_nvfp4(
         fused_qkvi, w.q_norm, w.k_norm, w.idx_q_norm,
@@ -2841,7 +2852,7 @@ class Qwen4TinygradModel:
       kv_k_scales=k_sc_after, kv_v_scales=v_sc_after,
     )
     return _mxfp8_linear(attn_out, w.o_proj.w, w.o_proj.s, pos_buf=(pos_buf if is_prefill_graph else None),
-                         prefer_bf16tc=prefer_bf16tc)
+                         prefer_bf16tc=prefer_bf16tc, match_decode=match_decode)
 
   def _moe_forward(self, layer_idx: int, x: Tensor, w: MoEWeights, pos_buf: Tensor,
                    is_prefill_graph: bool = False) -> Tensor:
@@ -3352,7 +3363,7 @@ class Qwen4TinygradModel:
       self._sync_cuda_safe()
 
   def _moe_forward_verify(self, layer_idx: int, x: Tensor, w: MoEWeights, pos_buf: Tensor,
-                          batch_meta: bool = False, prefer_bf16tc: bool = False) -> Tensor:
+                          batch_meta: bool = False, prefer_bf16tc: bool = False, match_decode: bool = False) -> Tensor:
     assert w.sh_gu_fused is not None and w.sh_down is not None and w.router_sh_w is not None
     assert w.gate_exps is not None and w.up_exps is not None and w.down_exps is not None
     cfg = self.cfg
@@ -3363,11 +3374,15 @@ class Qwen4TinygradModel:
     x2 = x.reshape(M, D)
 
     m_tc_min = 9 if prefer_bf16tc else 13
-    sh_mid = cuda_mxfp8_gate_up_silu(w.sh_gu_fused.w, w.sh_gu_fused.s, x2, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
-    sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
-    if max(m_tc_min, 12) <= M <= 32 and D % 256 == 0:
+    if match_decode:
+      sh_mid = cuda_mxfp8_gate_up_silu_smallm_fp32(w.sh_gu_fused.w, w.sh_gu_fused.s, x2)
+      sh_out = cuda_mxfp8_dense_gemm_smallm_fp32(w.sh_down.w, w.sh_down.s, sh_mid)
+    else:
+      sh_mid = cuda_mxfp8_gate_up_silu(w.sh_gu_fused.w, w.sh_gu_fused.s, x2, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
+      sh_out = cuda_mxfp8_dense_gemm(w.sh_down.w, w.sh_down.s, sh_mid, pos_buf=None, prefer_bf16tc=prefer_bf16tc)
+    if not match_decode and max(m_tc_min, 12) <= M <= 32 and D % 256 == 0:
       router_sh_logits = cuda_bf16_router_tc(w.router_sh_w, x2)
-    elif m_tc_min <= M <= 11 and D % 256 == 0:
+    elif not match_decode and m_tc_min <= M <= 11 and D % 256 == 0:
       router_sh_logits = cuda_bf16_router_bm4(w.router_sh_w, x2)
     else:
       router_sh_logits = cuda_bf16_linear(w.router_sh_w, x2, pos_buf=None)
@@ -3378,7 +3393,7 @@ class Qwen4TinygradModel:
         x, w, sh_out, router_sh_logits, pos_buf,
         batch_meta=batch_meta, prefer_bf16tc=prefer_bf16tc,
       )
-    if M >= m_tc_min and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
+    if not match_decode and M >= m_tc_min and _supports_hw_fp4(self.device) and D % 64 == 0 and cfg.moe_intermediate_size % 64 == 0:
       tile_m = 16 if M <= 16 else (32 if M <= 32 else 64)
       if pb_sort is None and tile_m in (16, 32) and E == 256 and K == 8 and D % 256 == 0 and cfg.moe_intermediate_size % 256 == 0:
         weights_t, sp_t, tm_t, tc_t, x_bf16 = cuda_router_topk_group_sort_tiles_xbf16(
@@ -3591,6 +3606,7 @@ class Qwen4TinygradModel:
     use_ro_gdn: bool = False,
     gdn_prev_meta_buf: Tensor | None = None,
     tree_meta_buf: Tensor | None = None,
+    match_decode: bool = False,
   ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
     assert w.in_proj_fused is not None and w.out_proj is not None
     assert w.conv1d is not None and w.neg_exp_a is not None and w.dt_bias is not None and w.norm_w is not None
@@ -3600,7 +3616,7 @@ class Qwen4TinygradModel:
     h_v = cfg.linear_num_value_heads
     total_dim = conv_dim + v_dim + 2 * h_v
 
-    fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, pos_buf=None, prefer_bf16tc=use_ro_gdn)
+    fused = _mxfp8_linear(x, w.in_proj_fused.w, w.in_proj_fused.s, prefer_bf16tc=use_ro_gdn, match_decode=match_decode)
     rec_base_after: Tensor | None = None
     if tree_meta_buf is not None:
       assert use_ro_gdn and gdn_prev_meta_buf is not None
@@ -3642,7 +3658,8 @@ class Qwen4TinygradModel:
     gated = cuda_rmsnorm_gated_sigmoid(
       core, fused, w.norm_w, eps=cfg.rms_norm_eps, z_stride=total_dim, z_offset=conv_dim, pos_buf=None,
     )
-    return _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, pos_buf=None, prefer_bf16tc=use_ro_gdn), conv_st_after, rec_st_after, rec_base_after
+    out = _mxfp8_linear(gated, w.out_proj.w, w.out_proj.s, prefer_bf16tc=use_ro_gdn, match_decode=match_decode)
+    return out, conv_st_after, rec_st_after, rec_base_after
 
   def _run_layers_verify_batch(
     self,
@@ -3673,6 +3690,12 @@ class Qwen4TinygradModel:
       )
       hyper_x = cuda_expand_hyper_x(emb, hc_count=cfg.hc_count, pos_buf=None)
     M_vb = int(hyper_x.shape[0]) * int(hyper_x.shape[1])
+    # Tree verification packs up to eight candidates per slot. The extra rows
+    # must not change the target precision or QSA reduction order for B=1/2.
+    match_decode = (
+      tree_meta_buf is not None and self._tree_match_decode and int(hyper_x.shape[0]) <= 2
+      and int(hyper_x.shape[1]) in (4, 8) and M_vb <= 16
+    )
     I_hc = cfg.hc_count * cfg.hidden_size
     use_bf16_xn = bool(17 <= M_vb <= 32 and I_hc % 64 == 0 and cfg.hc_lowrank % 64 == 0)
     cur_xn: Tensor | None = None
@@ -3698,7 +3721,7 @@ class Qwen4TinygradModel:
         assert layer.gdn is not None
         sub, conv_a, rec_a, rec_b = self._gdn_forward_verify_batch(
           i, mixed, layer.gdn, meta_buf, use_ro_gdn=use_ro_gdn,
-          gdn_prev_meta_buf=gdn_prev_meta_buf, tree_meta_buf=tree_meta_buf,
+          gdn_prev_meta_buf=gdn_prev_meta_buf, tree_meta_buf=tree_meta_buf, match_decode=match_decode,
         )
         extra_realize.extend((conv_a, rec_a))
         if rec_b is not None:
@@ -3707,7 +3730,7 @@ class Qwen4TinygradModel:
         assert layer.qsa is not None
         sub = self._qsa_forward(
           i, mixed, layer.qsa, meta_buf, is_prefill_graph=False, batch_meta=True, tree_meta_buf=tree_meta_buf,
-          prefer_bf16tc=use_ro_gdn,
+          prefer_bf16tc=use_ro_gdn, match_decode=match_decode,
         )
       hyper_x, mlp_xn = self._gated_residual_inject_and_norm(hyper_x, sub, inj_w, layer.mlp_hc.hc_norm_w, out_bf16=use_bf16_xn)
 
@@ -3716,7 +3739,8 @@ class Qwen4TinygradModel:
         pre_normed_is_bf16=(mlp_xn is not None and mlp_xn.dtype == dtypes.uint16),
       )
       assert inj_m is not None
-      moe_out = self._moe_forward_verify(i, mixed_m, layer.moe, meta_buf, batch_meta=True, prefer_bf16tc=use_ro_gdn)
+      moe_out = self._moe_forward_verify(i, mixed_m, layer.moe, meta_buf, batch_meta=True,
+                                         prefer_bf16tc=use_ro_gdn, match_decode=match_decode)
       if i + 1 < end_layer:
         next_norm_w = None if (self.layers[i + 1].ple is not None) else self.layers[i + 1].attn_hc.hc_norm_w
       else:

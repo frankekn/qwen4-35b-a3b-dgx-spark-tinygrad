@@ -18,6 +18,8 @@ from tinygrad import Context, Device, Tensor, dtypes
 from tinygrad.dtype import DType
 from tinygrad.helpers import prod
 from tinygrad.renderer.cstyle import CUDARenderer
+from tinygrad.runtime.autogen import nvrtc
+from tinygrad.runtime.support.compiler_cuda import NVRTCCompiler, nvrtc_check
 from tinygrad.uop.ops import Ops
 
 
@@ -80,6 +82,11 @@ def _cuda_arch_a_compiler_cached(device: str, arch_override: str):
         kwargs["cache_key"] = str(dev.renderer.target.device).lower()
       else:
         kwargs["cache_key"] = device.split(":")[0].lower()
+      # The same source can select different pragmas under different NVRTC versions.
+      if isinstance(c, NVRTCCompiler):
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        nvrtc_check(nvrtc.nvrtcVersion(major, minor))
+        kwargs["cache_key"] = f"{kwargs['cache_key']}_nvrtc_{major.value}_{minor.value}"
     if "extra_options" in params and hasattr(c, "extra_options"):
       kwargs["extra_options"] = list(c.extra_options)
     return c_cls(arch_a, **kwargs)

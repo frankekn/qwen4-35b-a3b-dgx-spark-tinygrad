@@ -2048,6 +2048,7 @@ extern "C" __global__ void __launch_bounds__(256) {name}(
   stage_x(0, 0);
   __syncthreads();
 
+  #pragma unroll
   for (int c = 0; c < CHUNKS; ++c) {{
     int cur_buf = c & 1;
     if (c + 1 < CHUNKS) stage_x(cur_buf ^ 1, c + 1);

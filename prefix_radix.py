@@ -962,7 +962,10 @@ class RadixPrefixCache:
         blk_hash = _chunk_hash(parent_k, kv_fmt, has_mtp and (s1 <= mtp_pos), tokens[s0:s1])
         block_keys.append(blk_hash)
         existing = self._chunks.get(blk_hash)
-        if existing is not None:
+        # SSD eviction can leave a referenced chunk in the index without a payload.
+        if existing is not None and (
+          existing.in_ram or (existing.on_ssd and self._ssd is not None and self._ssd.contains("blk", blk_hash))
+        ):
           self._chunks.move_to_end(blk_hash)
           reused_keys.append(blk_hash)
           dedup_bytes += existing.payload_nbytes
@@ -1048,7 +1051,9 @@ class RadixPrefixCache:
 
       self._evict_ram_budget(reserve_bytes=need_ram, reserve_snaps=1)
       for ch in new_chunks:
-        ch.ref_count = 1
+        # Count references after replacing the old snapshot and evicting any others.
+        previous = self._chunks.get(ch.key)
+        ch.ref_count = 1 + (previous.ref_count if previous is not None else 0)
         self._chunks[ch.key] = ch
         self.chunks_ram_bytes += ch.ram_nbytes
       for bk in block_keys:

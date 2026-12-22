@@ -24,7 +24,6 @@ import math
 import os
 from pathlib import Path
 import queue
-import re
 import select
 import signal
 import socket
@@ -185,10 +184,72 @@ def normalize_reasoning_effort(
 # `--strip-pi-model-section` (`STRIP_PI_MODEL_SECTION=1`), only inspects
 # `system` and `developer` messages, never mutates caller objects, and records
 # every stripped request in `/health`, `[req]` logs, and response `timings`.
-_PI_MODEL_LINE_PAT = r"You are powered by the model [^\n]+ \((?:id: [^\n]+, )?provider: [^\n]+\)\."
-_PI_MODEL_SECTION_RE = re.compile(
-  rf"(?:\n\n<model>\n{_PI_MODEL_LINE_PAT}\n</model>|<model>\n{_PI_MODEL_LINE_PAT}\n</model>(?:\n\n)?)"
-)
+_PI_MODEL_OPEN = "<model>\n"
+_PI_MODEL_CLOSE = "\n</model>"
+_PI_MODEL_PREFIX = "You are powered by the model "
+
+
+def _is_pi_model_line(line: str) -> bool:
+  """Validate pi >= 1.9.1's single `<model>` line in linear time without regex backtracking."""
+  if not (line.startswith(_PI_MODEL_PREFIX) and line.endswith(").")):
+    return False
+  inner = line[len(_PI_MODEL_PREFIX):-2]
+  p_sep = inner.rfind(", provider: ")
+  if p_sep != -1:
+    id_sep = inner.rfind(" (id: ", 0, p_sep)
+    if id_sep > 0:
+      name_s = inner[:id_sep]
+      id_s = inner[id_sep + 6:p_sep]
+      prov_s = inner[p_sep + 12:]
+      return bool(name_s and id_s and prov_s)
+  p_only = inner.rfind(" (provider: ")
+  if p_only > 0:
+    name_s = inner[:p_only]
+    prov_s = inner[p_only + 12:]
+    return bool(name_s and prov_s)
+  return False
+
+
+def _strip_pi_model_section_text(text: str) -> tuple[str, int]:
+  """Strip pi >= 1.9.1 `<model>...</model>` blocks in strict O(N) time."""
+  if _PI_MODEL_OPEN not in text:
+    return text, 0
+  parts: list[str] = []
+  cursor = 0
+  scan = 0
+  stripped = 0
+  n_text = len(text)
+  open_len = len(_PI_MODEL_OPEN)
+  close_len = len(_PI_MODEL_CLOSE)
+  while scan < n_text:
+    idx = text.find(_PI_MODEL_OPEN, scan)
+    if idx == -1:
+      break
+    body_start = idx + open_len
+    body_end = text.find("\n", body_start)
+    if body_end == -1:
+      break
+    if text.startswith(_PI_MODEL_CLOSE, body_end) and _is_pi_model_line(text[body_start:body_end]):
+      rm_start = idx
+      rm_end = body_end + close_len
+      if rm_start >= 2 and text[rm_start - 2:rm_start] == "\n\n":
+        rm_start -= 2
+      elif rm_end + 2 <= n_text and text[rm_end:rm_end + 2] == "\n\n":
+        rm_end += 2
+      parts.append(text[cursor:rm_start])
+      cursor = rm_end
+      scan = rm_end
+      stripped += 1
+      continue
+    # Handle nested `<model>\n<model>\n...` without rescanning past `body_end`.
+    if text.startswith(_PI_MODEL_OPEN, body_start):
+      scan = body_start
+    else:
+      scan = body_end + 1
+  if stripped == 0:
+    return text, 0
+  parts.append(text[cursor:])
+  return "".join(parts), stripped
 
 
 def strip_pi_model_section_from_messages(
@@ -208,7 +269,7 @@ def strip_pi_model_section_from_messages(
       continue
     content = m.get("content")
     if isinstance(content, str):
-      new_content, n = _PI_MODEL_SECTION_RE.subn("", content)
+      new_content, n = _strip_pi_model_section_text(content)
       if n > 0:
         out_messages.append({**m, "content": new_content})
         stripped_count += n
@@ -219,7 +280,7 @@ def strip_pi_model_section_from_messages(
       new_parts: list[typing.Any] = []
       for part in content:
         if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-          new_text, n = _PI_MODEL_SECTION_RE.subn("", part["text"])
+          new_text, n = _strip_pi_model_section_text(part["text"])
           if n > 0:
             new_parts.append({**part, "text": new_text})
             stripped_count += n

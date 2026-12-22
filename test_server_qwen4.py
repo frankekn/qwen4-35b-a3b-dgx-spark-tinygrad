@@ -3205,6 +3205,43 @@ class TestQwen4ServerHTTP(unittest.TestCase):
     self.assertEqual(n_custom, 0)
     self.assertIs(res_custom, custom_sys)
 
+    # Empty fields rejected; nested valid block stripped cleanly; repeated delimiters stay O(N)
+    for bad_line in (
+      "You are powered by the model  (id: a, provider: b).",
+      "You are powered by the model a (id: , provider: b).",
+      "You are powered by the model a (id: a, provider: ).",
+      "You are powered by the model a (provider: ).",
+    ):
+      bad_msgs = [{"role": "system", "content": f"<model>\n{bad_line}\n</model>"}]
+      res_bad, n_bad = strip_pi_model_section_from_messages(bad_msgs)
+      self.assertEqual(n_bad, 0, bad_line)
+      self.assertIs(res_bad, bad_msgs)
+
+    nested_msgs = [{"role": "system", "content": f"<model>\n{model_sec_same}\n\n<cwd>\n/\n</cwd>"}]
+    res_nest, n_nest = strip_pi_model_section_from_messages(nested_msgs)
+    self.assertEqual(n_nest, 1)
+    self.assertEqual(res_nest[0]["content"], "<model>\n<cwd>\n/\n</cwd>")
+
+    # Embedded delimiter tokens inside model name still match deterministically
+    delim_name = (
+      "<model>\n"
+      "You are powered by the model foo (provider: inner) (id: foo, provider: bar).\n"
+      "</model>"
+    )
+    res_delim, n_delim = strip_pi_model_section_from_messages(
+      [{"role": "system", "content": f"<docs>\nx\n</docs>\n\n{delim_name}"}]
+    )
+    self.assertEqual((n_delim, res_delim[0]["content"]), (1, "<docs>\nx\n</docs>"))
+
+    # Long malformed delimiter-heavy input (previously cubic regex backtracking) completes fast
+    malformed = "<model>\nYou are powered by the model " + ("a (id: a, provider: " * 5000) + "tail\n</model>"
+    t_dos = time.perf_counter()
+    res_dos, n_dos = strip_pi_model_section_from_messages([{"role": "system", "content": malformed}])
+    elapsed_dos = time.perf_counter() - t_dos
+    self.assertEqual(n_dos, 0)
+    self.assertLess(elapsed_dos, 0.5, f"pi model filter too slow on malformed input: {elapsed_dos:.3f}s")
+    self.assertEqual(res_dos[0]["content"], malformed)
+
     # 3. Live synthetic HTTP parity & telemetry (default OFF vs opt-in ON)
     tok = _build_synthetic_tokenizer(1024)
     eot_id = tok.eot_id

@@ -10990,7 +10990,7 @@ def cuda_mxfp8_dense_gemm_tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_bu
 
 
 def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: Tensor | None = None,
-                           prefer_bf16tc: bool = False) -> Tensor:
+                           prefer_bf16tc: bool = False, out_buf: Tensor | None = None) -> Tensor:
   """MXFP8 projection: 1<=M<=12 (or <=8 if prefer_bf16tc) uses exact FP32 Small-M, up to M<=32 uses zero-smem W8A16 BF16 TC, M>=128 uses 128x128 HW MXFP8 TC."""
   M = int(x.shape[0])
   dev = w_u8.device
@@ -10998,17 +10998,21 @@ def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: 
   O, I = (int(d) for d in w_u8.shape)
   m_fp32_max = 8 if prefer_bf16tc else 12
   if 1 <= M <= m_fp32_max and I % 32 == 0:
-    return cuda_mxfp8_dense_gemm_smallm_fp32(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    return cuda_mxfp8_dense_gemm_smallm_fp32(w_u8, w_scale_u8, x, pos_buf=pos_buf, out_buf=out_buf)
   if M == 1:
-    return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
+    res = cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
+    return out_buf.assign(res) if out_buf is not None else res
   if (m_fp32_max + 1) <= M <= 32 and I % 32 == 0:
-    return cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    return cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8, w_scale_u8, x, pos_buf=pos_buf, out_buf=out_buf)
   if M < 4:
-    return cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
+    res = cuda_mxfp8_dense_gemv(w_u8, w_scale_u8, x)
+    return out_buf.assign(res) if out_buf is not None else res
   if M >= 128 and I % 64 == 0 and O % 2 == 0 and _supports_sm12x_block_scaled_mma(dev):
-    return cuda_mxfp8_dense_gemm_128x128_hw(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    res = cuda_mxfp8_dense_gemm_128x128_hw(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    return out_buf.assign(res) if out_buf is not None else res
   if M >= 16:
-    return cuda_mxfp8_dense_gemm_tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    res = cuda_mxfp8_dense_gemm_tc(w_u8, w_scale_u8, x, pos_buf=pos_buf)
+    return out_buf.assign(res) if out_buf is not None else res
   assert I % 32 == 0 and int(w_scale_u8.shape[0]) == O and int(w_scale_u8.shape[1]) == I // 32
   assert int(x.shape[-1]) == I
 
@@ -11031,7 +11035,8 @@ def cuda_mxfp8_dense_gemm(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor, pos_buf: 
     sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, gidx1, arg=KernelInfo(name=name, estimates=est))
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=src), UOp(Ops.BINARY, arg=lib)))
 
-  return out.custom_kernel(w_c, s_c, x_c, fxn=fxn)[0]
+  res = out.custom_kernel(w_c, s_c, x_c, fxn=fxn)[0]
+  return out_buf.assign(res) if out_buf is not None else res
 
 
 def cuda_bf16_gemv(w_bf16: Tensor, x: Tensor, scale: float = 1.0, act: str = "none") -> Tensor:
@@ -13980,7 +13985,7 @@ def cuda_mxfp8_gate_up_silu_smallm_fp32(w_gu_u8: Tensor, s_gu_u8: Tensor, x: Ten
 
 
 def cuda_mxfp8_dense_gemm_smallm_fp32(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor,
-                                      pos_buf: Tensor | None = None) -> Tensor:
+                                      pos_buf: Tensor | None = None, out_buf: Tensor | None = None) -> Tensor:
   """Zero-smem exact-FP32 MXFP8 GEMM for 1 <= M <= 12 (2 rows/warp for 1 <= M <= 8, O >= 512)."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
@@ -13996,7 +14001,11 @@ def cuda_mxfp8_dense_gemm_smallm_fp32(w_u8: Tensor, w_scale_u8: Tensor, x: Tenso
   w_c = _as_contig(w_u8, dtypes.uint8)
   ws_c = _as_contig(w_scale_u8, dtypes.uint8)
   x_c = _as_contig(x, dtypes.float32)
-  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+  if out_buf is not None:
+    assert tuple(int(d) for d in out_buf.shape) == (M, O) and out_buf.dtype == dtypes.float32 and out_buf.device == dev
+    out = out_buf
+  else:
+    out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
   extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
   g0 = ceildiv(O, 8 if use_2r else 4)
   est = Estimates(ops=M * O * I * 2, mem=O * (I + I // 32) + M * (I + O) * 4)
@@ -14676,7 +14685,8 @@ def build_mxfp8_dense_gemm_smallm_bf16tc_src(M: int, O: int, I: int, has_pb: boo
 
 
 def cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8: Tensor, w_scale_u8: Tensor, x: Tensor,
-                                        pos_buf: Tensor | None = None, nt: int | None = None) -> Tensor:
+                                        pos_buf: Tensor | None = None, nt: int | None = None,
+                                        out_buf: Tensor | None = None) -> Tensor:
   """Zero-smem / in-CTA K-split 1-launch W8A16 MXFP8 BF16 Tensor Core GEMM for 1 <= M <= 32."""
   dev = w_u8.device
   assert isinstance(dev, str) and dev.startswith("CUDA")
@@ -14685,6 +14695,12 @@ def cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8: Tensor, w_scale_u8: Tensor, x: Ten
   assert 1 <= M <= 32 and I % 32 == 0 and int(x.shape[-1]) == I
   has_pb = pos_buf is not None
 
+  if out_buf is not None:
+    assert tuple(int(d) for d in out_buf.shape) == (M, O) and out_buf.dtype == dtypes.float32 and out_buf.device == dev
+    out = out_buf
+  else:
+    out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
+
   if nt is None and O <= 4096 and I >= 512 and (I % 64 == 0):
     kw = 4
     name, src = build_mxfp8_dense_gemm_smallm_bf16tc_ksplit_src(M, O, I, has_pb, kw=kw)
@@ -14692,7 +14708,6 @@ def cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8: Tensor, w_scale_u8: Tensor, x: Ten
     w_c = _as_contig(w_u8, dtypes.uint8)
     ws_c = _as_contig(w_scale_u8, dtypes.uint8)
     x_c = _as_contig(x, dtypes.float32)
-    out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
     extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
     g0 = ceildiv(O, 8)
     est = Estimates(ops=M * O * I * 2, mem=O * (I + I // 32) + M * (I + O) * 4)
@@ -14713,7 +14728,6 @@ def cuda_mxfp8_dense_gemm_smallm_bf16tc(w_u8: Tensor, w_scale_u8: Tensor, x: Ten
   w_c = _as_contig(w_u8, dtypes.uint8)
   ws_c = _as_contig(w_scale_u8, dtypes.uint8)
   x_c = _as_contig(x, dtypes.float32)
-  out = Tensor.empty((M, O), dtype=dtypes.float32, device=dev)
   extra: list[Tensor] = [pos_buf] if has_pb and pos_buf is not None else []
   n_tile = 32 * nt_use
   g0 = ceildiv(O, n_tile)
@@ -27784,6 +27798,15 @@ def get_kernel_sources() -> dict[str, str]:
     "ple_res_gather_4x8": build_ple_resident_gather_src(4, 8, 16, 2, 132, 160003584, tree_mode=False, has_pb=False)[1],
     "ple_res_gather_1x8_tree": build_ple_resident_gather_src(1, 8, 16, 2, 132, 160003584, tree_mode=True, has_pb=False)[1],
     "ple_res_gather_4x8_tree": build_ple_resident_gather_src(4, 8, 16, 2, 132, 160003584, tree_mode=True, has_pb=False)[1],
+    # FP4-Local: NVFP4 PLE (row_bytes=72) & native MXFP8 lm_head shapes
+    "ple_nvfp4_dec_16": build_ple_nvfp4_decode_src(16, rows_per_tok=16, has_pb=False, row_dim=128, use_hw=True)[1],
+    "ple_res_gather_1x1_nvfp4": build_ple_resident_gather_src(1, 1, 16, 2, 72, 160003584, tree_mode=False, has_pb=False)[1],
+    "ple_res_gather_1x1024_pb_nvfp4": build_ple_resident_gather_src(1, 1024, 16, 2, 72, 160003584, tree_mode=False, has_pb=True)[1],
+    "ple_res_gather_4x8_tree_nvfp4": build_ple_resident_gather_src(4, 8, 16, 2, 72, 160003584, tree_mode=True, has_pb=False)[1],
+    "mxfp8_smfp32_2r_lm_1": build_mxfp8_dense_gemm_smallm_fp32_src(1, 248320, 2048, False)[1],
+    "mxfp8_smfp32_2r_lm_8": build_mxfp8_dense_gemm_smallm_fp32_src(8, 248320, 2048, False)[1],
+    "mxfp8_smbf16_shx_lm_16": build_mxfp8_dense_gemm_smallm_bf16tc_src(16, 248320, 2048, False, nt=2)[1],
+    "mxfp8_smbf16_shx_lm_32": build_mxfp8_dense_gemm_smallm_bf16tc_src(32, 248320, 2048, False, nt=1)[1],
     # Ring-buffer conv1d kernels (GDN D=1 R=16 & PLE D=3 R=32)
     "conv1d_ring_ip_d1_r16": build_causal_conv1d_silu_ring_inplace_src(1, 1, 8192, 4, 1, 16, 12352, use_slot_id=True)[1],
     "conv1d_ring_ip_d3_r32": build_causal_conv1d_silu_ring_inplace_src(1, 1, 8192, 4, 3, 32, 8192, use_slot_id=True)[1],

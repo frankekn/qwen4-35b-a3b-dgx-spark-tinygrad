@@ -172,6 +172,129 @@ def normalize_reasoning_effort(
   return mapped
 
 
+# Opt-in client compatibility filter (default OFF) for `pi >= 1.9.1`
+# (`dist/core/system-prompt.js`), which appends a `<model>` section specifically
+# so Qwen4 reasons more on agent turns:
+#   <model>
+#   You are powered by the model <name> (id: <id>, provider: <provider>).
+#   </model>
+# In strict review / low-effort workloads (e.g. Needlefish `effort=low`), that
+# single section inflates Qwen4 reasoning tokens ~2.5x (~166 -> ~423 tok/req)
+# and causes overthinking/timeouts. This filter is strictly opt-in via
+# `--strip-pi-model-section` (`STRIP_PI_MODEL_SECTION=1`), only inspects
+# `system` and `developer` messages, never mutates caller objects, and records
+# every stripped request in `/health`, `[req]` logs, and response `timings`.
+_PI_MODEL_OPEN = "<model>\n"
+_PI_MODEL_CLOSE = "\n</model>"
+_PI_MODEL_PREFIX = "You are powered by the model "
+
+
+def _is_pi_model_line(line: str) -> bool:
+  """Validate pi >= 1.9.1's single `<model>` line in linear time without regex backtracking."""
+  if not (line.startswith(_PI_MODEL_PREFIX) and line.endswith(").")):
+    return False
+  inner = line[len(_PI_MODEL_PREFIX):-2]
+  p_sep = inner.rfind(", provider: ")
+  if p_sep != -1:
+    id_sep = inner.rfind(" (id: ", 0, p_sep)
+    if id_sep > 0:
+      name_s = inner[:id_sep]
+      id_s = inner[id_sep + 6:p_sep]
+      prov_s = inner[p_sep + 12:]
+      return bool(name_s and id_s and prov_s)
+  p_only = inner.rfind(" (provider: ")
+  if p_only > 0:
+    name_s = inner[:p_only]
+    prov_s = inner[p_only + 12:]
+    return bool(name_s and prov_s)
+  return False
+
+
+def _strip_pi_model_section_text(text: str) -> tuple[str, int]:
+  """Strip pi >= 1.9.1 `<model>...</model>` blocks in strict O(N) time."""
+  if _PI_MODEL_OPEN not in text:
+    return text, 0
+  parts: list[str] = []
+  cursor = 0
+  scan = 0
+  stripped = 0
+  n_text = len(text)
+  open_len = len(_PI_MODEL_OPEN)
+  close_len = len(_PI_MODEL_CLOSE)
+  while scan < n_text:
+    idx = text.find(_PI_MODEL_OPEN, scan)
+    if idx == -1:
+      break
+    body_start = idx + open_len
+    body_end = text.find("\n", body_start)
+    if body_end == -1:
+      break
+    if text.startswith(_PI_MODEL_CLOSE, body_end) and _is_pi_model_line(text[body_start:body_end]):
+      rm_start = idx
+      rm_end = body_end + close_len
+      if rm_start >= 2 and text[rm_start - 2:rm_start] == "\n\n":
+        rm_start -= 2
+      elif rm_end + 2 <= n_text and text[rm_end:rm_end + 2] == "\n\n":
+        rm_end += 2
+      parts.append(text[cursor:rm_start])
+      cursor = rm_end
+      scan = rm_end
+      stripped += 1
+      continue
+    # Handle nested `<model>\n<model>\n...` without rescanning past `body_end`.
+    if text.startswith(_PI_MODEL_OPEN, body_start):
+      scan = body_start
+    else:
+      scan = body_end + 1
+  if stripped == 0:
+    return text, 0
+  parts.append(text[cursor:])
+  return "".join(parts), stripped
+
+
+def strip_pi_model_section_from_messages(
+  messages: list[typing.Any],
+) -> tuple[list[typing.Any], int]:
+  """Return `(new_messages, stripped_count)` with pi >= 1.9.1's `<model>` section removed.
+
+  Only inspects `system` and `developer` messages (string content or OpenAI
+  text-part lists). Never mutates `messages` or its element dicts in place, and
+  never touches `user`, `assistant`, or `tool` messages.
+  """
+  stripped_count = 0
+  out_messages: list[typing.Any] = []
+  for m in messages:
+    if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+      out_messages.append(m)
+      continue
+    content = m.get("content")
+    if isinstance(content, str):
+      new_content, n = _strip_pi_model_section_text(content)
+      if n > 0:
+        out_messages.append({**m, "content": new_content})
+        stripped_count += n
+      else:
+        out_messages.append(m)
+    elif isinstance(content, list):
+      msg_changed = False
+      new_parts: list[typing.Any] = []
+      for part in content:
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+          new_text, n = _strip_pi_model_section_text(part["text"])
+          if n > 0:
+            new_parts.append({**part, "text": new_text})
+            stripped_count += n
+            msg_changed = True
+            continue
+        new_parts.append(part)
+      out_messages.append({**m, "content": new_parts} if msg_changed else m)
+    else:
+      out_messages.append(m)
+  if stripped_count == 0:
+    return messages, 0
+  return out_messages, stripped_count
+
+
 def _mem_avail_gib() -> float | None:
   try:
     for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -370,6 +493,7 @@ class _GenRequest:
   max_thinking_tokens: int | None = None
   reasoning_effort: str | None = None
   reasoning_effort_capped_from: str | None = None
+  pi_model_section_stripped: bool = False
   out_q: queue.Queue[tuple[str, typing.Any]] = field(default_factory=queue.Queue)
 
   # Worker-owned state
@@ -446,6 +570,7 @@ class Qwen4ServerEngine:
     prefix_ssd_dir: Path | None = None,
     prefix_ssd_gb: float = 0.0,
     allow_local_images: bool = True,
+    strip_pi_model_section: bool = False,
     on_worker_fatal: typing.Callable[[str], None] | None = None,
   ):
     self.model = model
@@ -453,6 +578,7 @@ class Qwen4ServerEngine:
     self.model_alias = model_alias
     self.max_batch = max(1, int(max_batch))
     self.allow_local_images = bool(allow_local_images)
+    self.strip_pi_model_section = bool(strip_pi_model_section)
     self.use_dflash2 = bool(use_dflash2 and model.dflash2 is not None)
     self.dflash2_tree = bool(dflash2_tree and self.use_dflash2 and model.dflash2 is not None and model.dflash2.block_size == 8)
     self.dflash2_adaptive_tv = bool(dflash2_adaptive_tv and self.use_dflash2)
@@ -527,6 +653,7 @@ class Qwen4ServerEngine:
     self._length_truncations = 0
     self._thinking_budget_forced_count = 0
     self._reasoning_effort_capped_count = 0
+    self._pi_model_section_stripped_count = 0
     self._active_count_view = 0
     self._worker = threading.Thread(target=self._worker_loop, name="qwen4-gpu-worker", daemon=True)
     self._worker_started = False
@@ -781,6 +908,7 @@ class Qwen4ServerEngine:
       length_truncs = self._length_truncations
       thinking_budget_forced = self._thinking_budget_forced_count
       reasoning_effort_capped = self._reasoning_effort_capped_count
+      pi_model_section_stripped = self._pi_model_section_stripped_count
       worker_err = self._worker_error
     ple_pages: int | None = None
     if self.ple_bin_path is not None and self.ple_bin_path.is_file():
@@ -812,6 +940,7 @@ class Qwen4ServerEngine:
       "vision": bool(self.model.vision is not None),
       "default_reasoning_effort": self.default_reasoning_effort,
       "max_reasoning_effort": self.max_reasoning_effort,
+      "strip_pi_model_section": self.strip_pi_model_section,
       "default_thinking_temperature": self.default_thinking_temperature,
       "default_max_thinking_tokens": self.default_max_thinking_tokens,
       "mtp": self.use_mtp,
@@ -851,6 +980,7 @@ class Qwen4ServerEngine:
         "length_truncations": length_truncs,
         "thinking_budget_forced": thinking_budget_forced,
         "reasoning_effort_capped": reasoning_effort_capped,
+        "pi_model_section_stripped": pi_model_section_stripped,
       },
     }
     if worker_err is not None:
@@ -877,6 +1007,7 @@ class Qwen4ServerEngine:
     max_thinking_tokens: typing.Any = _UNSET,
     reasoning_effort: str | None = None,
     reasoning_effort_capped_from: str | None = None,
+    pi_model_section_stripped: bool = False,
     pixel_values: np.ndarray | None = None,
     image_grid_thw: np.ndarray | None = None,
     mrope_cos: np.ndarray | None = None,
@@ -929,6 +1060,7 @@ class Qwen4ServerEngine:
       max_thinking_tokens=eff_think_budget,
       reasoning_effort=reasoning_effort,
       reasoning_effort_capped_from=reasoning_effort_capped_from,
+      pi_model_section_stripped=bool(pi_model_section_stripped),
       in_thinking=bool(expect_think),
       pixel_values=pixel_values,
       image_grid_thw=image_grid_thw,
@@ -1162,6 +1294,8 @@ class Qwen4ServerEngine:
         self._thinking_budget_forced_count += 1
       if req.reasoning_effort_capped_from is not None:
         self._reasoning_effort_capped_count += 1
+      if req.pi_model_section_stripped:
+        self._pi_model_section_stripped_count += 1
 
     spec_log = (
       f"df2={req.dflash2_steps}(acc={df2_acc:.2f},tv4={req.dflash2_tv4_steps}/tv6={req.dflash2_tv6_steps}/tv8={req.dflash2_tv8_steps})"
@@ -1178,11 +1312,12 @@ class Qwen4ServerEngine:
       eff_log = f" effort={req.reasoning_effort}"
     else:
       eff_log = ""
+    pi_mod_log = " pi_model_stripped=1" if req.pi_model_section_stripped else ""
     print(
       f"[req] id={req.req_id} mode={req.mode} prompt={pt} cached={req.cached_tokens} "
       f"comp={req.generated} think={req.reasoning_tokens} "
       f"pf={pf_s:.3f}s({pf_tps:.1f}/s) dec={dec_s:.3f}s({dec_tps:.1f}/s) "
-      f"{spec_log}{tt_log}{tb_log}{eff_log} finish={finish_reason}",
+      f"{spec_log}{tt_log}{tb_log}{eff_log}{pi_mod_log} finish={finish_reason}",
       flush=True,
     )
 
@@ -1205,6 +1340,8 @@ class Qwen4ServerEngine:
       timings_obj["reasoning_effort"] = req.reasoning_effort
     if req.reasoning_effort_capped_from is not None:
       timings_obj["reasoning_effort_capped_from"] = req.reasoning_effort_capped_from
+    if req.pi_model_section_stripped:
+      timings_obj["pi_model_section_stripped"] = True
     if self.use_dflash2 or req.dflash2_steps > 0:
       timings_obj["dflash2_steps"] = req.dflash2_steps
       timings_obj["dflash2_avg_accepted"] = round(df2_acc, 3)
@@ -2092,6 +2229,7 @@ def _make_handler(engine: Qwen4ServerEngine):
       req_next_rope_pos: int | None = None
       req_effort: str | None = None
       req_effort_capped_from: str | None = None
+      req_pi_model_stripped = False
       try:
         if is_chat:
           messages = body.get("messages")
@@ -2114,6 +2252,9 @@ def _make_handler(engine: Qwen4ServerEngine):
           if max_thinking_tokens is _UNSET:
             max_thinking_tokens = _resolve_thinking_budget_pair(ctk)
           preserve_thinking = bool(body.get("preserve_thinking", ctk.get("preserve_thinking", True)))
+          if engine.strip_pi_model_section:
+            messages, stripped_n = strip_pi_model_section_from_messages(messages)
+            req_pi_model_stripped = stripped_n > 0
           image_refs, video_refs = engine.tok.chat_encoder.collect_visuals(
             messages, preserve_thinking=preserve_thinking,
           )
@@ -2193,6 +2334,7 @@ def _make_handler(engine: Qwen4ServerEngine):
           max_thinking_tokens=max_thinking_tokens,
           reasoning_effort=req_effort,
           reasoning_effort_capped_from=req_effort_capped_from,
+          pi_model_section_stripped=req_pi_model_stripped,
           pixel_values=req_pixel_values,
           image_grid_thw=req_image_grid_thw,
           mrope_cos=req_mrope_cos,
@@ -2745,6 +2887,16 @@ def main() -> None:
   ap.add_argument("--no-vision", dest="vision", action="store_false")
   ap.add_argument("--allow-local-images", dest="allow_local_images", action="store_true", default=None)
   ap.add_argument("--no-local-images", dest="allow_local_images", action="store_false")
+  ap.add_argument(
+    "--strip-pi-model-section",
+    action="store_true",
+    default=False,
+    help=(
+      "Opt-in (default OFF): strip pi >= 1.9.1's `<model>You are powered by the model ...</model>` "
+      "section from system/developer prompts to avoid ~2.5x thinking inflation on Qwen4 effort=low. "
+      "Alters client system prompts when enabled; audited via /health, [req] logs, and timings."
+    ),
+  )
   args = ap.parse_args()
 
   t0 = time.perf_counter()
@@ -2813,6 +2965,7 @@ def main() -> None:
     prefix_ssd_dir=args.prefix_ssd_dir,
     prefix_ssd_gb=args.prefix_ssd_gb,
     allow_local_images=allow_local_images,
+    strip_pi_model_section=args.strip_pi_model_section,
   )
   print(f"[server] loaded {args.model} in {time.perf_counter() - t0:.2f}s", flush=True)
   if args.warmup:
@@ -2831,9 +2984,17 @@ def main() -> None:
     f"default_reasoning_effort={args.default_reasoning_effort}, max_reasoning_effort={engine.max_reasoning_effort}, "
     f"default_max_tokens={args.default_max_tokens}, "
     f"default_temp={args.default_temperature}, default_think_temp={args.default_thinking_temperature}, "
-    f"default_max_think={engine.default_max_thinking_tokens})",
+    f"default_max_think={engine.default_max_thinking_tokens}, "
+    f"strip_pi_model_section={args.strip_pi_model_section})",
     flush=True,
   )
+  if args.strip_pi_model_section:
+    print(
+      "[server] NOTE: --strip-pi-model-section is ENABLED "
+      "(alters incoming system/developer prompts by stripping pi >= 1.9.1 <model> section; "
+      "see /health metrics.pi_model_section_stripped)",
+      flush=True,
+    )
   rc = serve_http_until_exit(
     srv, engine, install_signals=True, close_model=model.close, hard_exit_on_close_hang=True,
   )

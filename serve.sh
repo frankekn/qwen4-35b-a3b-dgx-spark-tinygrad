@@ -29,6 +29,10 @@ PLE_DIR="${PLE_DIR:-}"
 PLE_RESIDENT="${PLE_RESIDENT:-0}"
 DEFAULT_REASONING_EFFORT="${DEFAULT_REASONING_EFFORT:-high}"
 MAX_REASONING_EFFORT="${MAX_REASONING_EFFORT:-}"
+# Opt-in (default 0): strip pi >= 1.9.1 `<model>You are powered by the model ...</model>`
+# from system/developer prompts to avoid ~2.5x Qwen4 low-effort thinking inflation.
+# Alters client system prompts when set to 1; audited in /health, [req] logs, and timings.
+STRIP_PI_MODEL_SECTION="${STRIP_PI_MODEL_SECTION:-0}"
 DEFAULT_MAX_TOKENS="${DEFAULT_MAX_TOKENS:-16384}"
 DEFAULT_TEMPERATURE="${DEFAULT_TEMPERATURE:-0.6}"
 DEFAULT_THINKING_TEMPERATURE="${DEFAULT_THINKING_TEMPERATURE-0.9}"
@@ -104,6 +108,9 @@ build_cmd() {
     if [[ "$max_effort_norm" != "unlimited" ]]; then
       SERVER_CMD+=(--max-reasoning-effort "$max_effort_norm")
     fi
+  fi
+  if [[ "$STRIP_PI_MODEL_SECTION" == "1" ]]; then
+    SERVER_CMD+=(--strip-pi-model-section)
   fi
   if [[ "$DEVICE_ACCEPT" == "0" ]]; then
     SERVER_CMD+=(--no-device-accept)

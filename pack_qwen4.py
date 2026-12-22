@@ -85,10 +85,14 @@ MXFP8_SUFFIXES = (
 )
 
 PLE_SHARD_RE = re.compile(r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
+PLE_SHARD_SCALE_RE = re.compile(
+  r"^model\.language_model\.layers\.1\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight_scale$"
+)
 PLE_WEIGHT_SCALE_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+PLE_WEIGHT_SCALE_2_KEY = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2"
 LAYER_EXP_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.")
 MODELOPT_EXP_RE = re.compile(
-  r"^(model\.language_model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2|input_scale)$"
+  r"^((?:model\.language_model|mtp)\.layers\.\d+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2|input_scale)$"
 )
 
 
@@ -173,6 +177,11 @@ def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _fetch_shard_sizes(checkpoint: Checkpoint = QWEN4_35B_A3B) -> dict[str, int]:
+  local_dir = os.environ.get("QWEN4_CHECKPOINT_DIR")
+  if local_dir:
+    root = Path(local_dir)
+    if root.is_dir():
+      return {p.name: p.stat().st_size for p in root.glob("*.safetensors") if p.is_file()}
   from urllib.request import Request, urlopen
   req = Request(
     f"https://huggingface.co/api/models/{checkpoint.model}/tree/{checkpoint.revision}",
@@ -252,14 +261,74 @@ def _pack_ple_shard(
   row_dim: int,
   cos_out: list[float],
   ple_weight_scale: float | None = None,
+  ple_scale2: float | None = None,
 ) -> None:
   meta = reader.meta(tname)
   shape = tuple(meta["shape"])
   dt = str(meta["dtype"])
-  assert shape == (rows_per_shard, row_dim), f"Unexpected PLE shard shape {shape}"
   row_bytes = PLE_ROW_BYTES_BY_FMT[ple_fmt]
   chunk_rows = 131072
   base_off = shard_idx * rows_per_shard * row_bytes
+
+  if dt == "U8":
+    scale_tname = tname[:-len(".weight")] + ".weight_scale"
+    if scale_tname not in reader.header:
+      raise ValueError(f"Missing NVFP4 PLE scale tensor {scale_tname} for {tname}")
+    s_meta = reader.meta(scale_tname)
+    assert shape == (rows_per_shard, row_dim // 2), f"Unexpected NVFP4 PLE shard shape {shape}"
+    if s_meta["dtype"] not in ("F8_E4M3", "U8"):
+      raise ValueError(f"Expected F8_E4M3/U8 scale for {scale_tname}, got {s_meta['dtype']!r}")
+    assert tuple(s_meta["shape"]) == (rows_per_shard, row_dim // 16), f"Unexpected NVFP4 PLE scale shape {s_meta['shape']}"
+    code_bytes = row_dim // 2
+    scale_bytes = row_dim // 16
+    for off in range(0, rows_per_shard, chunk_rows):
+      cnt = min(chunk_rows, rows_per_shard - off)
+      w_u8 = np.frombuffer(reader.read_slice(tname, off * code_bytes, cnt * code_bytes), dtype=np.uint8).reshape(cnt, code_bytes)
+      s_u8 = np.frombuffer(reader.read_slice(scale_tname, off * scale_bytes, cnt * scale_bytes), dtype=np.uint8).reshape(cnt, scale_bytes)
+      if s_u8.size and int(s_u8.max()) >= 0x7F:
+        raise ValueError(f"NVFP4 PLE weight_scale contains NaN/negative E4M3FN byte >= 0x7F in {scale_tname}")
+      if ple_fmt == "nvfp4":
+        packed = np.empty((cnt, row_bytes), dtype=np.uint8)
+        packed[:, :code_bytes] = w_u8
+        packed[:, code_bytes:] = s_u8
+        out_bytes = packed.tobytes()
+        del w_u8, s_u8, packed
+      else:
+        if ple_scale2 is None or not math.isfinite(ple_scale2) or ple_scale2 <= 0.0:
+          raise ValueError(f"Missing/invalid ple_scale2 for NVFP4 PLE shard {tname}: {ple_scale2!r}")
+        f32 = dequant_nvfp4(w_u8, s_u8, ple_scale2).astype(np.float32)
+        del w_u8, s_u8
+        if ple_fmt == "bf16":
+          out_bytes = f32_to_bf16_u16(f32).tobytes()
+          del f32
+        elif ple_fmt == "mxfp8":
+          w8_t, s8_t = quantize_mxfp8_cuda(Tensor(f32, device="CUDA").realize())
+          Tensor.realize(w8_t, s8_t)
+          w8_np = w8_t.numpy()
+          s8_np = s8_t.numpy()
+          if off == 0 and shard_idx in (0, 64, 127):
+            dq = dequant_mxfp8(w8_np[:2048], s8_np[:2048])
+            cos_out.append(_cos_sim(f32[:2048], dq))
+          packed = np.empty((cnt, row_bytes), dtype=np.uint8)
+          packed[:, :row_dim] = w8_np
+          packed[:, row_dim:] = s8_np
+          out_bytes = packed.tobytes()
+          del f32, w8_t, s8_t, w8_np, s8_np, packed
+        else:
+          raise ValueError(f"Unsupported streaming PLE fmt: {ple_fmt}")
+      _pwrite_all(ple_fd, out_bytes, base_off + off * row_bytes)
+      if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        if hasattr(os, "fdatasync"):
+          os.fdatasync(ple_fd)
+        try:
+          os.posix_fadvise(ple_fd, base_off + off * row_bytes, len(out_bytes), os.POSIX_FADV_DONTNEED)
+        except OSError:
+          pass
+    return
+
+  if ple_fmt == "nvfp4":
+    raise ValueError("Unsupported streaming PLE fmt 'nvfp4' for non-NVFP4 source; use --ple-fmt mxfp8 or bf16")
+  assert shape == (rows_per_shard, row_dim), f"Unexpected PLE shard shape {shape}"
 
   for off in range(0, rows_per_shard, chunk_rows):
     cnt = min(chunk_rows, rows_per_shard - off)
@@ -483,6 +552,237 @@ def _pack_dense_mxfp8(
   w_f32 = reader.read_f32(tname)
   stem = tname[:-len(".weight")]
   _pack_dense_mxfp8_arr(w_f32, stem, out_tensors, cos_out)
+
+
+def _pack_prequant_mxfp8(
+  reader: SafetensorsReader,
+  tname: str,
+  scale_tname: str,
+  out_tensors: dict[str, tuple[str, list[int], bytes]],
+) -> None:
+  """Validate and pass through pre-quantized ModelOpt MXFP8 dense weights without re-quantization."""
+  w_meta = reader.meta(tname)
+  s_meta = reader.meta(scale_tname)
+  if w_meta["dtype"] not in ("F8_E4M3", "U8"):
+    raise ValueError(f"Expected F8_E4M3/U8 MXFP8 weight for {tname}, got {w_meta['dtype']!r}")
+  if s_meta["dtype"] != "U8":
+    raise ValueError(f"Expected U8 UE8M0 scale for {scale_tname}, got {s_meta['dtype']!r}")
+  w_shape = [int(x) for x in w_meta["shape"]]
+  s_shape = [int(x) for x in s_meta["shape"]]
+  if len(w_shape) != 2 or w_shape[1] % 32 != 0:
+    raise ValueError(f"Invalid MXFP8 weight shape for {tname}: {w_shape}")
+  if s_shape != [w_shape[0], w_shape[1] // 32]:
+    raise ValueError(f"MXFP8 scale shape mismatch for {scale_tname}: {s_shape} vs expected {[w_shape[0], w_shape[1] // 32]}")
+  w_raw = reader.read_bytes(tname)
+  s_raw = reader.read_bytes(scale_tname)
+  if len(w_raw) != w_shape[0] * w_shape[1]:
+    raise ValueError(f"MXFP8 weight byte length mismatch for {tname}: {len(w_raw)} != {w_shape[0] * w_shape[1]}")
+  if len(s_raw) != s_shape[0] * s_shape[1]:
+    raise ValueError(f"MXFP8 scale byte length mismatch for {scale_tname}: {len(s_raw)} != {s_shape[0] * s_shape[1]}")
+  w_u8 = np.frombuffer(w_raw, dtype=np.uint8)
+  if w_u8.size and bool(np.any((w_u8 & np.uint8(0x7F)) == np.uint8(0x7F))):
+    raise ValueError(f"MXFP8 weight contains E4M3FN NaN byte (0x7F/0xFF) in {tname}")
+  s_u8 = np.frombuffer(s_raw, dtype=np.uint8)
+  if s_u8.size and int(s_u8.max()) == 255:
+    raise ValueError(f"MXFP8 weight_scale contains UE8M0 NaN byte (0xFF) in {scale_tname}")
+  out_tensors[tname] = ("U8", w_shape, w_raw)
+  out_tensors[scale_tname] = ("U8", s_shape, s_raw)
+
+
+def _dequantize_visual_tensors_to_bf16(
+  raw_vis: dict[str, tuple[str, list[int], bytes]],
+) -> dict[str, tuple[str, list[int], bytes]]:
+  """Dequantize ModelOpt MXFP8/NVFP4 visual tensors to BF16 while passing unquantized tensors verbatim."""
+  consumed: set[str] = set()
+  out: dict[str, tuple[str, list[int], bytes]] = {}
+  for tname in sorted(raw_vis.keys()):
+    if tname.endswith((".weight_scale", ".weight_scale_2", ".input_scale")):
+      continue
+    if tname.endswith(".weight"):
+      stem = tname[:-len(".weight")]
+      s_key = stem + ".weight_scale"
+      s2_key = stem + ".weight_scale_2"
+      in_key = stem + ".input_scale"
+      if s_key in raw_vis:
+        w_dt, w_shape, w_raw = raw_vis[tname]
+        s_dt, s_shape, s_raw = raw_vis[s_key]
+        if s2_key in raw_vis:
+          s2_dt, s2_shape, s2_raw = raw_vis[s2_key]
+          if w_dt != "U8":
+            raise ValueError(f"Expected U8 NVFP4 visual weight for {tname}, got {w_dt!r}")
+          if s_dt not in ("F8_E4M3", "U8"):
+            raise ValueError(f"Expected F8_E4M3/U8 NVFP4 visual scale for {s_key}, got {s_dt!r}")
+          if s2_dt != "F32" or len(s2_raw) != 4 or s2_shape not in ([], [1]):
+            raise ValueError(f"Invalid NVFP4 visual weight_scale_2 for {s2_key}: dtype={s2_dt!r}, shape={s2_shape}")
+          if len(w_shape) != 2 or len(s_shape) != 2 or s_shape[0] != w_shape[0] or w_shape[1] != s_shape[1] * 8:
+            raise ValueError(f"NVFP4 visual shape mismatch for {tname}: weight={w_shape}, scale={s_shape}")
+          if len(w_raw) != w_shape[0] * w_shape[1] or len(s_raw) != s_shape[0] * s_shape[1]:
+            raise ValueError(f"NVFP4 visual byte length mismatch for {tname}")
+          w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(tuple(w_shape))
+          s_u8 = np.frombuffer(s_raw, dtype=np.uint8).reshape(tuple(s_shape))
+          s2_val = float(np.frombuffer(s2_raw, dtype=np.float32)[0])
+          if not math.isfinite(s2_val) or s2_val <= 0.0:
+            raise ValueError(f"Invalid NVFP4 visual weight_scale_2 value in {s2_key}: {s2_val!r}")
+          if s_u8.size and int(s_u8.max()) >= 0x7F:
+            raise ValueError(f"NVFP4 visual weight_scale contains byte >= 0x7F in {s_key}")
+          f32 = dequant_nvfp4(w_u8, s_u8, s2_val).astype(np.float32)
+          consumed.add(s_key)
+          consumed.add(s2_key)
+          if in_key in raw_vis:
+            consumed.add(in_key)
+        else:
+          if w_dt not in ("F8_E4M3", "U8"):
+            raise ValueError(f"Expected F8_E4M3/U8 MXFP8 visual weight for {tname}, got {w_dt!r}")
+          if s_dt != "U8":
+            raise ValueError(f"Expected U8 MXFP8 visual scale for {s_key}, got {s_dt!r}")
+          if len(w_shape) != 2 or w_shape[1] % 32 != 0 or s_shape != [w_shape[0], w_shape[1] // 32]:
+            raise ValueError(f"MXFP8 visual shape mismatch for {tname}: weight={w_shape}, scale={s_shape}")
+          if len(w_raw) != w_shape[0] * w_shape[1] or len(s_raw) != s_shape[0] * s_shape[1]:
+            raise ValueError(f"MXFP8 visual byte length mismatch for {tname}")
+          w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(tuple(w_shape))
+          s_u8 = np.frombuffer(s_raw, dtype=np.uint8).reshape(tuple(s_shape))
+          if w_u8.size and bool(np.any((w_u8 & np.uint8(0x7F)) == np.uint8(0x7F))):
+            raise ValueError(f"MXFP8 visual weight contains E4M3FN NaN in {tname}")
+          if s_u8.size and int(s_u8.max()) == 255:
+            raise ValueError(f"MXFP8 visual scale contains UE8M0 NaN in {s_key}")
+          f32 = dequant_mxfp8(w_u8, s_u8).astype(np.float32)
+          consumed.add(s_key)
+          if in_key in raw_vis:
+            consumed.add(in_key)
+        out[tname] = np_array_to_st_dtype_and_bytes(f32, "BF16")
+        continue
+    out[tname] = raw_vis[tname]
+
+  leftover = sorted(
+    k for k in raw_vis.keys()
+    if k.endswith((".weight_scale", ".weight_scale_2", ".input_scale")) and k not in consumed
+  )
+  if leftover:
+    raise ValueError(f"Unconsumed quantized visual metadata tensors: {leftover[:10]}")
+  return out
+
+
+def _pack_hf_shard(
+  reader: SafetensorsReader,
+  ple_fd: int | None,
+  prog: dict,
+  *,
+  ple_fmt: str,
+  rows_per_shard: int,
+  row_dim: int,
+  num_experts: int,
+  expert_fmt: str,
+  mx_set: set[int],
+  skip_vision: bool,
+) -> tuple[dict[str, tuple[str, list[int], bytes]], int, int, int, int]:
+  """Pack one HF safetensors shard (BF16 or pre-quantized ModelOpt FP4-Local)."""
+  reader_keys = reader.keys()
+  reader_key_set = set(reader_keys)
+  ple_meta = prog.setdefault("ple_meta", {})
+  if PLE_WEIGHT_SCALE_KEY in reader_key_set:
+    ple_meta["weight_scale"] = float(reader.read_f32(PLE_WEIGHT_SCALE_KEY).reshape(-1)[0])
+  if PLE_WEIGHT_SCALE_2_KEY in reader_key_set:
+    s2_meta = reader.meta(PLE_WEIGHT_SCALE_2_KEY)
+    if s2_meta["dtype"] != "F32":
+      raise ValueError(f"Expected F32 for {PLE_WEIGHT_SCALE_2_KEY}, got {s2_meta['dtype']!r}")
+    s2_arr = reader.read_f32(PLE_WEIGHT_SCALE_2_KEY).reshape(-1)
+    if s2_arr.size != 1 or not math.isfinite(float(s2_arr[0])) or float(s2_arr[0]) <= 0.0:
+      raise ValueError(f"Invalid {PLE_WEIGHT_SCALE_2_KEY}: {s2_arr.tolist()}")
+    ple_meta["scale2"] = float(s2_arr[0])
+
+  prequant_mxfp8_pairs: dict[str, str] = {}
+  prequant_mxfp8_scales: set[str] = set()
+  for k in reader_keys:
+    if (k.endswith(MXFP8_SUFFIXES) or k == "lm_head.weight") and reader.meta(k)["dtype"] == "F8_E4M3":
+      s_key = k[:-len(".weight")] + ".weight_scale"
+      if s_key not in reader_key_set:
+        raise ValueError(f"Missing MXFP8 scale tensor {s_key} for pre-quantized weight {k}")
+      prequant_mxfp8_pairs[k] = s_key
+      prequant_mxfp8_scales.add(s_key)
+
+  out_tensors: dict[str, tuple[str, list[int], bytes]] = {}
+  shard_vis_raw: dict[str, tuple[str, list[int], bytes]] = {}
+  modelopt_exps: dict[tuple[str, str], dict[int, dict[str, str]]] = {}
+  ple_count = 0
+  exp_count = 0
+  mx_count = 0
+  pass_count = 0
+  prog_cos = prog.setdefault("cos", {})
+
+  for tname in reader_keys:
+    if tname.startswith("model.visual."):
+      if not skip_vision:
+        meta = reader.meta(tname)
+        shard_vis_raw[tname] = (meta["dtype"], list(meta["shape"]), reader.read_bytes(tname))
+      continue
+    if (
+      tname == PLE_WEIGHT_SCALE_KEY
+      or tname == PLE_WEIGHT_SCALE_2_KEY
+      or PLE_SHARD_SCALE_RE.match(tname)
+      or tname in prequant_mxfp8_scales
+    ):
+      continue
+    m_exp = MODELOPT_EXP_RE.match(tname)
+    if m_exp:
+      stem, exp_idx_s, proj, kind = m_exp.groups()
+      modelopt_exps.setdefault((stem, proj), {}).setdefault(int(exp_idx_s), {})[kind] = tname
+      continue
+    m_ple = PLE_SHARD_RE.match(tname)
+    if m_ple:
+      if ple_fd is None:
+        raise ValueError(f"Encountered PLE shard {tname} without an open ple_fd")
+      sp = int(m_ple.group(1))
+      _pack_ple_shard(
+        reader, tname, sp, ple_fd, ple_fmt, rows_per_shard, row_dim,
+        prog_cos.setdefault("ple", []),
+        ple_weight_scale=ple_meta.get("weight_scale"),
+        ple_scale2=ple_meta.get("scale2"),
+      )
+      ple_count += 1
+    elif tname.endswith(".mlp.experts.gate_up_proj") or tname.endswith(".mlp.experts.down_proj"):
+      m_lay = LAYER_EXP_RE.match(tname)
+      if expert_fmt == "mixed":
+        l_efmt = "mxfp8" if (m_lay is not None and int(m_lay.group(1)) in mx_set) else "nvfp4"
+      else:
+        l_efmt = expert_fmt
+      l_cos_key = "mxfp8_experts" if l_efmt == "mxfp8" else "nvfp4_experts"
+      if tname.endswith(".gate_up_proj"):
+        _pack_routed_gate_up(reader, tname, out_tensors, prog_cos.setdefault(l_cos_key, []), expert_fmt=l_efmt)
+      else:
+        _pack_routed_down(reader, tname, out_tensors, prog_cos.setdefault(l_cos_key, []), expert_fmt=l_efmt)
+      exp_count += 1
+    elif tname in prequant_mxfp8_pairs:
+      _pack_prequant_mxfp8(reader, tname, prequant_mxfp8_pairs[tname], out_tensors)
+      mx_count += 1
+    elif tname.endswith(MXFP8_SUFFIXES):
+      _pack_dense_mxfp8(reader, tname, out_tensors, prog_cos.setdefault("mxfp8_dense", []))
+      mx_count += 1
+    else:
+      meta = reader.meta(tname)
+      raw_b = reader.read_bytes(tname)
+      out_tensors[tname] = (meta["dtype"], list(meta["shape"]), raw_b)
+      pass_count += 1
+      if tname.endswith("ple_embedding.layer_multipliers"):
+        ple_meta["multipliers"] = np.frombuffer(raw_b, dtype="<i8").tolist()
+      elif tname.endswith("ple_embedding.ngram_heads_offsets"):
+        ple_meta["offsets"] = np.frombuffer(raw_b, dtype="<i8").tolist()
+      elif tname.endswith("ple_embedding.ngram_heads_vocab_sizes"):
+        ple_meta["sizes"] = np.frombuffer(raw_b, dtype="<i8").tolist()
+
+  if shard_vis_raw:
+    vis_bf16 = _dequantize_visual_tensors_to_bf16(shard_vis_raw)
+    out_tensors.update(vis_bf16)
+    pass_count += len(vis_bf16)
+
+  if modelopt_exps:
+    if expert_fmt != "nvfp4":
+      raise ValueError(
+        f"--expert-fmt {expert_fmt} is unsupported for pre-quantized ModelOpt NVFP4 checkpoints; use a BF16 or GGUF source"
+      )
+    _pack_modelopt_nvfp4_experts(reader, modelopt_exps, num_experts, out_tensors)
+    exp_count += len(modelopt_exps)
+
+  return out_tensors, ple_count, exp_count, mx_count, pass_count
 
 
 def _untile_gdn_v_heads(
@@ -1564,6 +1864,7 @@ def pack_vision_only(
       flush=True,
     )
 
+  vis_tensors = _dequantize_visual_tensors_to_bf16(vis_tensors)
   out_path = out_dir / "visual.safetensors"
   written_bytes = write_safetensors(
     out_path,
@@ -1581,13 +1882,14 @@ def pack_vision_only(
       config_tmp.replace(config_path)
     finally:
       config_tmp.unlink(missing_ok=True)
+  vis_count = len(vis_tensors)
   del vis_tensors
   gc.collect()
 
   report = {
     "source_model": checkpoint.model,
     "out_path": str(out_path),
-    "visual_tensors": sum(len(v) for v in vis_by_shard.values()),
+    "visual_tensors": vis_count,
     "shards": sorted(vis_by_shard.keys()),
     "range_requests": range_requests,
     "raw_bytes": total_raw_bytes,
@@ -1612,7 +1914,7 @@ def main() -> None:
     "--allow-missing-tokenizer", action="store_true", default=False,
     help="Allow --gguf conversion without tiktoken.model/tokenizer_config.json (weights-only output)",
   )
-  ap.add_argument("--ple-fmt", choices=("mxfp8", "nvfp4", "bf16"), default="mxfp8")
+  ap.add_argument("--ple-fmt", choices=("mxfp8", "nvfp4", "bf16"), default=None, help="PLE output format (default: nvfp4 for NVFP4-PLE sources, else mxfp8)")
   ap.add_argument("--expert-fmt", choices=("nvfp4", "mxfp8", "mixed"), default="nvfp4")
   ap.add_argument("--mxfp8-layers", default=None, help="Layer spec kept in MXFP8 when --expert-fmt mixed or --mix-from-mxfp8 (e.g. '0-13')")
   ap.add_argument("--mix-from-mxfp8", type=Path, default=None, help="Standalone remix source packed MXFP8 directory (requires --mix-from-nvfp4)")
@@ -1649,7 +1951,7 @@ def main() -> None:
     report = pack_from_gguf(
       args.gguf,
       args.out_dir,
-      ple_fmt=args.ple_fmt,
+      ple_fmt=args.ple_fmt or "mxfp8",
       expert_fmt=args.expert_fmt,
       mxfp8_layers=args.mxfp8_layers,
       tokenizer_dir=args.tokenizer_dir,
@@ -1700,8 +2002,13 @@ def main() -> None:
   rows_per_shard = 1_250_028
   total_ple_rows = split_parts * rows_per_shard
   row_dim = PLE_ROW_DIM
-  row_bytes = PLE_ROW_BYTES_BY_FMT[args.ple_fmt]
-  ple_bin_name = f"ple_packed_{args.ple_fmt}.bin"
+  is_nvfp4_ple_src = (
+    (PLE_WEIGHT_SCALE_2_KEY in src_idx_data.get("weight_map", {}))
+    or (tc.get("ple_embedding_dtype") == "nvfp4")
+  )
+  ple_fmt = args.ple_fmt if args.ple_fmt is not None else ("nvfp4" if is_nvfp4_ple_src else "mxfp8")
+  row_bytes = PLE_ROW_BYTES_BY_FMT[ple_fmt]
+  ple_bin_name = f"ple_packed_{ple_fmt}.bin"
   ple_bin_path = out_dir / ple_bin_name
   ple_aligned_bytes = ((total_ple_rows * row_bytes + ALIGN_BYTES - 1) // ALIGN_BYTES) * ALIGN_BYTES
 
@@ -1721,10 +2028,28 @@ def main() -> None:
   if nv_set or args.expert_fmt == "nvfp4":
     prog_cos.setdefault("nvfp4_experts", [])
 
+  # Prefetch PLE weight_scale_2 upfront when converting an NVFP4-PLE checkpoint to MXFP8/BF16
+  if is_nvfp4_ple_src and ple_fmt != "nvfp4" and "scale2" not in prog["ple_meta"]:
+    s2_shard = src_idx_data.get("weight_map", {}).get(PLE_WEIGHT_SCALE_2_KEY)
+    if s2_shard is None:
+      raise ValueError(f"Source checkpoint indicates NVFP4 PLE but {PLE_WEIGHT_SCALE_2_KEY} is missing from index")
+    local_s2_path = raw_dir / s2_shard
+    local_ckpt_env = os.environ.get("QWEN4_CHECKPOINT_DIR")
+    if local_s2_path.is_file():
+      s2_arr = SafetensorsReader(local_s2_path).read_f32(PLE_WEIGHT_SCALE_2_KEY).reshape(-1)
+    elif local_ckpt_env and (Path(local_ckpt_env) / s2_shard).is_file():
+      s2_arr = SafetensorsReader(Path(local_ckpt_env) / s2_shard).read_f32(PLE_WEIGHT_SCALE_2_KEY).reshape(-1)
+    else:
+      s2_bytes = Shard(s2_shard, checkpoint=ckpt).tensor_bytes(PLE_WEIGHT_SCALE_2_KEY)
+      s2_arr = np.frombuffer(s2_bytes, dtype=np.float32).reshape(-1)
+    if s2_arr.size != 1 or not math.isfinite(float(s2_arr[0])) or float(s2_arr[0]) <= 0.0:
+      raise ValueError(f"Invalid prefetched {PLE_WEIGHT_SCALE_2_KEY}: {s2_arr.tolist()}")
+    prog["ple_meta"]["scale2"] = float(s2_arr[0])
+
   shard_sizes = _fetch_shard_sizes(ckpt)
   all_shards = sorted(set(src_idx_data["weight_map"].values()))
   pending_shards = [sh for sh in all_shards if sh not in prog["done"]]
-  print(f"[pack] {ckpt.model} -> {out_dir} | expert_fmt={fmt_label} | ple_fmt={args.ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
+  print(f"[pack] {ckpt.model} -> {out_dir} | expert_fmt={fmt_label} | ple_fmt={ple_fmt} ({ple_aligned_bytes/1024**3:.3f} GiB) | pending={len(pending_shards)}/{len(all_shards)} shards", flush=True)
 
   t_all = time.perf_counter()
   try:
@@ -1746,68 +2071,16 @@ def main() -> None:
 
         t_sh = time.perf_counter()
         reader = SafetensorsReader(raw_path)
-        reader_keys = reader.keys()
-        if PLE_WEIGHT_SCALE_KEY in reader_keys:
-          prog["ple_meta"]["weight_scale"] = float(reader.read_f32(PLE_WEIGHT_SCALE_KEY).reshape(-1)[0])
-        out_tensors: dict[str, tuple[str, list[int], bytes]] = {}
-        modelopt_exps: dict[tuple[str, str], dict[int, dict[str, str]]] = {}
-        ple_count = 0
-        exp_count = 0
-        mx_count = 0
-        pass_count = 0
-
-        for tname in reader_keys:
-          if skip_vision and tname.startswith("model.visual."):
-            continue
-          if tname == PLE_WEIGHT_SCALE_KEY:
-            continue
-          m_exp = MODELOPT_EXP_RE.match(tname)
-          if m_exp:
-            stem, exp_idx_s, proj, kind = m_exp.groups()
-            modelopt_exps.setdefault((stem, proj), {}).setdefault(int(exp_idx_s), {})[kind] = tname
-            continue
-          m_ple = PLE_SHARD_RE.match(tname)
-          if m_ple:
-            sp = int(m_ple.group(1))
-            _pack_ple_shard(
-              reader, tname, sp, ple_fd, args.ple_fmt, rows_per_shard, row_dim,
-              prog["cos"]["ple"], ple_weight_scale=prog["ple_meta"].get("weight_scale"),
-            )
-            ple_count += 1
-          elif tname.endswith(".mlp.experts.gate_up_proj") or tname.endswith(".mlp.experts.down_proj"):
-            m_lay = LAYER_EXP_RE.match(tname)
-            if args.expert_fmt == "mixed":
-              l_efmt = "mxfp8" if (m_lay is not None and int(m_lay.group(1)) in mx_set) else "nvfp4"
-            else:
-              l_efmt = args.expert_fmt
-            l_cos_key = "mxfp8_experts" if l_efmt == "mxfp8" else "nvfp4_experts"
-            if tname.endswith(".gate_up_proj"):
-              _pack_routed_gate_up(reader, tname, out_tensors, prog["cos"][l_cos_key], expert_fmt=l_efmt)
-            else:
-              _pack_routed_down(reader, tname, out_tensors, prog["cos"][l_cos_key], expert_fmt=l_efmt)
-            exp_count += 1
-          elif tname.endswith(MXFP8_SUFFIXES):
-            _pack_dense_mxfp8(reader, tname, out_tensors, prog["cos"]["mxfp8_dense"])
-            mx_count += 1
-          else:
-            meta = reader.meta(tname)
-            raw_b = reader.read_bytes(tname)
-            out_tensors[tname] = (meta["dtype"], list(meta["shape"]), raw_b)
-            pass_count += 1
-            if tname.endswith("ple_embedding.layer_multipliers"):
-              prog["ple_meta"]["multipliers"] = np.frombuffer(raw_b, dtype="<i8").tolist()
-            elif tname.endswith("ple_embedding.ngram_heads_offsets"):
-              prog["ple_meta"]["offsets"] = np.frombuffer(raw_b, dtype="<i8").tolist()
-            elif tname.endswith("ple_embedding.ngram_heads_vocab_sizes"):
-              prog["ple_meta"]["sizes"] = np.frombuffer(raw_b, dtype="<i8").tolist()
-
-        if modelopt_exps:
-          if args.expert_fmt != "nvfp4":
-            raise ValueError(
-              f"--expert-fmt {args.expert_fmt} is unsupported for pre-quantized ModelOpt NVFP4 checkpoints; use a BF16 or GGUF source"
-            )
-          _pack_modelopt_nvfp4_experts(reader, modelopt_exps, num_experts, out_tensors)
-          exp_count += len(modelopt_exps)
+        out_tensors, ple_count, exp_count, mx_count, pass_count = _pack_hf_shard(
+          reader, ple_fd, prog,
+          ple_fmt=ple_fmt,
+          rows_per_shard=rows_per_shard,
+          row_dim=row_dim,
+          num_experts=num_experts,
+          expert_fmt=args.expert_fmt,
+          mx_set=mx_set,
+          skip_vision=skip_vision,
+        )
 
         packed_shard_name = None
         packed_bytes = 0
@@ -1819,7 +2092,7 @@ def main() -> None:
           packed_bytes = write_safetensors(
             out_dir / packed_shard_name,
             out_tensors,
-            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": args.ple_fmt, "expert_fmt": fmt_label},
+            metadata={"format": "qwen4_35b_a3b_sm121a_v1", "ple_fmt": ple_fmt, "expert_fmt": fmt_label},
           )
           packed_keys = sorted(out_tensors.keys())
         del out_tensors, reader
@@ -1876,7 +2149,7 @@ def main() -> None:
   index_meta: dict[str, object] = {
     "format": "qwen4_35b_a3b_sm121a_v1",
     "source_model": ckpt.model,
-    "ple_fmt": args.ple_fmt,
+    "ple_fmt": ple_fmt,
     "expert_fmt": fmt_label,
     "total_size": total_gpu_bytes,
   }
@@ -1886,9 +2159,9 @@ def main() -> None:
   index_obj = {"metadata": index_meta, "weight_map": weight_map}
   (out_dir / "model.safetensors.index.json").write_text(json.dumps(index_obj, indent=2) + "\n", encoding="utf-8")
 
-  ple_meta_out = {
-    "format": f"qwen4_ple_{args.ple_fmt}_v1",
-    "fmt": args.ple_fmt,
+  ple_meta_out: dict[str, object] = {
+    "format": f"qwen4_ple_{ple_fmt}_v1",
+    "fmt": ple_fmt,
     "bin_file": ple_bin_name,
     "row_dim": row_dim,
     "row_bytes": row_bytes,
@@ -1899,6 +2172,11 @@ def main() -> None:
     "offsets": prog["ple_meta"]["offsets"],
     "sizes": prog["ple_meta"]["sizes"],
   }
+  if ple_fmt == "nvfp4":
+    scale2_final = prog["ple_meta"].get("scale2")
+    if scale2_final is None or not math.isfinite(float(scale2_final)) or float(scale2_final) <= 0.0:
+      raise ValueError(f"Missing/invalid {PLE_WEIGHT_SCALE_2_KEY} for nvfp4 ple_packed.json: {scale2_final!r}")
+    ple_meta_out["scale2"] = float(scale2_final)
   (out_dir / "ple_packed.json").write_text(json.dumps(ple_meta_out, indent=2) + "\n", encoding="utf-8")
 
   def _stats(vals: list[float]) -> dict[str, float]:
@@ -1909,7 +2187,7 @@ def main() -> None:
   report: dict[str, object] = {
     "source_model": ckpt.model,
     "out_dir": str(out_dir),
-    "ple_fmt": args.ple_fmt,
+    "ple_fmt": ple_fmt,
     "expert_fmt": fmt_label,
     "ple_bytes": ple_aligned_bytes,
     "ple_gib": round(ple_aligned_bytes / 1024**3, 3),

@@ -147,7 +147,7 @@ from cuda_runtime import (
 from dflash2_qwen4 import DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids, batch_tree_row_ids
 from prefix_radix import RadixPrefixCache
-from quant_sm121 import quantize_mxfp8_cuda, quantize_nvfp4_cuda
+from quant_sm121 import dequant_mxfp8_cuda, quantize_mxfp8_cuda, quantize_nvfp4_cuda
 from safetensors_io import ShardedSafetensorsReader, bf16_bytes_to_f32, packed_parent_lock
 from tokenizer_qwen4 import Qwen4Tokenizer, load_qwen4_tokenizer
 from vision_qwen4 import (
@@ -1632,6 +1632,7 @@ class Qwen4TinygradModel:
     use_device_accept: bool = True,
     use_context_copy: bool = True,
     vision: Qwen4VisionModel | None = None,
+    lm_head_mxfp8: MXFP8Weight | None = None,
   ):
     self.cfg = cfg
     self.device = device
@@ -1653,6 +1654,7 @@ class Qwen4TinygradModel:
     self.final_hc = final_hc
     self.lm_head_bf16x = lm_head_bf16x
     self.lm_head_bf16_fallback = lm_head_bf16_fallback
+    self.lm_head_mxfp8 = lm_head_mxfp8
     self.lm_head_draft_nvfp4 = lm_head_draft_nvfp4
     self.mtp = mtp
     self.mtp_k = int(mtp_k) if mtp is not None else 0
@@ -3107,6 +3109,8 @@ class Qwen4TinygradModel:
 
   def _lm_head(self, x_last: Tensor, out_buf: Tensor | None = None) -> Tensor:
     B = int(x_last.shape[0])
+    if self.lm_head_mxfp8 is not None:
+      return cuda_mxfp8_dense_gemm(self.lm_head_mxfp8.w, self.lm_head_mxfp8.s, x_last, out_buf=out_buf)
     if self.lm_head_bf16x is not None:
       sm_b, exp_b, hdr_b, raw_b, O, I = self.lm_head_bf16x
       return cuda_dense_bf16x_gemm(sm_b, exp_b, hdr_b, raw_b, x_last, B, O, I, out_buf=out_buf)
@@ -3116,7 +3120,7 @@ class Qwen4TinygradModel:
 
   def _draft_lm_head(self, x_last: Tensor) -> Tensor:
     # For M <= 32, W4A16 BF16-TC NVFP4 (~1.3-1.6 ms) beats BF16x (~3.5-3.6 ms) with zero target precision impact.
-    if int(x_last.shape[0]) > 32 and self.lm_head_bf16x is not None:
+    if int(x_last.shape[0]) > 32:
       return self._lm_head(x_last)
     if self.lm_head_draft_nvfp4 is not None:
       assert self._draft_sel0 is not None
@@ -8617,6 +8621,41 @@ class Qwen4TinygradModel:
     }
 
 
+def _quantize_mxfp8_lm_head_to_nvfp4(lm_mxfp8: MXFP8Weight, chunk_rows: int = 16384) -> NVFP4ExpertStack:
+  """Chunk-dequantize an MXFP8 lm_head on GPU and re-quantize to NVFP4 with a single global scale2."""
+  O, I = (int(d) for d in lm_mxfp8.w.shape)
+  dev = lm_mxfp8.w.device
+  assert isinstance(dev, str) and dev.startswith("CUDA")
+  amax = 0.0
+  for r0 in range(0, O, chunk_rows):
+    r1 = min(r0 + chunk_rows, O)
+    dq = dequant_mxfp8_cuda(lm_mxfp8.w[r0:r1].contiguous(), lm_mxfp8.s[r0:r1].contiguous()).realize()
+    chunk_amax = float(dq.abs().max().numpy())
+    if chunk_amax > amax:
+      amax = chunk_amax
+    del dq
+  scale2_val = float(np.float32(amax / (6.0 * 448.0))) if amax > 0.0 else 1.0
+  scale2_t = Tensor(np.array([scale2_val], dtype=np.float32), dtype=dtypes.float32, device=dev).realize()
+
+  w_chunks: list[Tensor] = []
+  s_chunks: list[Tensor] = []
+  for r0 in range(0, O, chunk_rows):
+    r1 = min(r0 + chunk_rows, O)
+    dq = dequant_mxfp8_cuda(lm_mxfp8.w[r0:r1].contiguous(), lm_mxfp8.s[r0:r1].contiguous()).realize()
+    w4_c, s4_c, _ = quantize_nvfp4_cuda(dq, scale2_override=scale2_t)
+    Tensor.realize(w4_c, s4_c)
+    w_chunks.append(w4_c)
+    s_chunks.append(s4_c)
+    del dq
+  w4_cat = w_chunks[0] if len(w_chunks) == 1 else w_chunks[0].cat(*w_chunks[1:], dim=0)
+  s4_cat = s_chunks[0] if len(s_chunks) == 1 else s_chunks[0].cat(*s_chunks[1:], dim=0)
+  w4_d = w4_cat.unsqueeze(0).contiguous()
+  s4_d = s4_cat.unsqueeze(0).contiguous()
+  Tensor.realize(w4_d, s4_d, scale2_t)
+  del w_chunks, s_chunks
+  return NVFP4ExpertStack(w=w4_d, s=s4_d, s2=scale2_t)
+
+
 def load_qwen4_packed(
   packed_dir: str | Path,
   max_context: int = 32768,
@@ -8772,24 +8811,41 @@ def _load_qwen4_packed(
 
   # Final hyper_connection_mixer & LM Head (+ optional NVFP4 draft LM head for fast MTP/DFlash2)
   final_hc = _load_hc("model.language_model.hyper_connection_mixer", has_inject=False)
-  lm_bf16 = _load_bf16("lm_head.weight")
+  lm_head_mxfp8: MXFP8Weight | None = None
+  lm_head_bf16x: tuple[Tensor, Tensor, Tensor, Tensor, int, int] | None = None
+  lm_head_fallback: Tensor | None = None
   lm_head_draft_nvfp4: NVFP4ExpertStack | None = None
-  if need_spec_gpu and draft_lm_head_mode == "nvfp4":
-    t_dlm = time.perf_counter()
-    w4_d, s4_d, s2_d = quantize_nvfp4_cuda(lm_bf16.cast(dtypes.float32))
-    w4_d = w4_d.unsqueeze(0).contiguous()
-    s4_d = s4_d.unsqueeze(0).contiguous()
-    Tensor.realize(w4_d, s4_d, s2_d)
-    lm_head_draft_nvfp4 = NVFP4ExpertStack(w=w4_d, s=s4_d, s2=s2_d)
-    if verbose:
-      print(f"[load] NVFP4 draft LM head quantized on GPU in {(time.perf_counter() - t_dlm)*1e3:.1f} ms", flush=True)
-  if use_bf16x_head:
-    lm_head_bf16x = pack_bf16_to_bf16x(lm_bf16, cfg.vocab_size, cfg.hidden_size)
-    lm_head_fallback = None
-    del lm_bf16
+  if reader.has("lm_head.weight_scale"):
+    lm_head_mxfp8 = _load_mxfp8("lm_head")
+    assert tuple(int(d) for d in lm_head_mxfp8.w.shape) == (cfg.vocab_size, cfg.hidden_size), (
+      f"Unexpected MXFP8 lm_head.weight shape {lm_head_mxfp8.w.shape}"
+    )
+    assert tuple(int(d) for d in lm_head_mxfp8.s.shape) == (cfg.vocab_size, cfg.hidden_size // 32), (
+      f"Unexpected MXFP8 lm_head.weight_scale shape {lm_head_mxfp8.s.shape}"
+    )
+    if need_spec_gpu and draft_lm_head_mode == "nvfp4":
+      t_dlm = time.perf_counter()
+      lm_head_draft_nvfp4 = _quantize_mxfp8_lm_head_to_nvfp4(lm_head_mxfp8)
+      if verbose:
+        print(f"[load] NVFP4 draft LM head quantized from MXFP8 on GPU in {(time.perf_counter() - t_dlm)*1e3:.1f} ms", flush=True)
   else:
-    lm_head_bf16x = None
-    lm_head_fallback = lm_bf16
+    lm_bf16 = _load_bf16("lm_head.weight")
+    if need_spec_gpu and draft_lm_head_mode == "nvfp4":
+      t_dlm = time.perf_counter()
+      w4_d, s4_d, s2_d = quantize_nvfp4_cuda(lm_bf16.cast(dtypes.float32))
+      w4_d = w4_d.unsqueeze(0).contiguous()
+      s4_d = s4_d.unsqueeze(0).contiguous()
+      Tensor.realize(w4_d, s4_d, s2_d)
+      lm_head_draft_nvfp4 = NVFP4ExpertStack(w=w4_d, s=s4_d, s2=s2_d)
+      if verbose:
+        print(f"[load] NVFP4 draft LM head quantized on GPU in {(time.perf_counter() - t_dlm)*1e3:.1f} ms", flush=True)
+    if use_bf16x_head:
+      lm_head_bf16x = pack_bf16_to_bf16x(lm_bf16, cfg.vocab_size, cfg.hidden_size)
+      lm_head_fallback = None
+      del lm_bf16
+    else:
+      lm_head_bf16x = None
+      lm_head_fallback = lm_bf16
 
   # Load 40 decoder layers
   layers: list[DecoderLayerWeights] = []
@@ -8955,6 +9011,7 @@ def _load_qwen4_packed(
     final_hc=final_hc,
     lm_head_bf16x=lm_head_bf16x,
     lm_head_bf16_fallback=lm_head_fallback,
+    lm_head_mxfp8=lm_head_mxfp8,
     ple_storage=ple_storage,
     ple_meta=ple_meta,
     device=device,

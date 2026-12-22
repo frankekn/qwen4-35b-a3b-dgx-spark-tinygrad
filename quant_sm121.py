@@ -284,6 +284,35 @@ extern "C" __global__ void __launch_bounds__(256) quant_mxfp8_w_kernel(
 """
 
 
+_DEQUANT_MXFP8_WEIGHT_SRC = r"""
+#include <cuda_fp8.h>
+
+__device__ __forceinline__ float e4m3_signed_to_f32(unsigned char b) {
+  __nv_fp8_e4m3 f;
+  *reinterpret_cast<unsigned char*>(&f) = b;
+  return (float)f;
+}
+
+extern "C" __global__ void __launch_bounds__(256) dequant_mxfp8_w_kernel(
+    float* __restrict__ w_f32,
+    const unsigned char* __restrict__ w_u8,
+    const unsigned char* __restrict__ s_u8,
+    const int* __restrict__ n_blocks_ptr) {
+  int n_blocks = n_blocks_ptr[0];
+  int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= n_blocks) return;
+  unsigned char sc_code = s_u8[b];
+  float sc = (sc_code == 255u) ? __int_as_float(0x7fc00000) : ldexpf(1.0f, (int)sc_code - 127);
+  const unsigned char* src = w_u8 + (size_t)b * 32;
+  float* dst = w_f32 + (size_t)b * 32;
+  #pragma unroll
+  for (int i = 0; i < 32; i++) {
+    dst[i] = e4m3_signed_to_f32(src[i]) * sc;
+  }
+}
+"""
+
+
 def quantize_nvfp4_cuda(w_f32: Tensor, scale2_override: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
   """Quantize a 2D [O, K] FP32/BF16 CUDA Tensor to NVFP4 (w_u8, s_u8, scale2_f32) on GB10."""
   assert w_f32.ndim == 2 and int(w_f32.shape[1]) % 16 == 0, f"bad shape {w_f32.shape}"
@@ -343,8 +372,36 @@ def quantize_mxfp8_cuda(w_f32: Tensor) -> tuple[Tensor, Tensor]:
   return res[0], res[1]
 
 
+def dequant_mxfp8_cuda(w_u8: Tensor, s_u8: Tensor) -> Tensor:
+  """Dequantize a 2D [O, K] MXFP8 CUDA Tensor (w_u8, s_u8) to [O, K] float32 on GB10."""
+  assert w_u8.ndim == 2 and int(w_u8.shape[1]) % 32 == 0, f"bad MXFP8 weight shape {w_u8.shape}"
+  O, K = int(w_u8.shape[0]), int(w_u8.shape[1])
+  assert tuple(int(d) for d in s_u8.shape) == (O, K // 32), f"bad MXFP8 scale shape {s_u8.shape} for weight {w_u8.shape}"
+  device = w_u8.device
+  assert isinstance(device, str) and device.startswith("CUDA")
+  w_c = _as_contig(w_u8, dtypes.uint8)
+  s_c = _as_contig(s_u8, dtypes.uint8)
+  n_blocks = O * (K // 32)
+  n_blocks_t = Tensor([n_blocks], dtype=dtypes.int32, device=device).contiguous()
+  g0 = ceildiv(n_blocks, 256)
+  name = "dequant_mxfp8_w_kernel"
+  lib = _compile_cuda_fp4(device, name, _DEQUANT_MXFP8_WEIGHT_SRC)
+
+  w_f32_out = Tensor.empty((O, K), dtype=dtypes.float32, device=device)
+  est = Estimates(ops=O * K * 2, mem=O * (K + K // 32) + O * K * 4)
+
+  def fxn(*uops: UOp) -> UOp:
+    lidx = UOp.special(256, "lidx0")
+    gidx0 = UOp.special(g0, "gidx0")
+    sink = UOp.sink(*(u.base for u in uops), lidx, gidx0, arg=KernelInfo(name=name, estimates=est))
+    return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=_DEQUANT_MXFP8_WEIGHT_SRC), UOp(Ops.BINARY, arg=lib)))
+
+  return w_f32_out.custom_kernel(w_c, s_c, n_blocks_t, fxn=fxn)[0]
+
+
 def get_quant_kernel_sources() -> dict[str, str]:
   return {
     "quant_nvfp4_w_kernel": _QUANT_NVFP4_WEIGHT_SRC,
     "quant_mxfp8_w_kernel": _QUANT_MXFP8_WEIGHT_SRC,
+    "dequant_mxfp8_w_kernel": _DEQUANT_MXFP8_WEIGHT_SRC,
   }

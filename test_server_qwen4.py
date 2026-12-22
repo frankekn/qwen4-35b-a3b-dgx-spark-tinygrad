@@ -46,6 +46,7 @@ from server_qwen4 import (
   create_http_server,
   normalize_reasoning_effort,
   serve_http_until_exit,
+  strip_pi_model_section_from_messages,
 )
 from test_batch_multiway_qwen4 import _build_synthetic_4l
 from test_dflash2_qwen4 import _make_synth_dflash2_dir
@@ -3136,6 +3137,264 @@ class TestQwen4ServerHTTP(unittest.TestCase):
       ):
         srv_mod.main()
       m_term_main.assert_called_once_with(disable_future=exp_disable)
+
+  def test_15_strip_pi_model_section_opt_in_and_telemetry(self):
+    model_sec_id = (
+      "<model>\n"
+      "You are powered by the model qwen4-35b-a3b (FP4-Local DGX Spark TinyGrad) "
+      "(id: qwen4-35b-a3b, provider: local-qwen4-tinygrad).\n"
+      "</model>"
+    )
+    model_sec_same = (
+      "<model>\n"
+      "You are powered by the model qwen4-35b-a3b (provider: local-qwen4-tinygrad).\n"
+      "</model>"
+    )
+
+    # 1. Exact parity with pi 1.9.0 prompt across placements, formats, roles, and non-mutation
+    base_sys = "<docs>\nPi docs\n</docs>\n\n<cwd>\n/work\n</cwd>"
+    mid_sys = f"<docs>\nPi docs\n</docs>\n\n{model_sec_id}\n\n<cwd>\n/work\n</cwd>"
+    msgs_mid = [{"role": "system", "content": mid_sys}, {"role": "user", "content": "hi"}]
+    out_mid, n_mid = strip_pi_model_section_from_messages(msgs_mid)
+    self.assertEqual(n_mid, 1)
+    self.assertEqual(out_mid[0]["content"], base_sys)
+    self.assertEqual(msgs_mid[0]["content"], mid_sys)
+    self.assertIsNot(out_mid, msgs_mid)
+    self.assertIsNot(out_mid[0], msgs_mid[0])
+
+    # Start placement (name == id), end placement, and developer role
+    out_start, n_start = strip_pi_model_section_from_messages(
+      [{"role": "developer", "content": f"{model_sec_same}\n\n<cwd>\n/work\n</cwd>"}]
+    )
+    self.assertEqual((n_start, out_start[0]["content"]), (1, "<cwd>\n/work\n</cwd>"))
+
+    out_end, n_end = strip_pi_model_section_from_messages(
+      [{"role": "system", "content": f"<docs>\nPi docs\n</docs>\n\n{model_sec_same}"}]
+    )
+    self.assertEqual((n_end, out_end[0]["content"]), (1, "<docs>\nPi docs\n</docs>"))
+
+    out_only, n_only = strip_pi_model_section_from_messages(
+      [{"role": "system", "content": model_sec_same}]
+    )
+    self.assertEqual((n_only, out_only[0]["content"]), (1, ""))
+
+    # Multipart content list
+    mp_msg = {
+      "role": "system",
+      "content": [
+        {"type": "text", "text": mid_sys},
+        {"type": "text", "text": "untouched"},
+      ],
+    }
+    mp_orig = mp_msg["content"][0]["text"]
+    out_mp, n_mp = strip_pi_model_section_from_messages([mp_msg])
+    self.assertEqual(n_mp, 1)
+    self.assertEqual(out_mp[0]["content"][0]["text"], base_sys)
+    self.assertEqual(out_mp[0]["content"][1]["text"], "untouched")
+    self.assertEqual(mp_msg["content"][0]["text"], mp_orig)
+    self.assertIs(out_mp[0]["content"][1], mp_msg["content"][1])
+
+    # 2. Negative cases: non-system roles and custom <model> tags are untouched
+    for role in ("user", "assistant", "tool"):
+      src = [{"role": role, "content": f"keep\n\n{model_sec_id}\n\nend"}]
+      res, n_res = strip_pi_model_section_from_messages(src)
+      self.assertEqual(n_res, 0)
+      self.assertIs(res, src)
+    custom_sys = [{"role": "system", "content": "<docs>\nx\n</docs>\n\n<model>\ncustom\n</model>\n\n<cwd>\n/\n</cwd>"}]
+    res_custom, n_custom = strip_pi_model_section_from_messages(custom_sys)
+    self.assertEqual(n_custom, 0)
+    self.assertIs(res_custom, custom_sys)
+
+    # Empty fields rejected; nested valid block stripped cleanly; repeated delimiters stay O(N)
+    for bad_line in (
+      "You are powered by the model  (id: a, provider: b).",
+      "You are powered by the model a (id: , provider: b).",
+      "You are powered by the model a (id: a, provider: ).",
+      "You are powered by the model a (provider: ).",
+    ):
+      bad_msgs = [{"role": "system", "content": f"<model>\n{bad_line}\n</model>"}]
+      res_bad, n_bad = strip_pi_model_section_from_messages(bad_msgs)
+      self.assertEqual(n_bad, 0, bad_line)
+      self.assertIs(res_bad, bad_msgs)
+
+    nested_msgs = [{"role": "system", "content": f"<model>\n{model_sec_same}\n\n<cwd>\n/\n</cwd>"}]
+    res_nest, n_nest = strip_pi_model_section_from_messages(nested_msgs)
+    self.assertEqual(n_nest, 1)
+    self.assertEqual(res_nest[0]["content"], "<model>\n<cwd>\n/\n</cwd>")
+
+    # Embedded delimiter tokens inside model name still match deterministically
+    delim_name = (
+      "<model>\n"
+      "You are powered by the model foo (provider: inner) (id: foo, provider: bar).\n"
+      "</model>"
+    )
+    res_delim, n_delim = strip_pi_model_section_from_messages(
+      [{"role": "system", "content": f"<docs>\nx\n</docs>\n\n{delim_name}"}]
+    )
+    self.assertEqual((n_delim, res_delim[0]["content"]), (1, "<docs>\nx\n</docs>"))
+
+    # Long malformed delimiter-heavy input (previously cubic regex backtracking) completes fast
+    malformed = "<model>\nYou are powered by the model " + ("a (id: a, provider: " * 5000) + "tail\n</model>"
+    t_dos = time.perf_counter()
+    res_dos, n_dos = strip_pi_model_section_from_messages([{"role": "system", "content": malformed}])
+    elapsed_dos = time.perf_counter() - t_dos
+    self.assertEqual(n_dos, 0)
+    self.assertLess(elapsed_dos, 0.5, f"pi model filter too slow on malformed input: {elapsed_dos:.3f}s")
+    self.assertEqual(res_dos[0]["content"], malformed)
+
+    # 3. Live synthetic HTTP parity & telemetry (default OFF vs opt-in ON)
+    tok = _build_synthetic_tokenizer(1024)
+    eot_id = tok.eot_id
+
+    class _StubModel:
+      def __init__(self):
+        self.cfg = type("Cfg", (), {"max_context": 1024, "vocab_size": 1024})()
+        self.batch_size = 1
+        self.prefill_chunk_size = 64
+        self.kv_format = "fp16"
+        self.use_device_accept = True
+        self.device = Device.DEFAULT
+        self.vision = None
+        self.mtp = None
+        self.mtp_k = 0
+        self.t_v = 1
+        self.dflash2 = None
+        self.ple_storage = None
+        self.ple_meta = None
+        self._compact_decode_runners: dict = {}
+        self._batch_mtp_runners: dict = {}
+        self._gdn_commit_graphs: dict = {}
+        self._dflash2_verify_runners: dict = {}
+        self._prefill_runner = None
+        self._decode_runner = None
+        self.seq_positions = [0]
+        self.token_histories = [[]]
+        self._mtp_active_slots = [False]
+        self._dflash2_active_slots = [False]
+        self._mtp_slots = [0]
+        self._mtp_prev_emitted_slots = [[]]
+        self._slot_rope_dirty = [False]
+        self._slot_last_hyper_x = [None]
+
+      def reset(self, batch_size: int) -> None:
+        self.batch_size = batch_size
+
+      def _sync_cuda_safe(self) -> None:
+        pass
+
+      def _reset_slot_rope(self, _slot: int) -> None:
+        pass
+
+      def prefill_slot(self, slot: int, prompt_ids: list[int], **_kw) -> Tensor:
+        self.seq_positions[slot] = len(prompt_ids)
+        self.token_histories[slot] = list(prompt_ids)
+        lg = np.full((1024,), -20.0, dtype=np.float32)
+        lg[eot_id] = 20.0
+        return Tensor(lg)
+
+      def prefill_slot_one_chunk(self, slot: int, prompt_ids: list[int], offset: int, **_kw):
+        nxt = min(len(prompt_ids), offset + self.prefill_chunk_size)
+        self.seq_positions[slot] = nxt
+        if nxt >= len(prompt_ids):
+          lg = np.full((1024,), -20.0, dtype=np.float32)
+          lg[eot_id] = 20.0
+          return nxt, Tensor(lg)
+        return nxt, None
+
+      def decode_slots_batch_step(self, slot_ids: list[int], _token_ids: list[int], **_kw):
+        for s in slot_ids:
+          self.seq_positions[s] += 1
+        tv = np.full((len(slot_ids), 64), -20.0, dtype=np.float32)
+        ti = np.zeros((len(slot_ids), 64), dtype=np.int32)
+        tv[:, 0] = 30.0
+        ti[:, 0] = eot_id
+        return [eot_id for _ in slot_ids], (tv, ti), None
+
+      def close(self) -> None:
+        pass
+
+    def _run_http_case(strip_enabled: bool):
+      eng = Qwen4ServerEngine(
+        _StubModel(),  # type: ignore[arg-type]
+        tok,
+        model_alias="pi-strip-test",
+        max_batch=1,
+        use_mtp=False,
+        use_dflash2=False,
+        max_checkpoints=0,
+        max_checkpoint_gb=0.0,
+        strip_pi_model_section=strip_enabled,
+      )
+      eng.start()
+      srv = create_http_server("127.0.0.1", 0, eng)
+      port = int(srv.server_address[1])
+      th = threading.Thread(target=srv.serve_forever, daemon=True)
+      th.start()
+      try:
+        def _req(method: str, path: str, payload: dict | None = None) -> dict:
+          conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+          try:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else None
+            hdrs = {"Content-Type": "application/json"} if body is not None else {}
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200, raw)
+            return json.loads(raw)
+          finally:
+            conn.close()
+
+        r_base = _req("POST", "/v1/chat/completions", {
+          "model": "pi-strip-test",
+          "messages": [{"role": "system", "content": base_sys}, {"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          "temperature": 0.0,
+        })
+        r_with = _req("POST", "/v1/chat/completions", {
+          "model": "pi-strip-test",
+          "messages": [{"role": "system", "content": mid_sys}, {"role": "user", "content": "hi"}],
+          "max_tokens": 4,
+          "temperature": 0.0,
+        })
+        health = _req("GET", "/health")
+        return r_base, r_with, health
+      finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5.0)
+        eng.close()
+
+    # Default OFF preserves <model>
+    off_base, off_with, off_health = _run_http_case(False)
+    self.assertFalse(off_health["strip_pi_model_section"])
+    self.assertEqual(off_health["metrics"]["pi_model_section_stripped"], 0)
+    self.assertGreater(off_with["usage"]["prompt_tokens"], off_base["usage"]["prompt_tokens"])
+    self.assertNotIn("pi_model_section_stripped", off_with["timings"])
+
+    # Opt-in ON strips <model> to exact pi 1.9.0 prompt_tokens and records telemetry
+    on_base, on_with, on_health = _run_http_case(True)
+    self.assertTrue(on_health["strip_pi_model_section"])
+    self.assertEqual(on_health["metrics"]["pi_model_section_stripped"], 1)
+    self.assertEqual(on_with["usage"]["prompt_tokens"], on_base["usage"]["prompt_tokens"])
+    self.assertNotIn("pi_model_section_stripped", on_base["timings"])
+    self.assertIs(on_with["timings"].get("pi_model_section_stripped"), True)
+
+    # 4. serve.sh env-to-CLI wiring
+    repo_dir = Path(__file__).resolve().parent
+    serve_defs = (repo_dir / "serve.sh").read_text(encoding="utf-8").split('\ncmd="${1:-run}"', 1)[0]
+    for env_val, expect_flag in (("0", False), ("1", True)):
+      env = {**os.environ, "MODEL": str(repo_dir), "STRIP_PI_MODEL_SECTION": env_val}
+      proc = subprocess.run(
+        ["bash", "-c", f'{serve_defs}\nbuild_cmd\nprintf "%s\\n" "${{SERVER_CMD[@]}}"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+      )
+      self.assertEqual(proc.returncode, 0, proc.stderr)
+      lines = proc.stdout.splitlines()
+      self.assertEqual("--strip-pi-model-section" in lines, expect_flag, proc.stdout)
 
 
 if __name__ == "__main__":

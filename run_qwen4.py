@@ -43,12 +43,22 @@ def main() -> None:
   ap.add_argument("--dflash2", type=Path, default=None, help="Path to standalone DFlash2 drafter directory")
   ap.add_argument("--dflash2-fmt", choices=("mxfp8", "bf16"), default="mxfp8", help="DFlash2 projection weight format")
   ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
+  ap.add_argument("--dflash2-sched", choices=("adaptive", "conf"), default="adaptive", help="DFlash2 T_v scheduler: EMA adaptive (default) or opt-in per-step confidence")
   ap.add_argument("--dflash2-tree", action="store_true", default=False, help="Enable lossless T_v=8 probability-guided tree verification for DFlash2")
   ap.add_argument("--draft-lm-head", choices=("nvfp4", "bf16x"), default="nvfp4")
   ap.add_argument("--kv-format", choices=("fp16", "nvfp4"), default="fp16")
   ap.add_argument("--no-device-accept", action="store_true", default=False, help="Disable GPU device-resident DFlash2 acceptance")
   ap.add_argument("--verify-moe", choices=("grouped", "ungrouped"), default="grouped")
   args = ap.parse_args()
+  env_sched = os.environ.get("QWEN4_DFLASH2_SCHED", "").strip().lower()
+  want_conf = (args.dflash2_sched == "conf") or (args.dflash2_sched == "adaptive" and env_sched in ("conf", "deepinfer"))
+  if want_conf:
+    if args.dflash2 is None:
+      ap.error("--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf requires --dflash2")
+    if args.dflash2_tree:
+      ap.error("--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf cannot be combined with --dflash2-tree")
+    if args.no_adaptive_tv:
+      ap.error("--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf cannot be combined with --no-adaptive-tv")
 
   mi0 = read_meminfo_gib()
   print(f"[sys] before load: VRAM={_gpu_vram_mib()} | MemAvail={mi0.get('MemAvailable', 0):.2f} GiB | Cached={mi0.get('Cached', 0):.2f} GiB", flush=True)
@@ -82,6 +92,7 @@ def main() -> None:
         return model.generate_dflash2(
           ids, max_new_tokens=mt, stop_ids=stop_ids,
           adaptive_tv=not args.no_adaptive_tv, tree_mode=args.dflash2_tree,
+          conf_sched=want_conf,
         )
       return (
         model.generate_mtp(ids, max_new_tokens=mt, stop_ids=stop_ids)
@@ -93,7 +104,7 @@ def main() -> None:
         t_tag = ", tree=True" if res.get("tree_mode") else ""
         return (
           f"prefill={res['prefill_tok_s']:.1f} tok/s ({res['prefill_s']*1e3:.1f} ms) | "
-          f"DFlash2(B={res['block_size']}{t_tag}, tv4={res['tv4_steps']}/tv8={res['tv8_steps']}) steady={res['decode_steady_tok_s']:.2f} tok/s "
+          f"DFlash2(B={res['block_size']}{t_tag}, tv4={res['tv4_steps']}/tv6={res.get('tv6_steps', 0)}/tv8={res['tv8_steps']}) steady={res['decode_steady_tok_s']:.2f} tok/s "
           f"(avg_acc={res['steady_avg_accepted']:.2f}/{res['dflash2_depth']}, avg_emit={res['steady_avg_emitted']:.2f}, "
           f"draft+ci={res['draft_ms']:.2f} ms, ple={res['ple_overlap_ms']:.2f} ms, "
           f"vpost={res['verify_post_ms']:.2f} ms, step={res['step_ms']:.2f} ms med={res['step_med_ms']:.2f} ms) | "

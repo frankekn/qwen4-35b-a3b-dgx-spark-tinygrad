@@ -23854,6 +23854,7 @@ def cuda_dflash2_top16_select(
     vocab_size: int = 248320, cap: float = 0.0, depth: int = 7,
     walks_buf: Tensor | None = None, chances_buf: Tensor | None = None,
     cand_ids_buf: Tensor | None = None, cand_probs_buf: Tensor | None = None,
+    cand_buf: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
   d_i = int(depth)
   R, v_pad = int(logits_f32.shape[0]), int(logits_f32.shape[1])
@@ -23883,7 +23884,24 @@ def cuda_dflash2_top16_select(
     return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR, src=(*sink.src, sink)), UOp(Ops.SOURCE, arg=sp), UOp(Ops.BINARY, arg=lib_p)))
 
   res_p = pv.custom_kernel(pi, lg_c, fxn=fxn_p)
-  cand = Tensor.empty((R, 32), dtype=dtypes.int32, device=dev)
+  if cand_buf is not None:
+    cand_shape = tuple(int(d) for d in cand_buf.shape)
+    cand_u = cand_buf.uop
+    while cand_u.op is Ops.RESHAPE and cand_u.src:
+      cand_u = cand_u.src[0]
+    cand_base_ok = (
+      cand_u.op in (Ops.BUFFER, Ops.AFTER, Ops.PARAM, Ops.ALLOC)
+      and all(isinstance(d, int) for d in cand_u.shape)
+      and int(math.prod(cand_u.shape)) == R * 32
+    )
+    if cand_shape != (R, 32) or cand_buf.dtype != dtypes.int32 or cand_buf.device != dev or not cand_base_ok:
+      raise ValueError(
+        f"cand_buf must be contiguous int32 {(R, 32)} on {dev}, "
+        f"got shape={cand_shape} dtype={cand_buf.dtype} device={cand_buf.device} op={cand_buf.uop.op} base_op={cand_u.op}"
+      )
+    cand = cand_buf
+  else:
+    cand = Tensor.empty((R, 32), dtype=dtypes.int32, device=dev)
   est_m = Estimates(ops=R * chunks * 256, mem=R * chunks * 128)
 
   def fxn_m(cu: UOp, pvu: UOp, piu: UOp) -> UOp:

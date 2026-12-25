@@ -19,6 +19,7 @@ MTP_K="${MTP_K:-2}"
 DFLASH2="${QWEN4_DFLASH2_DIR:-${DFLASH2:-}}"
 DFLASH2_FMT="${DFLASH2_FMT:-mxfp8}"
 ADAPTIVE_TV="${ADAPTIVE_TV:-1}"
+DFLASH2_SCHED="${DFLASH2_SCHED:-}"
 DFLASH2_TREE="${DFLASH2_TREE:-0}"
 DRAFT_LM_HEAD="${DRAFT_LM_HEAD:-nvfp4}"
 KV_FORMAT="${KV_FORMAT:-fp16}"
@@ -140,8 +141,18 @@ build_cmd() {
     if [[ "$ADAPTIVE_TV" == "0" ]]; then
       SERVER_CMD+=(--no-adaptive-tv)
     fi
+    if [[ -n "$DFLASH2_SCHED" ]]; then
+      SERVER_CMD+=(--dflash2-sched "$DFLASH2_SCHED")
+    fi
     if [[ "$DFLASH2_TREE" == "1" ]]; then
       SERVER_CMD+=(--dflash2-tree)
+    fi
+  else
+    local sched_req="${DFLASH2_SCHED:-${QWEN4_DFLASH2_SCHED:-}}"
+    sched_req="${sched_req,,}"
+    if [[ "$sched_req" == "conf" || "$sched_req" == "deepinfer" ]]; then
+      echo "error: DFLASH2_SCHED=$sched_req requires DFLASH2 / QWEN4_DFLASH2_DIR to be set" >&2
+      exit 1
     fi
   fi
 }

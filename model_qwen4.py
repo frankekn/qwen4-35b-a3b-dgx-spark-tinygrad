@@ -144,7 +144,7 @@ from cuda_runtime import (
   _supports_sm12x_block_scaled_mma,
   validate_cuda_runtime_env,
 )
-from dflash2_qwen4 import DFlash2Qwen4Drafter
+from dflash2_qwen4 import DFlash2ConfidenceController, DFlash2Qwen4Drafter
 from ple_nvme import PLEPrefetcher, PLEStorage, batch_row_ids, batch_tree_row_ids
 from prefix_radix import RadixPrefixCache
 from quant_sm121 import dequant_mxfp8_cuda, quantize_mxfp8_cuda, quantize_nvfp4_cuda
@@ -7448,16 +7448,22 @@ class Qwen4TinygradModel:
     params: dict[str, Any] | None = None,
     sync_commit: bool = False,
     tree_mode: bool = False,
+    conf_controller: Any | None = None,
   ) -> tuple[list[int], int, dict[str, float]]:
     """Run one lossless DFlash2 draft + verify + commit step on `slot` (supports greedy, Top-64, and full-logits sampling)."""
     assert self.dflash2 is not None and 0 <= slot < self.batch_size
     df = self.dflash2
     tree_mode = bool(tree_mode)
+    is_conf = bool(conf_controller is not None and getattr(conf_controller, "is_confidence_mode", False))
+    if conf_controller is not None and tree_mode:
+      raise ValueError("conf_controller cannot be combined with tree_mode=True")
     if tree_mode:
       assert df.block_size == 8 and self.t_v >= 8
       cur_tv = 8 if int(cur_tv) not in (4, 8) else int(cur_tv)
     else:
       assert cur_tv in (4, 6, df.block_size) and cur_tv <= self.t_v
+    draft_tv = int(cur_tv)
+    max_tv = int(cur_tv)
     anchor = int(self.seq_positions[slot])
     assert anchor + cur_tv <= self.cfg.max_context, (
       f"Slot {slot} exceeded max_context={self.cfg.max_context} (pos={anchor}, cur_tv={cur_tv})"
@@ -7524,7 +7530,7 @@ class Qwen4TinygradModel:
       if not gdn_prep:
         gp_m, cb_i = self._prepare_gdn_verify_meta([slot], [slot], [anchor])
         gdn_prep.append((gp_m, cb_i))
-        if v_runner is not None:
+        if (not is_conf) and v_runner is not None:
           v_runner.prepare_meta([slot], [anchor], [prev_slot], gdn_prev_meta=gp_m)
           if is_res_ple and ple_b1_prev is not None:
             v_runner.prepare_ple_prev(ple_b1_prev)
@@ -7534,7 +7540,8 @@ class Qwen4TinygradModel:
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=[slot], prev_arr=ple_b1_prev)
 
     can_chain_full = bool(
-      is_native_draft
+      (not is_conf)
+      and is_native_draft
       and can_dev_acc
       and is_res_ple
       and v_runner is not None
@@ -7567,9 +7574,11 @@ class Qwen4TinygradModel:
       v_runner.prepare_accept_params(prepacked_acc_params_b1)
 
     draft_kw: dict[str, Any] = (
-      {"max_tv": cur_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
+      {"max_tv": draft_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
       if is_native_draft else {}
     )
+    if is_conf and is_native_draft:
+      draft_kw["capture_margins"] = True
     if can_chain_full:
       assert v_runner is not None and v_runner._d_cand is not None and v_runner.gexec_verify_pre is not None
       draft_kw["chain_vpre_dst"] = (v_runner._d_cand, v_runner._hc_nb, v_runner.gexec_verify_pre)
@@ -7585,12 +7594,33 @@ class Qwen4TinygradModel:
         walks = df.draft_blocks(
           [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=False, **draft_kw,
         )
+      elif is_conf and can_dev_acc:
+        walks = df.draft_blocks(
+          [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=False, **draft_kw,
+        )
       else:
         walks, chances_np, cids_np, cprobs_np = df.draft_blocks(
           [slot], [int(pending_tok)], [anchor], [temperature], [draft_seed], return_proposal=True, **draft_kw,
         )
     else:
       walks = df.draft_blocks([slot], [int(pending_tok)], [anchor], [0.0], [0], **draft_kw)
+    slot_mode_b1 = "sampled" if temperature > 1e-6 else "greedy"
+    margins_b1 = getattr(df, "last_draft_margins", None) if is_conf else None
+    if is_conf and max_tv > 4 and margins_b1 is not None:
+      cur_tv = int(conf_controller.choose_tv(
+        margins_b1, [slot_mode_b1], max_tv=max_tv, batch_size=1, max_context=anchor,
+      ))
+    if is_conf and cur_tv != draft_tv:
+      if self.use_cuda_graph:
+        v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(1, t_v=cur_tv)
+        if can_dev_acc:
+          acc_graph = self._ensure_dflash2_accept_graph(1, cur_tv)
+          if temperature > 0.0:
+            df.copy_draft_proposal_slice_dev(1, draft_tv - 1, cur_tv - 1)
+      if cids_np is not None:
+        cids_np = np.ascontiguousarray(cids_np[:, : cur_tv - 1])
+      if cprobs_np is not None:
+        cprobs_np = np.ascontiguousarray(cprobs_np[:, : cur_tv - 1])
     if can_chain_full:
       cand_arr = np.empty((0, cur_tv), dtype=np.int32)
     elif cur_tv == walks.shape[1] and walks.dtype == np.int32 and walks.flags.c_contiguous:
@@ -7660,12 +7690,19 @@ class Qwen4TinygradModel:
       elif self._gdn_step_caches:
         self._gdn_pending[slot] = (anchor, n_keep, 0, cur_bank, -1)
       ti1 = time.perf_counter()
+      if is_conf:
+        conf_controller.record_step(
+          slot_modes=[slot_mode_b1], pos=anchor, batch_size=1, T_v=cur_tv,
+          margins_per_slot=margins_b1, accepted_counts=[n_acc],
+          draft_ms=(ts1 - ts0) * 1e3, verify_ms=(ti1 - ts1) * 1e3,
+        )
       return emitted, n_acc, {
         "draft_s": ts1 - ts0,
         "ple_overlap_s": v_timing["ple_overlap_s"],
         "verify_post_s": v_timing["verify_post_s"],
         "ingest_s": ti1 - ti0,
         "step_s": ti1 - ts0,
+        "cur_tv": float(cur_tv),
       }
 
     if self.use_cuda_graph:
@@ -7790,6 +7827,12 @@ class Qwen4TinygradModel:
       self._gdn_pending[slot] = (anchor, n_keep, 0, cur_bank, -1)
     df.ingest_taps(slot, v_taps_buf, anchor, n_keep, src_batch_idx=0, sync=do_sync)
     ti1 = time.perf_counter()
+    if is_conf:
+      conf_controller.record_step(
+        slot_modes=[slot_mode_b1], pos=anchor, batch_size=1, T_v=cur_tv,
+        margins_per_slot=margins_b1, accepted_counts=[n_acc],
+        draft_ms=(ts1 - ts0) * 1e3, verify_ms=(ti1 - ts1) * 1e3,
+      )
 
     return emitted, n_acc, {
       "draft_s": ts1 - ts0,
@@ -7797,6 +7840,7 @@ class Qwen4TinygradModel:
       "verify_post_s": vpost_s,
       "ingest_s": ti1 - ti0,
       "step_s": ti1 - ts0,
+      "cur_tv": float(cur_tv),
     }
 
   def dflash2_decode_batch_step(
@@ -7808,6 +7852,7 @@ class Qwen4TinygradModel:
     params_by_slot: dict[int, dict[str, Any]] | None = None,
     sync_commit: bool = False,
     tree_mode: bool = False,
+    conf_controller: Any | None = None,
   ) -> tuple[dict[int, list[int]], dict[int, int], dict[str, float]]:
     """Run one lossless Multi-Way Batched DFlash2 draft + verify + commit step across active slots (B_eff in {1, 2, 3, batch_size})."""
     assert self.dflash2 is not None
@@ -7815,11 +7860,16 @@ class Qwen4TinygradModel:
     n_act = len(slot_ids)
     assert 1 <= n_act <= self.batch_size and len(pending_toks) == n_act
     tree_mode = bool(tree_mode)
+    is_conf = bool(conf_controller is not None and getattr(conf_controller, "is_confidence_mode", False))
+    if conf_controller is not None and tree_mode:
+      raise ValueError("conf_controller cannot be combined with tree_mode=True")
     if tree_mode:
       assert df.block_size == 8 and self.t_v >= 8
       cur_tv = 8 if int(cur_tv) not in (4, 8) else int(cur_tv)
     else:
       assert cur_tv in (4, 6, df.block_size) and cur_tv <= self.t_v
+    draft_tv = int(cur_tv)
+    max_tv = int(cur_tv)
     for sid in slot_ids:
       assert 0 <= sid < self.batch_size
       assert int(self.seq_positions[sid]) + cur_tv <= self.cfg.max_context, (
@@ -7924,7 +7974,7 @@ class Qwen4TinygradModel:
       if not gdn_prep:
         gp_m, cb_i = self._prepare_gdn_verify_meta(slot_ids, padded_sids, padded_anchors)
         gdn_prep.append((gp_m, cb_i))
-        if v_runner is not None:
+        if (not is_conf) and v_runner is not None:
           v_runner.prepare_meta(padded_sids, padded_anchors, padded_prev_slots, gdn_prev_meta=gp_m)
           if is_res_ple and ple_prev_arr is not None:
             v_runner.prepare_ple_prev(ple_prev_arr)
@@ -7934,7 +7984,8 @@ class Qwen4TinygradModel:
         pend_ok = self._lookup_ple_into(pend_arr, pend_buf, slot_ids=padded_sids, prev_arr=ple_prev_arr)
 
     can_chain_full = bool(
-      is_native_draft
+      (not is_conf)
+      and is_native_draft
       and can_dev_acc
       and is_res_ple
       and n_pad == 0
@@ -7965,9 +8016,11 @@ class Qwen4TinygradModel:
       v_runner.prepare_accept_params(prepacked_acc_params)
 
     draft_kw: dict[str, Any] = (
-      {"max_tv": cur_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
+      {"max_tv": draft_tv, "on_gpu_launched": (None if can_chain_full else _on_draft_launched), "copy_outputs": False}
       if is_native_draft else {}
     )
+    if is_conf and is_native_draft:
+      draft_kw["capture_margins"] = True
     if can_chain_full:
       assert v_runner is not None and v_runner._d_cand is not None and v_runner.gexec_verify_pre is not None
       draft_kw["chain_vpre_dst"] = (v_runner._d_cand, v_runner._hc_nb, v_runner.gexec_verify_pre)
@@ -7984,7 +8037,7 @@ class Qwen4TinygradModel:
           or not (1 <= int(p_r.get("top_k", 0)) <= top_k_lim)
           for p_r in slot_params
         )
-      if can_chain_full:
+      if can_chain_full or (is_conf and can_dev_acc):
         walks = df.draft_blocks(
           padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, return_proposal=False, **draft_kw,
         )
@@ -7994,6 +8047,25 @@ class Qwen4TinygradModel:
         )
     else:
       walks = df.draft_blocks(padded_sids, padded_pends, padded_anchors, padded_temps, padded_seeds, **draft_kw)
+    slot_modes_act = ["sampled" if float(padded_temps[r]) > 1e-6 else "greedy" for r in range(n_act)]
+    max_anchor_act = max(padded_anchors[:n_act]) if n_act > 0 else 0
+    margins_raw = getattr(df, "last_draft_margins", None) if is_conf else None
+    margins_act = margins_raw[:n_act] if (margins_raw is not None and len(margins_raw) >= n_act) else None
+    if is_conf and max_tv > 4 and margins_act is not None:
+      cur_tv = int(conf_controller.choose_tv(
+        margins_act, slot_modes_act, max_tv=max_tv, batch_size=b_eff, max_context=max_anchor_act,
+      ))
+    if is_conf and cur_tv != draft_tv:
+      if self.use_cuda_graph:
+        v_runner, vpre_jit, vpost_jit = self._ensure_dflash2_verify_runner(b_eff, t_v=cur_tv)
+        if can_dev_acc:
+          acc_graph = self._ensure_dflash2_accept_graph(b_eff, cur_tv)
+          if any_sampled:
+            df.copy_draft_proposal_slice_dev(b_eff, draft_tv - 1, cur_tv - 1)
+      if cids_np is not None:
+        cids_np = np.ascontiguousarray(cids_np[:, : cur_tv - 1])
+      if cprobs_np is not None:
+        cprobs_np = np.ascontiguousarray(cprobs_np[:, : cur_tv - 1])
     if can_chain_full:
       cand_arr = np.empty((0, cur_tv), dtype=np.int32)
     else:
@@ -8110,6 +8182,12 @@ class Qwen4TinygradModel:
         for r, sid in enumerate(slot_ids):
           self._gdn_pending[sid] = (padded_anchors[r], padded_nkeeps[r], r, cur_bank, -1)
       ti1 = time.perf_counter()
+      if is_conf:
+        conf_controller.record_step(
+          slot_modes=slot_modes_act, pos=max_anchor_act, batch_size=b_eff, T_v=cur_tv,
+          margins_per_slot=margins_act, accepted_counts=[acc_by_slot[s] for s in slot_ids],
+          draft_ms=(ts1 - ts0) * 1e3, verify_ms=(ti1 - ts1) * 1e3,
+        )
       return emitted_by_slot, acc_by_slot, {
         "draft_s": ts1 - ts0,
         "ple_overlap_s": v_timing["ple_overlap_s"],
@@ -8117,6 +8195,7 @@ class Qwen4TinygradModel:
         "ingest_s": ti1 - ti0,
         "step_s": ti1 - ts0,
         "b_eff": float(b_eff),
+        "cur_tv": float(cur_tv),
       }
 
     if self.use_cuda_graph:
@@ -8300,6 +8379,12 @@ class Qwen4TinygradModel:
         self._gdn_pending[sid] = (padded_anchors[r], padded_nkeeps[r], r, cur_bank, -1)
     df.ingest_taps_batch(padded_sids, v_taps_buf, padded_anchors, padded_nkeeps, sync=do_sync)
     ti1 = time.perf_counter()
+    if is_conf:
+      conf_controller.record_step(
+        slot_modes=slot_modes_act, pos=max_anchor_act, batch_size=b_eff, T_v=cur_tv,
+        margins_per_slot=margins_act, accepted_counts=[acc_by_slot[s] for s in slot_ids],
+        draft_ms=(ts1 - ts0) * 1e3, verify_ms=(ti1 - ts1) * 1e3,
+      )
 
     return emitted_by_slot, acc_by_slot, {
       "draft_s": ts1 - ts0,
@@ -8308,17 +8393,23 @@ class Qwen4TinygradModel:
       "ingest_s": ti1 - ti0,
       "step_s": ti1 - ts0,
       "b_eff": float(b_eff),
+      "cur_tv": float(cur_tv),
     }
 
   def generate_dflash2(self, prompt_tokens: list[int], max_new_tokens: int = 128,
                        stop_ids: set[int] | None = None, adaptive_tv: bool = True,
-                       tree_mode: bool = False) -> dict:
+                       tree_mode: bool = False, conf_sched: bool = False) -> dict:
     """Lossless greedy generation using standalone DFlash2 block-diffusion or small-tree drafter."""
     assert self.dflash2 is not None and len(prompt_tokens) > 0 and max_new_tokens > 0
+    if conf_sched and tree_mode:
+      raise ValueError("conf_sched=True cannot be combined with tree_mode=True")
+    if conf_sched and not adaptive_tv:
+      raise ValueError("conf_sched=True cannot be combined with adaptive_tv=False")
     df = self.dflash2
     assert self.t_v >= df.block_size
     use_tree = bool(tree_mode and df.block_size == 8)
     tree_used = use_tree
+    conf_ctrl = DFlash2ConfidenceController(mode="conf") if conf_sched else None
     stop = {self.cfg.eos_token_id, self.cfg.eot_token_id} if stop_ids is None else set(stop_ids)
 
     t_pf0 = time.perf_counter()
@@ -8336,6 +8427,7 @@ class Qwen4TinygradModel:
     emit_counts: list[int] = []
     was_warmups: list[bool] = []
     tv4_steps = 0
+    tv6_steps = 0
     tv8_steps = 0
 
     pending_tok = first_tok
@@ -8351,6 +8443,57 @@ class Qwen4TinygradModel:
       hit_stop = False
       is_native_draft = (getattr(df.draft_blocks, "__func__", None) is DFlash2Qwen4Drafter.draft_blocks)
       while len(generated) < max_new_tokens:
+        if conf_ctrl is not None:
+          rem_ctx = self.cfg.max_context - anchor
+          if rem_ctx >= df.block_size:
+            max_tv = df.block_size
+          elif rem_ctx >= 6:
+            max_tv = 6
+          elif rem_ctx >= 4:
+            max_tv = 4
+          else:
+            break
+          d_st_w = df._draft_states.get(1) if max_tv == df.block_size else df._draft_states_short.get((1, max_tv - 1))
+          d_cap_w = bool(d_st_w is not None and d_st_w[0].is_captured)
+          cand_tvs_w = [tv_c for tv_c in (4, 6, 8) if tv_c <= max_tv]
+          v_cap_w = all(
+            (ve := self._dflash2_verify_runners.get((1, tv_c))) is not None and bool(ve[0].is_captured)
+            for tv_c in cand_tvs_w
+          )
+          if self.use_device_accept:
+            ig_cap_w = all(
+              (ig_st := df._ingest_batch_states.get((1, tv_c))) is not None and bool(ig_st[0].is_captured)
+              for tv_c in cand_tvs_w
+            )
+          else:
+            ig_cap_w = bool(df._ingest_blk_graph.is_captured)
+          is_warm_step = bool(self.use_cuda_graph and (not d_cap_w or not v_cap_w or not ig_cap_w))
+          emitted, n_acc, t_d = self.dflash2_decode_step(
+            0, pending_tok, cur_tv=max_tv, sync_commit=False, tree_mode=False, conf_controller=conf_ctrl,
+          )
+          used_tv = int(t_d.get("cur_tv", max_tv))
+          if used_tv == 4:
+            tv4_steps += 1
+          elif used_tv == 6:
+            tv6_steps += 1
+          else:
+            tv8_steps += 1
+          n_keep = n_acc + 1
+          prev_slot = int(self._mtp_slots[0])
+          anchor += n_keep
+          pending_tok = emitted[-1]
+          step_times.append(t_d["step_s"])
+          draft_times.append(t_d["draft_s"])
+          ple_times.append(t_d["ple_overlap_s"])
+          vpost_times.append(t_d["verify_post_s"])
+          ingest_times.append(t_d["ingest_s"])
+          acc_counts.append(n_acc)
+          was_warmups.append(is_warm_step)
+          added, hit_stop = _append_step_tokens(generated, emitted, stop, max_new_tokens)
+          emit_counts.append(added)
+          if hit_stop:
+            break
+          continue
         if anchor + cur_tv > self.cfg.max_context:
           if cur_tv > 4 and anchor + 4 <= self.cfg.max_context:
             cur_tv = 4
@@ -8592,7 +8735,9 @@ class Qwen4TinygradModel:
       "adaptive_tv": bool(adaptive_tv),
       "tree_mode": bool(tree_used),
       "tv4_steps": tv4_steps,
+      "tv6_steps": tv6_steps,
       "tv8_steps": tv8_steps,
+      "conf_stats": conf_ctrl.stats() if conf_ctrl is not None else None,
       "decode_steps": len(step_times),
       "steady_steps": len(st_s),
       "steady_tokens": steady_toks,

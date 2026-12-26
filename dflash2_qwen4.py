@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import struct
 from typing import Any
@@ -38,6 +39,204 @@ from cuda_kernels_qwen4 import (
 )
 from cuda_runtime import SimpleCUDAGraph, _alloc_pinned_np, _free_pinned_ptr
 from quant_sm121 import quantize_mxfp8_cuda
+from spec_scheduler import (
+  ConfidenceSpecScheduler,
+  OnlineAcceptanceCalibrator,
+  expected_tokens_from_probs,
+)
+
+_VALID_DFLASH2_SCHEDS = ("adaptive", "conf")
+_VALID_CONF_TVS = (4, 6, 8)
+
+
+def _extract_draft_margins_milli(
+  cand_i32_np: np.ndarray | None,
+  chances_f32_np: np.ndarray | None,
+  temps: list[float],
+  anchors: list[int],
+  depth: int,
+  *,
+  cap: float = 0.0,
+) -> list[list[int]]:
+  """Convert pre-draw top-16 unary draft logits to integer milli-nat margins (independent of drawn tokens)."""
+  _ = chances_f32_np  # Unused: conditioning on drawn token probabilities biases sampled verification.
+  d_i = int(depth)
+  out: list[list[int]] = []
+  for si, (tp, anc) in enumerate(zip(temps, anchors)):
+    if int(anc) < 0:
+      out.append([])
+      continue
+    tp_f = float(tp)
+    is_sampled = tp_f > 1e-6
+    row_margins: list[int] = []
+    for j in range(d_i):
+      r_idx = si * d_i + j
+      if cand_i32_np is None or r_idx >= cand_i32_np.shape[0] or cand_i32_np.shape[1] < 18:
+        row_margins.append(0)
+      else:
+        vals = np.ascontiguousarray(cand_i32_np[r_idx, 16:32], dtype=np.int32).view(np.float32)
+        finite = vals[np.isfinite(vals)]
+        if finite.size >= 2:
+          top2 = np.partition(finite, finite.size - 2)[-2:]
+          u0 = float(max(top2[0], top2[1]))
+          u1 = float(min(top2[0], top2[1]))
+          if cap > 0.0:
+            u0 = cap * math.tanh(u0 / cap)
+            u1 = cap * math.tanh(u1 / cap)
+          diff = max(0.0, u0 - u1)
+          if is_sampled:
+            diff = diff / tp_f
+          m = int(round(max(0.0, min(10000.0, 1000.0 * diff))))
+        else:
+          m = 0
+        row_margins.append(m)
+    out.append(row_margins)
+  return out
+
+
+class DFlash2ConfidenceController:
+  """Per-step confidence-scheduled T_v selector in {4, 6, 8} backed by canonical spec_scheduler.py."""
+
+  def __init__(self, mode: str = "adaptive") -> None:
+    if mode not in _VALID_DFLASH2_SCHEDS:
+      raise ValueError(f"Unsupported dflash2_sched={mode!r}; expected one of {_VALID_DFLASH2_SCHEDS}")
+    if mode == "adaptive" and os.environ.get("QWEN4_DFLASH2_SCHED", "").strip().lower() in ("conf", "deepinfer"):
+      mode = "conf"
+    self.mode = mode
+    self.last_tv: int = 8
+    self.total_blocks: int = 0
+    self.total_proposed: int = 0
+    self.total_accepted: int = 0
+    self._tv_hist: dict[int, int] = {}
+    self._sched_by_batch: dict[int, ConfidenceSpecScheduler] = {}
+    self._bucket_proposed: dict[int, int] = {}
+    self._bucket_accepted: dict[int, int] = {}
+
+  @property
+  def is_confidence_mode(self) -> bool:
+    return self.mode == "conf"
+
+  @staticmethod
+  def _batch_bucket(batch_size: int) -> int:
+    bs = max(1, int(batch_size))
+    return 1 if bs <= 1 else (2 if bs <= 2 else (3 if bs <= 3 else 4))
+
+  def _get_sched(self, batch_size: int) -> ConfidenceSpecScheduler:
+    bk = self._batch_bucket(batch_size)
+    sc = self._sched_by_batch.get(bk)
+    if sc is None:
+      scale = 1.0 + 0.15 * (bk - 1)
+      sc = ConfidenceSpecScheduler(
+        perf_curve=((4, 24.0 * scale), (6, 29.0 * scale), (8, 34.0 * scale)),
+        draft_step0_ms=2.0 * (1.0 + 0.10 * (bk - 1)),
+        draft_spec_ms=0.0,
+        max_k=7,
+        calibrator=OnlineAcceptanceCalibrator(max_depth=4),
+      )
+      self._sched_by_batch[bk] = sc
+    return sc
+
+  def choose_tv(
+    self,
+    margins_per_slot: list[list[int]] | None,
+    slot_modes: list[str],
+    *,
+    max_tv: int = 8,
+    batch_size: int = 1,
+    max_context: int = 0,
+  ) -> int:
+    candidates = [tv for tv in _VALID_CONF_TVS if tv <= int(max_tv)]
+    if not candidates:
+      self.last_tv = 4
+      return 4
+    if not self.is_confidence_mode or not margins_per_slot or len(margins_per_slot) != len(slot_modes):
+      chosen = candidates[-1]
+      self.last_tv = chosen
+      return chosen
+    sched = self._get_sched(batch_size)
+    probs_per_slot = [
+      [sched.calibrator.p_accept(str(slot_modes[i]), j, int(m)) for j, m in enumerate(row[:7])]
+      for i, row in enumerate(margins_per_slot)
+    ]
+    sampler_ms = sched.sampler_est.get() or 0.0
+    draft_ms = sched.est_draft_step0_ms()
+    best_tv = candidates[0]
+    best_tps = -1.0
+    for tv in candidates:
+      exp_toks = sum(expected_tokens_from_probs(p[: tv - 1]) for p in probs_per_slot)
+      est_ms = draft_ms + sched.est_verify_ms(tv, max_context) + sampler_ms
+      tps = exp_toks / max(est_ms, 1e-6)
+      if tps > best_tps:
+        best_tps = tps
+        best_tv = tv
+    self.last_tv = best_tv
+    return best_tv
+
+  def record_step(
+    self,
+    *,
+    slot_modes: list[str],
+    pos: int,
+    batch_size: int,
+    T_v: int,
+    margins_per_slot: list[list[int]] | None,
+    accepted_counts: list[int],
+    all_accepted_flags: list[bool] | None = None,
+    draft_ms: float = 0.0,
+    verify_ms: float = 0.0,
+    sampler_ms: float = 0.0,
+  ) -> None:
+    tv_i = int(T_v)
+    self.last_tv = tv_i
+    self._tv_hist[tv_i] = self._tv_hist.get(tv_i, 0) + 1
+    if accepted_counts:
+      n = len(accepted_counts)
+      self.total_blocks += n
+      self.total_proposed += n * max(0, tv_i - 1)
+      self.total_accepted += sum(int(x) for x in accepted_counts)
+    if not self.is_confidence_mode:
+      return
+    sched = self._get_sched(batch_size)
+    if draft_ms > 0.0:
+      sched.observe_draft(step0_ms=draft_ms)
+    if not margins_per_slot or not accepted_counts:
+      return
+    n_pairs = min(len(margins_per_slot), len(accepted_counts), len(slot_modes))
+    bk = self._batch_bucket(batch_size)
+    prop_per_slot = max(0, tv_i - 1)
+    if n_pairs > 0:
+      self._bucket_proposed[bk] = self._bucket_proposed.get(bk, 0) + n_pairs * prop_per_slot
+      self._bucket_accepted[bk] = self._bucket_accepted.get(bk, 0) + sum(int(accepted_counts[i]) for i in range(n_pairs))
+    for idx in range(n_pairs):
+      m_key = str(slot_modes[idx])
+      m_slice = margins_per_slot[idx][: max(0, tv_i - 1)]
+      acc_i = int(accepted_counts[idx])
+      all_i = bool(all_accepted_flags[idx]) if (all_accepted_flags is not None and idx < len(all_accepted_flags)) else False
+      if idx == 0:
+        sched.observe_verify(m_key, pos, m_slice, acc_i, verify_ms, sampler_ms=sampler_ms, all_accepted_prefix=all_i)
+      else:
+        sched.calibrator.observe(m_key, m_slice, acc_i, all_accepted_prefix=all_i)
+
+  def stats(self) -> dict[str, Any]:
+    spec_conf: dict[str, Any] = {}
+    for bk, sc in sorted(self._sched_by_batch.items()):
+      d = dict(sc.stats())
+      bp = self._bucket_proposed.get(bk, 0)
+      if bp > 0:
+        ba = self._bucket_accepted.get(bk, 0)
+        d["drafted"] = bp
+        d["accepted"] = ba
+        d["acc_rate"] = ba / float(bp)
+      spec_conf[str(bk)] = d
+    return {
+      "dflash2_sched": self.mode,
+      "last_tv": self.last_tv,
+      "total_blocks": self.total_blocks,
+      "total_proposed": self.total_proposed,
+      "total_accepted": self.total_accepted,
+      "tv_hist": dict(sorted(self._tv_hist.items())),
+      "spec_conf": spec_conf,
+    }
 
 
 _F32_I32_CACHE: dict[float, int] = {}
@@ -132,6 +331,8 @@ class DFlash2Qwen4Drafter:
     self._ingest_blk_graph: SimpleCUDAGraph | None = None
     self._draft_states: dict[int, tuple] = {}
     self._draft_states_short: dict[tuple[int, int], tuple] = {}
+    self._draft_cand_states: dict[tuple[int, int], tuple[Tensor, np.ndarray, ctypes.c_void_p]] = {}
+    self.last_draft_margins: list[list[int]] | None = None
     self._draft_tree_states: dict[tuple[int, int], tuple] = {}
     self._ingest_batch_states: dict[tuple[int, int], tuple] = {}
     self._draft_dev_ptrs: dict[tuple[int, int], tuple[object, ...]] = {}
@@ -346,6 +547,9 @@ class DFlash2Qwen4Drafter:
       st[0].close()
       draft_ptrs.extend(st[-1])
     self._draft_states_short.clear()
+    for _c_t, _hc, p_cand in self._draft_cand_states.values():
+      draft_ptrs.append(p_cand)
+    self._draft_cand_states.clear()
     for st in self._draft_tree_states.values():
       st[0].close()
       draft_ptrs.extend(st[-1])
@@ -611,6 +815,7 @@ class DFlash2Qwen4Drafter:
       chances_buf = Tensor.zeros(S, d_eff + 1, dtype=dtypes.float32, device=dev).realize()
       cand_ids_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.int32, device=dev).realize()
       cand_probs_buf = Tensor.zeros(S, d_eff, 16, dtype=dtypes.float32, device=dev).realize()
+      cand_buf = Tensor.zeros(M_draft, 32, dtype=dtypes.int32, device=dev).realize()
 
       alloc_ptrs: list[ctypes.c_void_p] = []
       try:
@@ -632,6 +837,8 @@ class DFlash2Qwen4Drafter:
         alloc_ptrs.append(p_cids)
         h_cprobs, p_cprobs = _alloc_pinned_np(dev_obj, (S, d_eff, 16), np.float32)
         alloc_ptrs.append(p_cprobs)
+        h_cand, p_cand = _alloc_pinned_np(dev_obj, (M_draft, 32), np.int32)
+        alloc_ptrs.append(p_cand)
 
         target = self.target
         assert target.embed_tokens_gpu is not None
@@ -673,6 +880,7 @@ class DFlash2Qwen4Drafter:
             vocab_size=self.vocab_size, cap=self.cap, depth=d_eff,
             walks_buf=walks_buf, chances_buf=chances_buf,
             cand_ids_buf=cand_ids_buf, cand_probs_buf=cand_probs_buf,
+            cand_buf=cand_buf,
           )
           Tensor.realize(walks, chances, c_ids, c_probs)
 
@@ -687,6 +895,8 @@ class DFlash2Qwen4Drafter:
           self._draft_states[S] = st
         else:
           self._draft_states_short[(S, d_eff)] = st
+        # Keep p_cand exclusively in _draft_cand_states (not st[-1]) to preserve the 20-tuple layout and avoid double-free.
+        self._draft_cand_states[(S, d_eff)] = (cand_buf, h_cand, p_cand)
         self._draft_dev_ptrs[(S, d_eff)] = (
           ids_buf.uop.buffer._buf, bpos_buf.uop.buffer._buf, slot_meta_buf.uop.buffer._buf,
           anchors_buf.uop.buffer._buf, keys_buf.uop.buffer._buf,
@@ -722,10 +932,14 @@ class DFlash2Qwen4Drafter:
     need_chances: bool = True,
     chain_vpre_dst: tuple[int, int, Any] | None = None,
     sync_on_chain: bool = True,
+    capture_margins: bool = False,
   ) -> np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     from tinygrad.runtime.autogen import cuda
     from tinygrad.runtime.ops_cuda import check
 
+    self.last_draft_margins = None
+    if capture_margins and chain_vpre_dst is not None:
+      raise ValueError("capture_margins=True is incompatible with chain_vpre_dst")
     S = len(slot_ids)
     assert 1 <= S <= self.max_batch
     d_eff = self.depth if max_tv is None else min(self.depth, max(1, int(max_tv) - 1))
@@ -826,6 +1040,13 @@ class DFlash2Qwen4Drafter:
         return h_walks, h_chances, h_cids, h_cprobs
       return h_walks.copy() if copy_outputs else h_walks
     check(cuda.cuMemcpyDtoHAsync_v2(hw_p, d_walks, hw_nb, stream))
+    any_active = False
+    cand_state = None
+    if capture_margins:
+      any_active = any(int(a) >= 0 for a in anchors)
+      cand_state = self._draft_cand_states.get((S, d_eff))
+      if any_active and cand_state is not None:
+        check(cuda.cuMemcpyDtoHAsync_v2(cand_state[1].ctypes.data, cand_state[0].uop.buffer._buf, cand_state[1].nbytes, stream))
     if return_proposal:
       if need_chances:
         check(cuda.cuMemcpyDtoHAsync_v2(hch_p, d_chances, hch_nb, stream))
@@ -835,6 +1056,11 @@ class DFlash2Qwen4Drafter:
         cuda.cuStreamQuery(stream)
         on_gpu_launched()
       check(cuda.cuStreamSynchronize(stream))
+      if capture_margins:
+        self.last_draft_margins = _extract_draft_margins_milli(
+          cand_state[1] if (any_active and cand_state is not None) else None,
+          None, temps, anchors, d_eff, cap=self.cap,
+        )
       if copy_outputs:
         return h_walks.copy(), h_chances.copy(), h_cids.copy(), h_cprobs.copy()
       return h_walks, h_chances, h_cids, h_cprobs
@@ -842,7 +1068,36 @@ class DFlash2Qwen4Drafter:
       cuda.cuStreamQuery(stream)
       on_gpu_launched()
     check(cuda.cuStreamSynchronize(stream))
+    if capture_margins:
+      self.last_draft_margins = _extract_draft_margins_milli(
+        cand_state[1] if (any_active and cand_state is not None) else None,
+        None, temps, anchors, d_eff, cap=self.cap,
+      )
     return h_walks.copy() if copy_outputs else h_walks
+
+  def copy_draft_proposal_slice_dev(self, S: int, src_depth: int, dst_depth: int) -> None:
+    """Copy top-16 draft proposal slice [0:dst_depth] on device from src_depth graph buffers to dst_depth buffers."""
+    from tinygrad.runtime.autogen import cuda
+    from tinygrad.runtime.ops_cuda import check
+
+    s_i, src_d, dst_d = int(S), int(src_depth), int(dst_depth)
+    if not (1 <= s_i <= self.max_batch and 1 <= dst_d < src_d <= self.depth):
+      raise ValueError(f"Invalid proposal slice copy: S={s_i}, src_depth={src_d}, dst_depth={dst_d}, depth={self.depth}")
+    _, src_cids, src_cprobs = self.get_draft_device_buffers(s_i, draft_depth=src_d)
+    _, dst_cids, dst_cprobs = self.get_draft_device_buffers(s_i, draft_depth=dst_d)
+    dev_obj = Device[self.device]
+    stream = dev_obj.streams[0]
+    check(cuda.cuCtxSetCurrent(dev_obj.context))
+    row_bytes = dst_d * 16 * 4
+    src_stride = src_d * 16 * 4
+    dst_stride = dst_d * 16 * 4
+    for src_t, dst_t in ((src_cids, dst_cids), (src_cprobs, dst_cprobs)):
+      sb = src_t.uop.buffer._buf
+      db = dst_t.uop.buffer._buf
+      src_base = int(getattr(sb, "value", sb))
+      dst_base = int(getattr(db, "value", db))
+      for r in range(s_i):
+        check(cuda.cuMemcpyDtoDAsync_v2(dst_base + r * dst_stride, src_base + r * src_stride, row_bytes, stream))
 
   def _ensure_draft_tree_state(self, S: int, draft_depth: int | None = None):
     d_eff = self.depth if draft_depth is None else int(draft_depth)
@@ -1121,6 +1376,12 @@ class DFlash2Qwen4Drafter:
       draft_ptrs.extend(st[-1])
     if isinstance(draft_states_short, dict):
       draft_states_short.clear()
+    draft_cand_states = getattr(self, "_draft_cand_states", {})
+    for _cb, _hc, p_cand in draft_cand_states.values():
+      if p_cand is not None:
+        draft_ptrs.append(p_cand)
+    if isinstance(draft_cand_states, dict):
+      draft_cand_states.clear()
     draft_tree_states = getattr(self, "_draft_tree_states", {})
     for st in draft_tree_states.values():
       try:

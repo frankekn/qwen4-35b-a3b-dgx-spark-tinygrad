@@ -553,6 +553,7 @@ class Qwen4ServerEngine:
     use_dflash2: bool = False,
     dflash2_adaptive_tv: bool = True,
     dflash2_tree: bool = False,
+    dflash2_sched: str = "adaptive",
     ple_bin_path: Path | None = None,
     default_reasoning_effort: str = "high",
     max_reasoning_effort: str | None = None,
@@ -582,6 +583,24 @@ class Qwen4ServerEngine:
     self.use_dflash2 = bool(use_dflash2 and model.dflash2 is not None)
     self.dflash2_tree = bool(dflash2_tree and self.use_dflash2 and model.dflash2 is not None and model.dflash2.block_size == 8)
     self.dflash2_adaptive_tv = bool(dflash2_adaptive_tv and self.use_dflash2)
+    env_sched = os.environ.get("QWEN4_DFLASH2_SCHED", "").strip().lower()
+    if dflash2_sched not in ("adaptive", "conf"):
+      raise ValueError(f"Unsupported dflash2_sched={dflash2_sched!r}; expected 'adaptive' or 'conf'")
+    want_conf = (dflash2_sched == "conf") or (dflash2_sched == "adaptive" and env_sched in ("conf", "deepinfer"))
+    if want_conf:
+      if not self.use_dflash2:
+        raise ValueError("dflash2_sched='conf' (or QWEN4_DFLASH2_SCHED=conf) requires use_dflash2=True with a loaded DFlash2 drafter")
+      if bool(dflash2_tree) or self.dflash2_tree:
+        raise ValueError("dflash2_sched='conf' (or QWEN4_DFLASH2_SCHED=conf) cannot be combined with dflash2_tree=True")
+      if not self.dflash2_adaptive_tv:
+        raise ValueError("dflash2_sched='conf' (or QWEN4_DFLASH2_SCHED=conf) cannot be combined with dflash2_adaptive_tv=False")
+      from dflash2_qwen4 import DFlash2ConfidenceController
+
+      self.dflash2_conf_controller: DFlash2ConfidenceController | None = DFlash2ConfidenceController(mode="conf")
+      self.dflash2_sched = "conf"
+    else:
+      self.dflash2_conf_controller = None
+      self.dflash2_sched = "adaptive"
     self.use_mtp = False if self.use_dflash2 else bool(use_mtp and model.mtp is not None)
     self.ple_bin_path = ple_bin_path
     self.default_reasoning_effort = default_reasoning_effort
@@ -950,7 +969,9 @@ class Qwen4ServerEngine:
         self.model.dflash2.block_size if (self.use_dflash2 and self.model.dflash2 is not None) else 0
       ),
       "dflash2_adaptive_tv": self.dflash2_adaptive_tv if self.use_dflash2 else False,
+      "dflash2_sched": self.dflash2_sched if self.use_dflash2 else "disabled",
       "dflash2_tree": self.dflash2_tree,
+      **({"dflash2_conf": self.dflash2_conf_controller.stats()} if self.dflash2_conf_controller is not None else {}),
       "context_copy": bool(getattr(self.model, "use_context_copy", False)),
       "draft_lm_head": self.draft_lm_head_mode if (self.use_mtp or self.use_dflash2) else "disabled",
       "active_requests": active,
@@ -1690,8 +1711,13 @@ class Qwen4ServerEngine:
           req = self._active[s]
           seq_pos = int(self.model.seq_positions[s])
           copy_promoted = False
+          use_conf_step = self.dflash2_conf_controller is not None
           use_tree_step = bool(self.dflash2_tree and (seq_pos + 4 <= self.model.cfg.max_context))
-          if use_tree_step:
+          if use_conf_step:
+            rem_ctx = self.model.cfg.max_context - seq_pos
+            b_sz = int(self.model.dflash2.block_size)
+            cur_tv = b_sz if rem_ctx >= b_sz else (6 if rem_ctx >= 6 else 4)
+          elif use_tree_step:
             if req.dflash2_tv > 4 and (seq_pos + 8 > self.model.cfg.max_context):
               req.dflash2_tv = 4
             cur_tv = 8 if req.dflash2_tv >= 8 else 4
@@ -1708,9 +1734,10 @@ class Qwen4ServerEngine:
             copy_promoted = False
           param_dict = self._spec_params_for(req)
           try:
-            emitted, n_acc, _timing = self.model.dflash2_decode_step(
-              s, req.last_tok, cur_tv=cur_tv, params=param_dict, sync_commit=False, tree_mode=use_tree_step,
-            )
+            step_kw: dict[str, typing.Any] = {"cur_tv": cur_tv, "params": param_dict, "sync_commit": False, "tree_mode": use_tree_step}
+            if use_conf_step:
+              step_kw["conf_controller"] = self.dflash2_conf_controller
+            emitted, n_acc, _timing = self.model.dflash2_decode_step(s, req.last_tok, **step_kw)
           except Exception as e:
             self._active.pop(s, None)
             self._clear_slot_copy_index(s)
@@ -1725,13 +1752,14 @@ class Qwen4ServerEngine:
               req.mode = "dflash2_b1"
             req.dflash2_steps += 1
             req.dflash2_accepted += n_acc
-            if cur_tv == 4:
+            used_tv = int(_timing.get("cur_tv", cur_tv)) if use_conf_step else cur_tv
+            if used_tv == 4:
               req.dflash2_tv4_steps += 1
-            elif cur_tv == 6:
+            elif used_tv == 6:
               req.dflash2_tv6_steps += 1
             else:
               req.dflash2_tv8_steps += 1
-            if (not copy_promoted) and self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
+            if (not use_conf_step) and (not copy_promoted) and self.dflash2_adaptive_tv and self.model.dflash2.block_size == 8:
               req.dflash2_ema_acc = 0.65 * req.dflash2_ema_acc + 0.35 * float(n_acc)
               if use_tree_step:
                 if cur_tv == 8 and req.dflash2_steps >= 2 and req.dflash2_ema_acc < 1.50:
@@ -1765,12 +1793,17 @@ class Qwen4ServerEngine:
             req = self._active[s]
             params_by_slot[s] = self._spec_params_for(req)
           b_key = len(df2_slots) if (len(df2_slots) in (2, 3) and self.max_batch >= len(df2_slots)) else self.max_batch
+          use_conf_b = self.dflash2_conf_controller is not None
           use_tree_b = bool(
             self.dflash2_tree
             and all(int(self.model.seq_positions[s]) + 4 <= self.model.cfg.max_context for s in df2_slots)
           )
           copy_promoted_b = False
-          if use_tree_b:
+          if use_conf_b:
+            min_rem_b = min(self.model.cfg.max_context - int(self.model.seq_positions[s]) for s in df2_slots)
+            b_sz = int(self.model.dflash2.block_size)
+            cur_tv_b = b_sz if min_rem_b >= b_sz else (6 if min_rem_b >= 6 else 4)
+          elif use_tree_b:
             cur_tv_b = self._df2_batch_tv.get(b_key, 4) if self.dflash2_adaptive_tv else 8
             if cur_tv_b < 8 and hasattr(self.model, "peek_context_copy_tv"):
               def _peek_strict(sid: int, tok_id: int) -> int:
@@ -1797,9 +1830,14 @@ class Qwen4ServerEngine:
             cur_tv_b = 4
             copy_promoted_b = False
           try:
+            bstep_kw: dict[str, typing.Any] = {
+              "cur_tv": cur_tv_b, "params_by_slot": params_by_slot,
+              "sync_commit": False, "tree_mode": use_tree_b,
+            }
+            if use_conf_b:
+              bstep_kw["conf_controller"] = self.dflash2_conf_controller
             emitted_by_slot, acc_by_slot, _timing = self.model.dflash2_decode_batch_step(
-              df2_slots, pending_toks, cur_tv=cur_tv_b, params_by_slot=params_by_slot,
-              sync_commit=False, tree_mode=use_tree_b,
+              df2_slots, pending_toks, **bstep_kw,
             )
           except Exception as e:
             for s in df2_slots:
@@ -1814,8 +1852,9 @@ class Qwen4ServerEngine:
               return
           else:
             b_tag = f"batch_dflash2_b{len(df2_slots)}"
+            used_tv_b = int(_timing.get("cur_tv", cur_tv_b)) if use_conf_b else cur_tv_b
             batch_mean_acc = sum(acc_by_slot[s] for s in df2_slots) / float(len(df2_slots))
-            if (not copy_promoted_b) and self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
+            if (not use_conf_b) and (not copy_promoted_b) and self.dflash2_adaptive_tv and self.model.dflash2 is not None and self.model.dflash2.block_size == 8:
               ema = 0.75 * self._df2_batch_ema_acc.get(b_key, 1.5) + 0.25 * batch_mean_acc
               self._df2_batch_ema_acc[b_key] = ema
               if use_tree_b:
@@ -1845,9 +1884,9 @@ class Qwen4ServerEngine:
               req.mode = b_tag
               req.dflash2_steps += 1
               req.dflash2_accepted += acc_by_slot[s]
-              if cur_tv_b == 4:
+              if used_tv_b == 4:
                 req.dflash2_tv4_steps += 1
-              elif cur_tv_b == 6:
+              elif used_tv_b == 6:
                 req.dflash2_tv6_steps += 1
               else:
                 req.dflash2_tv8_steps += 1
@@ -2816,6 +2855,23 @@ def _terminate_tinygrad_worker_pool(*, disable_future: bool = False, force_no_lo
     pass
 
 
+def _validate_dflash2_sched_args(args: typing.Any, environ: typing.Mapping[str, str] | None = None) -> str | None:
+  """Reject CLI/env launch combinations where conf DFlash-2 scheduling cannot run."""
+  env = os.environ if environ is None else environ
+  sched_arg = str(getattr(args, "dflash2_sched", "adaptive"))
+  env_sched = env.get("QWEN4_DFLASH2_SCHED", "").strip().lower()
+  want_conf = (sched_arg == "conf") or (sched_arg == "adaptive" and env_sched in ("conf", "deepinfer"))
+  if not want_conf:
+    return None
+  if getattr(args, "dflash2", None) is None:
+    return "--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf requires --dflash2"
+  if bool(getattr(args, "dflash2_tree", False)):
+    return "--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf cannot be combined with --dflash2-tree"
+  if bool(getattr(args, "no_adaptive_tv", False)):
+    return "--dflash2-sched conf / QWEN4_DFLASH2_SCHED=conf cannot be combined with --no-adaptive-tv"
+  return None
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(
     description=(
@@ -2848,6 +2904,7 @@ def main() -> None:
   ap.add_argument("--dflash2", type=Path, default=None, help="Path to standalone DFlash2 drafter directory (supersedes --mtp)")
   ap.add_argument("--dflash2-fmt", choices=["mxfp8", "bf16"], default="mxfp8")
   ap.add_argument("--no-adaptive-tv", action="store_true", default=False, help="Disable adaptive T_v in {4, 8} for DFlash2")
+  ap.add_argument("--dflash2-sched", choices=("adaptive", "conf"), default="adaptive", help="DFlash2 T_v scheduler: EMA adaptive (default) or opt-in per-step confidence")
   ap.add_argument("--dflash2-tree", action="store_true", default=False, help="Enable lossless adaptive T_v in {4, 8} Hybrid Tree+Block verification for DFlash2")
   ap.add_argument("--draft-lm-head", choices=["nvfp4", "bf16x"], default="nvfp4")
   ap.add_argument("--kv-format", choices=["fp16", "nvfp4"], default="fp16")
@@ -2902,6 +2959,9 @@ def main() -> None:
   t0 = time.perf_counter()
   if args.prefill_chunk < 1:
     raise ValueError(f"--prefill-chunk must be >= 1, got {args.prefill_chunk}")
+  sched_err = _validate_dflash2_sched_args(args)
+  if sched_err is not None:
+    ap.error(sched_err)
   if args.default_thinking_temperature is not None:
     _validate_temperature(args.default_thinking_temperature, "--default-thinking-temperature")
   default_max_thinking_tokens = _validate_thinking_budget(
@@ -2948,6 +3008,7 @@ def main() -> None:
     use_dflash2=use_dflash2,
     dflash2_adaptive_tv=(not args.no_adaptive_tv),
     dflash2_tree=args.dflash2_tree,
+    dflash2_sched=args.dflash2_sched,
     ple_bin_path=ple_bin_path,
     default_reasoning_effort=args.default_reasoning_effort,
     max_reasoning_effort=args.max_reasoning_effort,
